@@ -11,6 +11,8 @@ The app must choose a mode automatically, then fit the image to a window or disp
 
 ## Decision
 
+**Scope.** The viewer does not control what a device can output, how it compresses, or how it scales internally. Image quality at the source is a property of the device. This decision covers only which of the modes the device advertises the viewer requests, and how the viewer scales what it receives.
+
 **Mode selection.** The default policy favors a clean image over a large one: an uncompressed 1080p frame looks better than an MJPEG 4K frame of the same source. The mode policy in `src/capture.c` ranks the modes a device offers by these criteria, in priority order:
 
 1. **Uncompressed over compressed.** NV12, YUY2 or P010 (P010 for HDR sources) beat MJPEG, H.264 and HEVC. A compressed mode is chosen only when no uncompressed mode reaches 60 fps at any resolution.
