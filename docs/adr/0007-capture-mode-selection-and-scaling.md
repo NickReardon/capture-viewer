@@ -1,0 +1,44 @@
+# 0007: Capture mode selection order and present-time scaling
+
+- **Status:** Proposed
+- **Date:** 2026-12-13
+
+## Context
+
+A capture device usually offers many modes: several resolutions and frame rates, each in one or more formats (uncompressed NV12, YUY2 or P010, or compressed MJPEG, H.264 or HEVC). Bandwidth-limited devices often reach their headline modes (1080p120, 4K60) only by switching to MJPEG, which adds compression artifacts and decode time. Some devices also scale the incoming signal on the card when asked for a mode that does not match the source, which loses detail that cannot be recovered. Frames above the display's refresh rate are never seen, so they add bandwidth and decode cost for nothing.
+
+The app must choose a mode automatically, then fit the image to a window or display of arbitrary size, without breaking the latency rules in 0003.
+
+## Decision
+
+**Mode selection.** The mode policy in `src/capture.c` ranks the modes a device offers by these criteria, in priority order:
+
+1. **Source-native resolution.** Prefer the mode that matches the incoming signal's resolution, so the card does not scale. When the device does not report the source signal, use the quirks file entry for the device, then fall back to the highest offered resolution that passes the remaining criteria.
+2. **Uncompressed over compressed.** NV12, YUY2 or P010 (P010 for HDR sources) beat MJPEG, H.264 and HEVC at the same resolution and frame rate. A compressed mode wins only when no uncompressed mode reaches the source-native resolution at 60 fps or more.
+3. **Frame rate up to the display refresh rate.** Target 60 fps. Choose 120 or higher only when the source outputs it and the display's maximum refresh (VRR range included) is at least that rate. Never choose a frame rate above the display's maximum refresh.
+4. **Resolution.** Among the remaining candidates, higher resolution wins.
+
+The user can override the chosen mode in `Settings`. The override goes through `settings_apply_changes` like any other setting (0005).
+
+**Scaling.** The captured frame is stored and uploaded at its captured resolution. All scaling, up or down, happens once, at present time, in the SDL_GPU fragment shader that already does color conversion, sized to the window or display:
+
+- Integer nearest-neighbor for pixel-art and retro sources (user setting).
+- Bilinear by default, Lanczos as a quality option.
+- An FSR1-style spatial upscaler as an optional later addition, written as one more shader in the same pass.
+
+No CPU scaling, and no upscaled frames are stored or kept between presents.
+
+## Alternatives considered
+
+- **Highest resolution first, then frame rate** - picks 4K60 MJPEG over 1080p60 uncompressed on many USB devices, which is worse on both artifacts and latency.
+- **Highest frame rate first** - pays bandwidth and decode cost for frames a 60 Hz display never shows.
+- **Letting the card scale to the window size** - loses source detail and changes mode on every window resize.
+- **Scaling in a separate pass or on the CPU** - adds a copy and latency to the present path for no quality gain.
+
+## Consequences
+
+- The default mode is the best image the device can deliver uncompressed at a frame rate the display can show.
+- Mode selection depends on knowing the display's maximum refresh, so moving the window to another display can change the preferred mode. That re-selection goes through the normal reopen command (0004), not a live change.
+- Ceiling: the source-native resolution is only known where the device reports it or a quirks entry exists. Upgrade: per-device quirks entries, and vendor-specific signal queries if a device family needs them.
+- Ceiling: Lanczos and FSR1-style scaling cost GPU time in the present pass, which matters at 4K144 and 8K60. Upgrade: measure with the timing overlay and fall back to bilinear above a per-mode budget.
+- Consistent with 0003: scaling adds no frame queue and no extra pass, and the frame is still presented on arrival.
