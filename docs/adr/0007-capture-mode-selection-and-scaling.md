@@ -13,15 +13,17 @@ The app must choose a mode automatically, then fit the image to a window or disp
 
 **Scope.** The viewer does not control what a device can output, how it compresses, or how it scales internally. Image quality at the source is a property of the device. This decision covers only which of the modes the device advertises the viewer requests, and how the viewer scales what it receives.
 
+**Primary setup.** The source feeds only the capture device, and the viewer is the display the user plays on. Passthrough setups (the device also forwards the signal to a monitor or TV) work, but are not optimized for. In passthrough the source's output mode is negotiated with the passthrough display, not with the viewer, so the frame rate cap below may not match what the source sends.
+
 **Mode selection.** The default policy favors a clean image over a large one: an uncompressed 1080p frame looks better than an MJPEG 4K frame of the same source. The mode policy in `src/capture.c` ranks the modes a device offers by these criteria, in priority order:
 
 1. **Uncompressed over compressed.** NV12, YUY2 or P010 (P010 for HDR sources) beat MJPEG, H.264 and HEVC. A compressed mode is chosen only when no uncompressed mode reaches 60 fps at any resolution.
 2. **Frame rate up to the display refresh rate.** Target 60 fps. Choose 120 or higher only when the source outputs it and the display's maximum refresh (VRR range included) is at least that rate. Never choose a frame rate above the display's maximum refresh.
 3. **Resolution, never above the source.** Highest resolution wins, capped at the source-native resolution so the card never upscales. Where the device does not report the source signal, use the quirks file entry for the device, then no cap.
 
-**Prefer resolution.** A user setting, off by default, moves resolution to the top of the order and allows compressed formats, for detail-heavy sources such as a desktop or small UI text where 4K MJPEG beats 1080p uncompressed. Frame rate stays second.
+**Manual selection.** The automatic order is only the default. Every mode the device advertises is listed in the settings overlay (resolution, frame rate, format) and can be chosen directly, overriding the policy. The choice is stored in `Settings` and goes through `settings_apply_changes` like any other setting (0005). Options are exposed in full for now and can be grouped or hidden later.
 
-The user can override the chosen mode in `Settings`. The override goes through `settings_apply_changes` like any other setting (0005).
+**Help choosing settings.** A popup in the settings overlay explains the trade-offs in plain terms: uncompressed against compressed, frame rate against resolution, and when a detail-heavy source such as a desktop or small UI text is better served by a higher-resolution compressed mode.
 
 **Scaling.** The captured frame is stored and uploaded at its captured resolution. All scaling, up or down, happens once, at present time, in the SDL_GPU fragment shader that already does color conversion, sized to the window or display. Two independent live settings control it, and changing either needs no device reopen:
 
@@ -40,7 +42,8 @@ No CPU scaling, and no upscaled frames are stored or kept between presents.
 
 ## Alternatives considered
 
-- **Highest resolution first, then frame rate** - picks 4K60 MJPEG over 1080p60 uncompressed on many USB devices, which is worse on both artifacts and latency for typical game content. Kept as the opt-in "prefer resolution" setting.
+- **Highest resolution first, then frame rate** - picks 4K60 MJPEG over 1080p60 uncompressed on many USB devices, which is worse on both artifacts and latency for typical game content. Available through manual selection.
+- **A "prefer resolution" toggle that flips the order** - hides the real choice behind a binary. Listing every advertised mode, with the help popup, gives the same escape hatch and more.
 - **Highest frame rate first** - pays bandwidth and decode cost for frames a 60 Hz display never shows.
 - **Letting the card scale to the window size** - loses source detail and changes mode on every window resize.
 - **Fit mode and filter as one combined setting** (for example "pixel-perfect") - couples geometry and sampling, and multiplies the options instead of adding them.
@@ -49,7 +52,7 @@ No CPU scaling, and no upscaled frames are stored or kept between presents.
 ## Consequences
 
 - The default mode is the best image the device can deliver uncompressed at a frame rate the display can show.
-- Trade-off: on bandwidth-limited devices with a 4K source, the default drops to a lower uncompressed resolution, and the card downscales. Fine detail such as small text is lost, while compression artifacts and decode cost are avoided. Users who value detail turn on "prefer resolution" and accept MJPEG artifacts and decode time instead.
+- Trade-off: on bandwidth-limited devices with a 4K source, the default drops to a lower uncompressed resolution, and the card downscales. Fine detail such as small text is lost, while compression artifacts and decode cost are avoided. Users who value detail pick a higher-resolution compressed mode manually and accept MJPEG artifacts and decode time instead.
 - Mode selection depends on knowing the display's maximum refresh, so moving the window to another display can change the preferred mode. That re-selection goes through the normal reopen command (0004), not a live change.
 - Ceiling: the source-native resolution cap is only known where the device reports it or a quirks entry exists. Upgrade: per-device quirks entries, and vendor-specific signal queries if a device family needs them.
 - Ceiling: Lanczos and FSR1-style scaling cost GPU time in the present pass, which matters at 4K144 and 8K60. Upgrade: measure with the timing overlay and fall back to bilinear above a per-mode budget.
