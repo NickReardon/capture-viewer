@@ -125,6 +125,7 @@ Several agents and tools may work on this repository. These rules keep them from
   - `agent-ready` - fully specified, any agent may pick it up
   - `needs-owner` - blocked on an owner decision, do not start
   - `in-progress` - claimed, someone is working on it
+  - `exploratory` - idea under evaluation, may not ship, kept out of milestones. Do not start without the owner
 
 **Lifecycle**
 
