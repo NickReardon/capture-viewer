@@ -1,0 +1,33 @@
+name: Task
+description: A task from the design doc build plan
+title: "N.N: "
+labels: ["type:task"]
+body:
+  - type: input
+    id: design-section
+    attributes:
+      label: Design doc section
+      description: Link or heading in docs/design.md that specifies this task.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope
+      description: What this task builds, in a few lines. Link the spec, do not copy it.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Copied from the design doc as a checklist. The design doc wins if they differ.
+      value: |
+        - [ ] 
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Dependencies, known traps, relevant ADRs.
