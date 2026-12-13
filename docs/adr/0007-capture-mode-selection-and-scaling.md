@@ -53,7 +53,7 @@ No CPU scaling, and no upscaled frames are stored or kept between presents.
 
 - The default mode is the best image the device can deliver uncompressed at a frame rate the display can show.
 - Trade-off: on bandwidth-limited devices with a 4K source, the default drops to a lower uncompressed resolution, and the card downscales. Fine detail such as small text is lost, while compression artifacts and decode cost are avoided. Users who value detail pick a higher-resolution compressed mode manually and accept MJPEG artifacts and decode time instead.
-- Mode selection depends on knowing the display's maximum refresh, so moving the window to another display can change the preferred mode. That re-selection goes through the normal reopen command (0004), not a live change.
+- Mode selection depends on knowing the display's maximum refresh, so moving the window to another display can change the preferred mode. That re-selection goes through the normal reopen command (0004), not a live change. A manually chosen mode is never replaced automatically.
 - Ceiling: the source-native resolution cap is only known where the device reports it or a quirks entry exists. Upgrade: per-device quirks entries, and vendor-specific signal queries if a device family needs them.
 - Ceiling: Lanczos and FSR1-style scaling cost GPU time in the present pass, which matters at 4K144 and 8K60. Upgrade: measure with the timing overlay and fall back to bilinear above a per-mode budget.
 - Consistent with 0003: scaling adds no frame queue and no extra pass, and the frame is still presented on arrival.
