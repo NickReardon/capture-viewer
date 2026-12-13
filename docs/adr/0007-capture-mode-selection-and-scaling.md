@@ -23,11 +23,18 @@ The app must choose a mode automatically, then fit the image to a window or disp
 
 The user can override the chosen mode in `Settings`. The override goes through `settings_apply_changes` like any other setting (0005).
 
-**Scaling.** The captured frame is stored and uploaded at its captured resolution. All scaling, up or down, happens once, at present time, in the SDL_GPU fragment shader that already does color conversion, sized to the window or display:
+**Scaling.** The captured frame is stored and uploaded at its captured resolution. All scaling, up or down, happens once, at present time, in the SDL_GPU fragment shader that already does color conversion, sized to the window or display. Two independent live settings control it, and changing either needs no device reopen:
 
-- Integer nearest-neighbor for pixel-art and retro sources (user setting).
-- Bilinear by default, Lanczos as a quality option.
-- An FSR1-style spatial upscaler as an optional later addition, written as one more shader in the same pass.
+- **Fit mode** (geometry, a viewport and UV change only):
+  - **Fit** (default) - preserve aspect ratio, letterbox or pillarbox.
+  - **Fill** - preserve aspect ratio, crop the overflowing edges.
+  - **Stretch** - ignore aspect ratio, fill the window.
+  - **Integer** - largest whole-number scale that fits, centered with borders. Falls back to Fit when the source does not fit at 1x.
+  - **1:1** - native pixels, no scaling, centered. Cropped when the window is smaller than the source.
+- **Filter** (sampling):
+  - Bilinear by default, Lanczos as a quality option.
+  - Nearest-neighbor for pixel-art and retro sources. Combined with Integer fit mode it gives pixel-exact output.
+  - An FSR1-style spatial upscaler as an optional later addition, written as one more shader in the same pass.
 
 No CPU scaling, and no upscaled frames are stored or kept between presents.
 
@@ -36,6 +43,7 @@ No CPU scaling, and no upscaled frames are stored or kept between presents.
 - **Highest resolution first, then frame rate** - picks 4K60 MJPEG over 1080p60 uncompressed on many USB devices, which is worse on both artifacts and latency for typical game content. Kept as the opt-in "prefer resolution" setting.
 - **Highest frame rate first** - pays bandwidth and decode cost for frames a 60 Hz display never shows.
 - **Letting the card scale to the window size** - loses source detail and changes mode on every window resize.
+- **Fit mode and filter as one combined setting** (for example "pixel-perfect") - couples geometry and sampling, and multiplies the options instead of adding them.
 - **Scaling in a separate pass or on the CPU** - adds a copy and latency to the present path for no quality gain.
 
 ## Consequences
