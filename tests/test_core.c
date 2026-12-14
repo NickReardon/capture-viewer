@@ -319,6 +319,11 @@ static void test_command_line(void)
     EXPECT_TRUE(!settings_parse_command_line(3, bad_delay, &options, error_message, sizeof(error_message)));
     char* dump_without_screenshot[] = {"capture_viewer", "--dump-yuv", "planes"};
     EXPECT_TRUE(!settings_parse_command_line(3, dump_without_screenshot, &options, error_message, sizeof(error_message)));
+    char* input_frame[] = {"capture_viewer", "--input-frame", "frame.mjpg"};
+    EXPECT_TRUE(settings_parse_command_line(3, input_frame, &options, error_message, sizeof(error_message)));
+    EXPECT_TRUE(SDL_strcmp(options.input_frame_path, "frame.mjpg") == 0);
+    char* input_frame_with_device[] = {"capture_viewer", "--input-frame", "frame.mjpg", "--device", "ShadowCast"};
+    EXPECT_TRUE(!settings_parse_command_line(5, input_frame_with_device, &options, error_message, sizeof(error_message)));
 
     ModeRequest request;
     EXPECT_TRUE(settings_parse_mode_request("@60", &request) && request.width == 0 && request.frame_rate == 60.0f);
@@ -357,6 +362,75 @@ static void test_device_name_matching(void)
     EXPECT_TRUE(!device_names_match("", "Anything"));
 }
 
+static void test_still_source(void)
+{
+    CaptureStillSource source;
+
+    // Planes as --dump-yuv writes them, round-tripped exactly. Written to the working directory.
+    Uint8 luma[6 * 4];
+    Uint8 chroma[3 * 2 * 2];
+    for (size_t index = 0; index < sizeof(luma); ++index)
+    {
+        luma[index] = (Uint8)(index * 7);
+    }
+    for (size_t index = 0; index < sizeof(chroma); ++index)
+    {
+        chroma[index] = (Uint8)(200 - index);
+    }
+    EXPECT_TRUE(SDL_SaveFile("still_test_luma_6x4.raw", luma, sizeof(luma)));
+    EXPECT_TRUE(SDL_SaveFile("still_test_cbcr_3x2.raw", chroma, sizeof(chroma)));
+    EXPECT_TRUE(capture_still_source_load("still_test_luma_6x4.raw", &source));
+    EXPECT_TRUE(source.spec.format == SDL_PIXELFORMAT_NV12 && source.spec.width == 6 && source.spec.height == 4);
+    EXPECT_TRUE(source.spec.framerate_numerator == CAPTURE_STILL_SOURCE_FRAME_RATE);
+    EXPECT_TRUE(source.planes.chroma_width == 3 && source.planes.chroma_height == 2);
+    EXPECT_TRUE(source.planes.luma_plane != NULL && SDL_memcmp(source.planes.luma_plane, luma, sizeof(luma)) == 0);
+    EXPECT_TRUE(source.planes.chroma_plane != NULL && SDL_memcmp(source.planes.chroma_plane, chroma, sizeof(chroma)) == 0);
+    EXPECT_TRUE(SDL_strcmp(source.name, "still_test_luma_6x4.raw") == 0);
+
+    // The still source becomes the first catalog entry with its one mode, which Auto picks.
+    DeviceCatalog catalog;
+    SDL_zero(catalog);
+    EXPECT_TRUE(device_catalog_add_still_source(&catalog, &source));
+    const CameraEntry* entry = device_catalog_find_camera(&catalog, CAPTURE_STILL_SOURCE_ID);
+    EXPECT_TRUE(entry == &catalog.cameras[0] && entry->mode_count == 1 && entry->preferred_mode_index == 0);
+    EXPECT_TRUE(entry != NULL && SDL_strcmp(entry->name, "File: still_test_luma_6x4.raw") == 0);
+    device_catalog_free(&catalog);
+    capture_still_source_free(&source);
+
+    // Wrong luma size, missing chroma file and an unrecognized name all fail cleanly.
+    EXPECT_TRUE(SDL_SaveFile("still_test_luma_8x4.raw", luma, sizeof(luma)));
+    EXPECT_TRUE(!capture_still_source_load("still_test_luma_8x4.raw", &source));
+    EXPECT_TRUE(SDL_SaveFile("still_lone_luma_6x4.raw", luma, sizeof(luma)));
+    EXPECT_TRUE(!capture_still_source_load("still_lone_luma_6x4.raw", &source));
+    EXPECT_TRUE(SDL_SaveFile("still_unnamed.raw", luma, sizeof(luma)));
+    EXPECT_TRUE(!capture_still_source_load("still_unnamed.raw", &source));
+    EXPECT_TRUE(!capture_still_source_load("still_does_not_exist.mjpg", &source));
+    EXPECT_TRUE(source.planes.luma_plane == NULL && source.packet == NULL);
+
+    // A capture card style MJPEG packet: 4:2:2, full range, flat mid gray. Decoding needs FFmpeg.
+    const char* mjpeg_path = CAPTURE_VIEWER_TEST_DATA_DIR "/still_gray_64x32_422.mjpg";
+    const bool mjpeg_loaded = capture_still_source_load(mjpeg_path, &source);
+    EXPECT_TRUE(mjpeg_loaded == capture_has_mjpeg_support());
+    if (mjpeg_loaded)
+    {
+        EXPECT_TRUE(source.spec.format == SDL_PIXELFORMAT_MJPG && source.spec.width == 64 && source.spec.height == 32);
+        EXPECT_TRUE(source.planes.chroma_width == 32 && source.planes.chroma_height == 32);
+        EXPECT_TRUE(source.planes.reported_range == COLOR_RANGE_FULL);
+        EXPECT_TRUE(source.packet != NULL && source.packet_size > 0);
+        int largest_error = 0;
+        for (size_t index = 0; index < (size_t)64 * 32; ++index)
+        {
+            largest_error = SDL_max(largest_error, SDL_abs((int)source.planes.luma_plane[index] - 128));
+        }
+        for (size_t index = 0; index < (size_t)32 * 32 * 2; ++index)
+        {
+            largest_error = SDL_max(largest_error, SDL_abs((int)source.planes.chroma_plane[index] - 128));
+        }
+        EXPECT_TRUE(largest_error <= 1);
+        capture_still_source_free(&source);
+    }
+}
+
 int main(int argc, char* argv[])
 {
     (void)argc;
@@ -370,6 +444,7 @@ int main(int argc, char* argv[])
     test_mode_picker();
     test_command_line();
     test_device_name_matching();
+    test_still_source();
     if (failure_count > 0)
     {
         fprintf(stderr, "%d expectation(s) failed\n", failure_count);

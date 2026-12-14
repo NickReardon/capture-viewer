@@ -67,6 +67,23 @@ capture_viewer --mode 1920x1080@60:NV12 --range limited --screenshot nv12_limite
 
 `--run-seconds` prints one `summary key=value` line on stdout with delivered and presented fps, latency, skipped frames, and the range and matrix in use. `--screenshot` saves one frame at source resolution with no scaling or overlay. `--dump-yuv` also writes the raw luma and CbCr planes. Exit codes: 0 ok, 2 bad arguments or no matching device or mode, 3 the mode delivered under 80% of its frame rate, 4 no frames or the screenshot failed. Use the debug build on Windows so stdout and the log reach the console.
 
+### Replaying one captured frame
+
+`--input-frame <file>` replaces the device with a still source that loops one frame at 60 fps through the normal decode, upload and render path. With identical input, color comparisons are not disturbed by a moving scene.
+
+```
+# Grab one raw MJPEG packet from the card (Windows, DirectShow), then render it several ways.
+# "ffmpeg -list_devices true -f dshow -i dummy" prints the exact device name.
+ffmpeg -f dshow -video_size 1920x1080 -framerate 60 -vcodec mjpeg -i video="<device name>" -frames:v 1 -c copy -f mjpeg frame.mjpg
+capture_viewer --input-frame frame.mjpg --screenshot auto.png
+capture_viewer --input-frame frame.mjpg --range limited --matrix 709 --screenshot limited_709.png
+
+# Replay planes saved by --dump-yuv: pass the luma file, the CbCr file beside it is found by name.
+capture_viewer --input-frame nv12_limited_luma_1920x1080.raw --range full --matrix 601 --screenshot replay.png
+```
+
+An MJPEG packet is decoded on every tick, like a device frame. Dumped planes carry no color metadata, so pass `--range` and `--matrix` to match the original run. Without them, Auto falls back to the ADR 0008 defaults. The source shows in the device list as `File: <name>`.
+
 ## License
 
 To be decided. FFmpeg is built as LGPL and linked dynamically so the project's own license stays open.

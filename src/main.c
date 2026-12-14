@@ -48,6 +48,8 @@ typedef struct App
     SDL_Window* window;
     RenderContext render;
     CaptureContext capture;
+    CaptureStillSource still_source; // Loaded from --input-frame, read by the capture thread.
+    bool has_still_source;
     AudioContext audio;
     DeviceCatalog catalog;
     Settings settings;
@@ -423,6 +425,10 @@ static void app_refresh_dirty_catalogs(App* app)
     if (app->camera_catalog_dirty)
     {
         device_catalog_refresh_cameras(&app->catalog, app_display_refresh_hz(app));
+        if (app->has_still_source && !device_catalog_add_still_source(&app->catalog, &app->still_source))
+        {
+            LOG_ERROR(LOG_CHANNEL_DEVICE, "Adding the still source to the device list failed");
+        }
     }
     if (app->audio_catalog_dirty)
     {
@@ -622,6 +628,8 @@ static void app_shutdown(App* app)
     LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Shutting down");
     audio_close(&app->audio);
     capture_stop(&app->capture);
+    capture_still_source_free(&app->still_source);
+    app->has_still_source = false;
     if (app->imgui_ready)
     {
         ui_backend_shutdown();
@@ -666,7 +674,8 @@ static bool app_init(App* app)
         goto failed;
     }
     const Uint32 wake_event_type = SDL_RegisterEvents(1);
-    if (wake_event_type == 0 || !capture_start(&app->capture, wake_event_type))
+    const CaptureStillSource* still_source = app->has_still_source ? &app->still_source : NULL;
+    if (wake_event_type == 0 || !capture_start(&app->capture, wake_event_type, still_source))
     {
         LOG_ERROR(LOG_CHANNEL_CAPTURE, "Capture thread start failed");
         goto failed;
@@ -714,6 +723,10 @@ static void app_apply_command_line(App* app)
             return;
         }
         settings->camera_id = match->id;
+    }
+    if (app->has_still_source)
+    {
+        settings->camera_id = CAPTURE_STILL_SOURCE_ID;
     }
     if (options->has_mode)
     {
@@ -993,6 +1006,15 @@ int main(int argc, char* argv[])
     SDL_zero(app);
     app.options = &options;
     app.is_test_run = options.run_seconds > 0.0f || options.screenshot_path[0] != '\0';
+    if (options.input_frame_path[0] != '\0')
+    {
+        if (!capture_still_source_load(options.input_frame_path, &app.still_source))
+        {
+            diagnostics_mark_clean_exit();
+            return 2;
+        }
+        app.has_still_source = true;
+    }
     if (!app_init(&app))
     {
         diagnostics_mark_clean_exit();

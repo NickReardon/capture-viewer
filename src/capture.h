@@ -113,6 +113,28 @@ typedef struct CaptureRequest
 
 typedef struct MjpegDecoder MjpegDecoder;
 
+// Still source: one captured frame from a file, replayed through the normal capture path in place of
+// a device. It appears in the device catalog under CAPTURE_STILL_SOURCE_ID. Every tick the capture
+// thread publishes it again, decoding an MJPEG packet each time the way a device frame would be.
+// Ceiling: one frame looped at a fixed 60 fps. Upgrade: the replay backend (#7) with recorded timing.
+#define CAPTURE_STILL_SOURCE_ID ((SDL_CameraID)0xFFFFFFFFu)
+#define CAPTURE_STILL_SOURCE_FRAME_RATE 60
+
+typedef struct CaptureStillSource
+{
+    char name[128];       // File name without directories.
+    SDL_CameraSpec spec;  // MJPG for a packet, NV12 for dumped planes (whatever their chroma size).
+    Uint8* packet;        // MJPEG only, the file's bytes.
+    size_t packet_size;
+    CaptureFrame planes;  // Decoded at load for MJPEG, read from the files for dumped planes.
+} CaptureStillSource;
+
+// Loads a raw MJPEG packet (detected by its JPEG start marker) or planes written by --dump-yuv,
+// given the path of the luma file (<prefix>_luma_<W>x<H>.raw, with <prefix>_cbcr_<CW>x<CH>.raw beside it).
+// Dumped planes carry no color metadata, so Auto color falls back to ADR 0008 defaults.
+bool capture_still_source_load(const char* path, CaptureStillSource* out_source);
+void capture_still_source_free(CaptureStillSource* source);
+
 typedef struct CaptureContext
 {
     SDL_Thread* thread;
@@ -126,14 +148,21 @@ typedef struct CaptureContext
 
     CaptureFramePool pool;
 
+    // Set before the thread starts and never changed, so the thread reads it without a channel. NULL
+    // when no still source was given.
+    const CaptureStillSource* still_source;
+
     // Capture thread only.
     SDL_Camera* camera;
     SDL_CameraSpec active_spec;
     MjpegDecoder* mjpeg_decoder;
+    bool is_still_source_open;
+    Uint64 next_still_frame_ns;
     Uint64 next_sequence;
 } CaptureContext;
 
-bool capture_start(CaptureContext* context, Uint32 wake_event_type);
+// still_source may be NULL. It must outlive capture_stop.
+bool capture_start(CaptureContext* context, Uint32 wake_event_type, const CaptureStillSource* still_source);
 void capture_stop(CaptureContext* context);
 // Returns false when an earlier command is still pending. The caller retries on a later frame.
 bool capture_request_open(CaptureContext* context, SDL_CameraID camera_id, const SDL_CameraSpec* spec);

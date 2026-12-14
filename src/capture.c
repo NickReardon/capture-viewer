@@ -492,6 +492,135 @@ static bool mjpeg_decoder_decode(MjpegDecoder* decoder, const Uint8* data, size_
 
 #endif
 
+// Still source
+
+static bool capture_still_source_load_planes(const char* path, const char* name, CaptureStillSource* source)
+{
+    const char* marker = SDL_strstr(name, "_luma_");
+    int width = 0;
+    int height = 0;
+    if (marker == NULL || SDL_sscanf(marker + 6, "%dx%d", &width, &height) != 2 || width <= 0 || height <= 0 ||
+        width > 16384 || height > 16384)
+    {
+        LOG_ERROR(LOG_CHANNEL_CAPTURE, "%s is not a JPEG and not named like a --dump-yuv luma plane "
+                                       "(<prefix>_luma_<W>x<H>.raw)", name);
+        return false;
+    }
+    size_t luma_size = 0;
+    Uint8* luma_data = (Uint8*)SDL_LoadFile(path, &luma_size);
+    Uint8* chroma_data = NULL;
+    size_t chroma_size = 0;
+    bool loaded = false;
+    if (luma_data == NULL || luma_size != (size_t)width * (size_t)height)
+    {
+        LOG_ERROR(LOG_CHANNEL_CAPTURE, "%s: expected %d bytes of luma", name, width * height);
+        goto cleanup;
+    }
+
+    // The chroma file sits beside the luma file. Its size is 4:2:0, 4:2:2 or 4:4:4 depending on the source.
+    const int prefix_length = (int)((marker - name) + (name - path));
+    const int chroma_sizes[3][2] = {{(width + 1) / 2, (height + 1) / 2}, {(width + 1) / 2, height}, {width, height}};
+    int chroma_width = 0;
+    int chroma_height = 0;
+    for (int candidate = 0; candidate < 3 && chroma_data == NULL; ++candidate)
+    {
+        char chroma_path[1024];
+        SDL_snprintf(chroma_path, sizeof(chroma_path), "%.*s_cbcr_%dx%d.raw", prefix_length, path,
+                     chroma_sizes[candidate][0], chroma_sizes[candidate][1]);
+        chroma_data = (Uint8*)SDL_LoadFile(chroma_path, &chroma_size);
+        chroma_width = chroma_sizes[candidate][0];
+        chroma_height = chroma_sizes[candidate][1];
+    }
+    if (chroma_data == NULL || chroma_size != (size_t)chroma_width * (size_t)chroma_height * 2)
+    {
+        LOG_ERROR(LOG_CHANNEL_CAPTURE, "%s: no matching <prefix>_cbcr_<CW>x<CH>.raw beside it", name);
+        goto cleanup;
+    }
+    if (!capture_frame_reserve(&source->planes, width, height, chroma_width, chroma_height))
+    {
+        goto cleanup;
+    }
+    SDL_memcpy(source->planes.luma_plane, luma_data, luma_size);
+    SDL_memcpy(source->planes.chroma_plane, chroma_data, chroma_size);
+    source->spec.format = SDL_PIXELFORMAT_NV12;
+    loaded = true;
+
+cleanup:
+    SDL_free(luma_data);
+    SDL_free(chroma_data);
+    return loaded;
+}
+
+bool capture_still_source_load(const char* path, CaptureStillSource* out_source)
+{
+    SDL_zerop(out_source);
+    const char* name = path;
+    for (const char* character = path; *character != '\0'; ++character)
+    {
+        if (*character == '/' || *character == '\\')
+        {
+            name = character + 1;
+        }
+    }
+    SDL_strlcpy(out_source->name, name, sizeof(out_source->name));
+
+    MjpegDecoder* decoder = NULL;
+    size_t file_size = 0;
+    Uint8* file_data = (Uint8*)SDL_LoadFile(path, &file_size);
+    if (file_data == NULL)
+    {
+        LOG_ERROR(LOG_CHANNEL_CAPTURE, "Reading %s failed: %s", path, SDL_GetError());
+        goto failed;
+    }
+    if (file_size >= 3 && file_data[0] == 0xFF && file_data[1] == 0xD8 && file_data[2] == 0xFF)
+    {
+        // Decoded once here to learn the size and validate the file. The capture thread decodes it again per frame.
+        decoder = mjpeg_decoder_create();
+        if (decoder == NULL || !mjpeg_decoder_decode(decoder, file_data, file_size, &out_source->planes))
+        {
+            LOG_ERROR(LOG_CHANNEL_CAPTURE, "%s: MJPEG decode failed", name);
+            goto failed;
+        }
+        out_source->spec.format = SDL_PIXELFORMAT_MJPG;
+        out_source->packet = file_data;
+        out_source->packet_size = file_size;
+        file_data = NULL;
+    }
+    else
+    {
+        SDL_free(file_data);
+        file_data = NULL;
+        if (!capture_still_source_load_planes(path, name, out_source))
+        {
+            goto failed;
+        }
+    }
+    mjpeg_decoder_destroy(decoder);
+    out_source->spec.width = out_source->planes.width;
+    out_source->spec.height = out_source->planes.height;
+    out_source->spec.framerate_numerator = CAPTURE_STILL_SOURCE_FRAME_RATE;
+    out_source->spec.framerate_denominator = 1;
+    char mode_description[96];
+    capture_describe_mode(&out_source->spec, mode_description, sizeof(mode_description));
+    LOG_INFO(LOG_CHANNEL_CAPTURE, "Still source %s: %s, chroma %dx%d", name, mode_description,
+             out_source->planes.chroma_width, out_source->planes.chroma_height);
+    return true;
+
+failed:
+    mjpeg_decoder_destroy(decoder);
+    SDL_free(file_data);
+    capture_still_source_free(out_source);
+    return false;
+}
+
+void capture_still_source_free(CaptureStillSource* source)
+{
+    SDL_free(source->packet);
+    SDL_free(source->planes.luma_plane);
+    SDL_free(source->planes.chroma_plane);
+    SDL_zerop(source);
+}
+
 // Capture thread
 
 static void capture_post_event(const CaptureContext* context, CaptureEventCode code)
@@ -545,6 +674,11 @@ static void capture_close_device(CaptureContext* context)
         context->camera = NULL;
         LOG_INFO(LOG_CHANNEL_CAPTURE, "Camera closed");
     }
+    if (context->is_still_source_open)
+    {
+        context->is_still_source_open = false;
+        LOG_INFO(LOG_CHANNEL_CAPTURE, "Still source closed");
+    }
     mjpeg_decoder_destroy(context->mjpeg_decoder);
     context->mjpeg_decoder = NULL;
     SDL_zero(context->active_spec);
@@ -552,10 +686,17 @@ static void capture_close_device(CaptureContext* context)
 
 static bool capture_open_device(CaptureContext* context, const CaptureRequest* request)
 {
+    const bool is_still_source = request->camera_id == CAPTURE_STILL_SOURCE_ID;
+    if (is_still_source && context->still_source == NULL)
+    {
+        LOG_ERROR(LOG_CHANNEL_CAPTURE, "Still source requested but none was loaded");
+        return false;
+    }
     char mode_description[96];
     capture_describe_mode(&request->spec, mode_description, sizeof(mode_description));
+    const char* camera_name = is_still_source ? context->still_source->name : SDL_GetCameraName(request->camera_id);
     LOG_INFO(LOG_CHANNEL_CAPTURE, "Opening camera %u (%s) as %s", (unsigned)request->camera_id,
-             SDL_GetCameraName(request->camera_id), mode_description);
+             camera_name != NULL ? camera_name : "unnamed", mode_description);
 
     if (request->spec.format == SDL_PIXELFORMAT_MJPG)
     {
@@ -564,6 +705,14 @@ static bool capture_open_device(CaptureContext* context, const CaptureRequest* r
         {
             goto failed;
         }
+    }
+
+    if (is_still_source)
+    {
+        context->is_still_source_open = true;
+        context->active_spec = request->spec;
+        context->next_still_frame_ns = SDL_GetTicksNS();
+        return true;
     }
 
     // The spec is one the device advertises, so SDL passes frames through without converting them.
@@ -640,6 +789,54 @@ static bool capture_poll_frame(CaptureContext* context)
     return true;
 }
 
+// Publishes the still source again once per tick. Returns false while the next tick is not due.
+static bool capture_poll_still_frame(CaptureContext* context)
+{
+    const Uint64 now_ns = SDL_GetTicksNS();
+    if (now_ns < context->next_still_frame_ns)
+    {
+        return false;
+    }
+    const Uint64 period_ns = SDL_NS_PER_SECOND / CAPTURE_STILL_SOURCE_FRAME_RATE;
+    context->next_still_frame_ns += period_ns;
+    if (context->next_still_frame_ns <= now_ns)
+    {
+        context->next_still_frame_ns = now_ns + period_ns;
+    }
+
+    const CaptureStillSource* source = context->still_source;
+    CaptureFrame* frame = capture_frame_pool_capture_slot(&context->pool);
+    bool filled = false;
+    if (source->spec.format == SDL_PIXELFORMAT_MJPG)
+    {
+        filled = mjpeg_decoder_decode(context->mjpeg_decoder, source->packet, source->packet_size, frame);
+    }
+    else
+    {
+        const CaptureFrame* planes = &source->planes;
+        filled = capture_frame_reserve(frame, planes->width, planes->height, planes->chroma_width, planes->chroma_height);
+        if (filled)
+        {
+            SDL_memcpy(frame->luma_plane, planes->luma_plane, (size_t)planes->width * (size_t)planes->height);
+            SDL_memcpy(frame->chroma_plane, planes->chroma_plane,
+                       (size_t)planes->chroma_width * (size_t)planes->chroma_height * 2);
+            frame->reported_range = COLOR_RANGE_UNKNOWN;
+            frame->reported_matrix = COLOR_MATRIX_UNKNOWN;
+        }
+    }
+    if (!filled)
+    {
+        return true;
+    }
+    frame->device_timestamp_ns = now_ns;
+    frame->acquired_ticks_ns = now_ns;
+    frame->ready_ticks_ns = SDL_GetTicksNS();
+    frame->sequence = ++context->next_sequence;
+    capture_frame_pool_publish(&context->pool);
+    capture_post_event(context, CAPTURE_EVENT_FRAME_READY);
+    return true;
+}
+
 static int SDLCALL capture_thread_main(void* user_data)
 {
     CaptureContext* context = (CaptureContext*)user_data;
@@ -667,6 +864,14 @@ static int SDLCALL capture_thread_main(void* user_data)
             continue;
         }
 
+        if (context->is_still_source_open)
+        {
+            if (!capture_poll_still_frame(context))
+            {
+                SDL_DelayPrecise(SDL_US_TO_NS(500));
+            }
+            continue;
+        }
         if (context->camera == NULL)
         {
             SDL_Delay(10);
@@ -693,10 +898,11 @@ static int SDLCALL capture_thread_main(void* user_data)
 
 // Main thread API
 
-bool capture_start(CaptureContext* context, Uint32 wake_event_type)
+bool capture_start(CaptureContext* context, Uint32 wake_event_type, const CaptureStillSource* still_source)
 {
     SDL_zerop(context);
     context->wake_event_type = wake_event_type;
+    context->still_source = still_source;
     capture_frame_pool_init(&context->pool);
     SDL_SetAtomicInt(&context->command, CAPTURE_COMMAND_NONE);
     context->thread = SDL_CreateThread(capture_thread_main, "capture", context);
