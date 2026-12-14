@@ -101,5 +101,5 @@ Out-of-scope problems found along the way become new issues, not inline fixes.
 
 ## CI
 
-- `.github/workflows/governance.yml` fails `task/*` and `fix/*` pull requests that touch a governance file. It runs from the base branch, so a pull request cannot disable it.
+- The `governance` job in `.github/workflows/ci.yml` fails `task/*` and `fix/*` pull requests that touch a governance file. It runs from the pull request's copy of the workflow, so editing the workflow in a task PR is itself a violation that review must catch.
 - `.github/workflows/ci.yml` builds and tests every pull request. It is inactive until `CMakeLists.txt` exists, then runs the `ci-linux-asan`, `ci-linux-tsan` and `ci-windows` presets from `CMakePresets.json` (configure, build, test), using the vcpkg toolchain from `$env{VCPKG_ROOT}`. Task 1.1 creates the presets.

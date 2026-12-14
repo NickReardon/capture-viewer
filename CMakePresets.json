@@ -83,10 +83,12 @@
     },
     {
       "name": "ci-windows",
-      "displayName": "CI Windows MSVC",
+      "displayName": "CI Windows MSVC (Debug app, release-only vcpkg dependencies)",
       "inherits": "windows-base",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug"
+        "CMAKE_BUILD_TYPE": "Debug",
+        "VCPKG_TARGET_TRIPLET": "x64-windows-release",
+        "VCPKG_HOST_TRIPLET": "x64-windows-release"
       }
     }
   ],
@@ -103,6 +105,13 @@
     { "name": "linux-debug", "configurePreset": "linux-debug", "output": { "outputOnFailure": true } },
     { "name": "ci-linux-asan", "configurePreset": "ci-linux-asan", "output": { "outputOnFailure": true } },
     { "name": "ci-linux-tsan", "configurePreset": "ci-linux-tsan", "output": { "outputOnFailure": true } },
-    { "name": "ci-windows", "configurePreset": "ci-windows", "output": { "outputOnFailure": true } }
+    {
+      "name": "ci-windows",
+      "configurePreset": "ci-windows",
+      "output": { "outputOnFailure": true },
+      "environment": {
+        "PATH": "${sourceDir}/build/ci-windows/vcpkg_installed/x64-windows-release/bin;$penv{PATH}"
+      }
+    }
   ]
 }
