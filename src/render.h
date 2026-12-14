@@ -59,6 +59,11 @@ RenderResult render_frame(RenderContext* context, const CaptureFrame* new_frame,
                           const RenderOverlay* overlay);
 void render_clear_video(RenderContext* context);
 
+// Renders the last uploaded frame again at its source resolution, with no overlay or window scaling,
+// reads it back and saves it as PNG. Waits on the GPU, so it is for testing only and never runs in
+// the normal present path (ADR 0003).
+bool render_save_screenshot(RenderContext* context, const RenderColorConversion* color, const char* path);
+
 // Pure helpers, exposed for tests.
 SDL_FRect render_compute_fit_rect(int source_width, int source_height, int target_width, int target_height);
 void render_compute_color_conversion(ColorMatrix matrix, ColorRange range, RenderColorConversion* out_conversion);

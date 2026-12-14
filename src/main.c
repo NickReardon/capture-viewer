@@ -12,6 +12,8 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
+#include <stdio.h>
+
 
 #define CIMGUI_DEFINE_ENUMS_AND_STRUCTS
 #include "cimgui.h"
@@ -20,6 +22,13 @@ typedef struct FrameStatistics
 {
     Uint64 window_start_ns;
     Uint64 window_start_sequence;
+    // Totals since the mode opened, for the command line summary.
+    Uint64 total_first_ns;
+    Uint64 total_first_sequence;
+    Uint64 total_last_ns;
+    Uint64 total_presented;
+    double total_latency_sum_ms;
+    double total_latency_max_ms;
     Uint64 mode_opened_ns;       // When the current mode started delivering, for the heartbeat.
     Uint64 next_heartbeat_ns;
     Uint32 presented_in_window;
@@ -59,6 +68,15 @@ typedef struct App
     bool audio_catalog_dirty;
     bool imgui_ready;
     bool running;
+
+    // Command line test run.
+    const CommandLineOptions* options;
+    bool command_line_applied;
+    bool is_test_run;
+    bool screenshot_done;
+    Uint64 started_ns;
+    Uint64 capture_opened_ns;
+    int exit_code;
 } App;
 
 // Logging
@@ -290,9 +308,16 @@ static void app_handle_capture_event(App* app, Sint32 code)
         SDL_zero(app->statistics);
         capture_describe_mode(&app->requested_spec, app->active_mode, sizeof(app->active_mode));
         LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Mode running: %s", app->active_mode);
+        app->capture_opened_ns = SDL_GetTicksNS();
         break;
     case CAPTURE_EVENT_OPEN_FAILED:
         app->capture_state = "Open failed, see log";
+        if (app->is_test_run)
+        {
+            LOG_ERROR(LOG_CHANNEL_DIAGNOSTICS, "Test run: capture open failed");
+            app->exit_code = 4;
+            app->running = false;
+        }
         render_clear_video(&app->render);
         app->window_needs_redraw = true;
         break;
@@ -431,6 +456,18 @@ static void app_record_presented_frame(App* app, const CaptureFrame* frame)
     {
         statistics->window_start_ns = now_ns;
         statistics->window_start_sequence = frame->sequence;
+    }
+    if (statistics->total_first_ns == 0)
+    {
+        statistics->total_first_ns = now_ns;
+        statistics->total_first_sequence = frame->sequence;
+    }
+    statistics->total_last_ns = now_ns;
+    ++statistics->total_presented;
+    statistics->total_latency_sum_ms += latency_ms;
+    if (latency_ms > statistics->total_latency_max_ms)
+    {
+        statistics->total_latency_max_ms = latency_ms;
     }
     ++statistics->presented_in_window;
     statistics->latency_sum_ms += latency_ms;
@@ -650,6 +687,214 @@ failed:
     return false;
 }
 
+// Command line
+
+static void app_apply_command_line(App* app)
+{
+    const CommandLineOptions* options = app->options;
+    app->command_line_applied = true;
+    Settings* settings = &app->settings;
+
+    if (options->device_name[0] != '\0')
+    {
+        const CameraEntry* match = NULL;
+        for (int camera_index = 0; camera_index < app->catalog.camera_count; ++camera_index)
+        {
+            if (SDL_strcasestr(app->catalog.cameras[camera_index].name, options->device_name) != NULL)
+            {
+                match = &app->catalog.cameras[camera_index];
+                break;
+            }
+        }
+        if (match == NULL)
+        {
+            LOG_ERROR(LOG_CHANNEL_DEVICE, "No video device matches '%s'. Run with --list-modes to see them.", options->device_name);
+            app->exit_code = 2;
+            app->running = false;
+            return;
+        }
+        settings->camera_id = match->id;
+    }
+    if (options->has_mode)
+    {
+        const CameraEntry* camera = device_catalog_find_camera(&app->catalog, settings->camera_id);
+        const int mode_index = camera != NULL ? settings_match_mode_request(camera, &options->mode) : -1;
+        if (mode_index < 0)
+        {
+            LOG_ERROR(LOG_CHANNEL_DEVICE, "No mode on '%s' matches the --mode request. Run with --list-modes to see them.",
+                      camera != NULL ? camera->name : "no device");
+            app->exit_code = 2;
+            app->running = false;
+            return;
+        }
+        settings->manual_mode = camera->modes[mode_index];
+    }
+    settings->range_override = options->range;
+    settings->matrix_override = options->matrix;
+    if (options->audio_delay_ms >= 0)
+    {
+        settings->audio_delay_ms = options->audio_delay_ms;
+    }
+    if (options->hide_overlay)
+    {
+        settings->overlay_visible = false;
+    }
+}
+
+static bool app_write_plane(const char* path, const Uint8* data, size_t size)
+{
+    SDL_IOStream* stream = SDL_IOFromFile(path, "wb");
+    if (stream == NULL)
+    {
+        LOG_ERROR(LOG_CHANNEL_DIAGNOSTICS, "Opening %s failed: %s", path, SDL_GetError());
+        return false;
+    }
+    const bool written = SDL_WriteIO(stream, data, size) == size;
+    SDL_CloseIO(stream);
+    if (written)
+    {
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Wrote %s", path);
+    }
+    return written;
+}
+
+// Raw planes as the shader receives them: 8-bit luma, then interleaved Cb and Cr at chroma resolution.
+static bool app_dump_frame_planes(const CaptureFrame* frame, const char* prefix)
+{
+    char path[COMMAND_LINE_PATH_CAPACITY + 64];
+    SDL_snprintf(path, sizeof(path), "%s_luma_%dx%d.raw", prefix, frame->width, frame->height);
+    bool succeeded = app_write_plane(path, frame->luma_plane, (size_t)frame->width * (size_t)frame->height);
+    SDL_snprintf(path, sizeof(path), "%s_cbcr_%dx%d.raw", prefix, frame->chroma_width, frame->chroma_height);
+    succeeded &= app_write_plane(path, frame->chroma_plane, (size_t)frame->chroma_width * (size_t)frame->chroma_height * 2);
+    return succeeded;
+}
+
+static void app_advance_test_run(App* app, const CaptureFrame* presented_frame)
+{
+    const CommandLineOptions* options = app->options;
+    const Uint64 now_ns = SDL_GetTicksNS();
+    const Uint64 longest_wait_ns =
+        (Uint64)((double)SDL_max(options->run_seconds, options->screenshot_after_seconds) * 1.0e9) + 15 * SDL_NS_PER_SECOND;
+
+    if (app->capture_opened_ns == 0 || app->statistics.total_presented == 0)
+    {
+        if (now_ns - app->started_ns > longest_wait_ns)
+        {
+            LOG_ERROR(LOG_CHANNEL_DIAGNOSTICS, "Test run: no frames arrived");
+            app->exit_code = 4;
+            app->running = false;
+        }
+        return;
+    }
+    const double seconds_since_open = (double)(now_ns - app->capture_opened_ns) / 1.0e9;
+
+    if (options->screenshot_path[0] != '\0' && !app->screenshot_done && presented_frame != NULL &&
+        seconds_since_open >= (double)options->screenshot_after_seconds)
+    {
+        app->screenshot_done = true;
+        ColorRange range;
+        ColorMatrix matrix;
+        app_resolve_color(app, &range, &matrix);
+        RenderColorConversion color;
+        render_compute_color_conversion(matrix, range, &color);
+        bool succeeded = render_save_screenshot(&app->render, &color, options->screenshot_path);
+        if (options->dump_yuv_path[0] != '\0')
+        {
+            succeeded &= app_dump_frame_planes(presented_frame, options->dump_yuv_path);
+        }
+        if (!succeeded)
+        {
+            app->exit_code = 4;
+            app->running = false;
+            return;
+        }
+        if (options->run_seconds <= options->screenshot_after_seconds)
+        {
+            app->running = false;
+            return;
+        }
+    }
+    if (options->run_seconds > 0.0f && seconds_since_open >= (double)options->run_seconds)
+    {
+        app->running = false;
+    }
+}
+
+// One line on stdout, key=value, for scripts. Sets exit code 3 or 4 when the run did not deliver.
+static void app_print_test_summary(App* app)
+{
+    const FrameStatistics* statistics = &app->statistics;
+    const CameraEntry* camera = device_catalog_find_camera(&app->catalog, app->settings.camera_id);
+    const double elapsed_seconds = (double)(statistics->total_last_ns - statistics->total_first_ns) / 1.0e9;
+    const double delivered_frame_rate =
+        elapsed_seconds > 0.0 ? (double)(statistics->last_sequence - statistics->total_first_sequence) / elapsed_seconds : 0.0;
+    const double presented_frame_rate =
+        elapsed_seconds > 0.0 ? (double)(statistics->total_presented - 1) / elapsed_seconds : 0.0;
+    const double requested_frame_rate = (double)capture_spec_frame_rate(&app->requested_spec);
+    const bool is_under_delivering =
+        requested_frame_rate > 0.0 && delivered_frame_rate < requested_frame_rate * (double)UNDER_DELIVERY_RATIO;
+    ColorRange range;
+    ColorMatrix matrix;
+    app_resolve_color(app, &range, &matrix);
+
+    if (app->exit_code == 0 && statistics->total_presented < 2)
+    {
+        app->exit_code = 4;
+    }
+    else if (app->exit_code == 0 && is_under_delivering)
+    {
+        app->exit_code = 3;
+    }
+    printf("summary device=\"%s\" mode=\"%s\" seconds=%.1f requested_fps=%.2f delivered_fps=%.2f presented_fps=%.2f "
+           "latency_avg_ms=%.2f latency_max_ms=%.2f skipped=%llu range=%s matrix=%s present=%s audio=%s exit=%d\n",
+           camera != NULL ? camera->name : "none", app->active_mode, elapsed_seconds, requested_frame_rate,
+           delivered_frame_rate, presented_frame_rate,
+           statistics->total_presented > 0 ? statistics->total_latency_sum_ms / (double)statistics->total_presented : 0.0,
+           statistics->total_latency_max_ms, (unsigned long long)statistics->skipped_frame_count, settings_range_token(range),
+           settings_matrix_token(matrix), render_present_mode_name(app->render.present_mode),
+           audio_is_open(&app->audio) ? "on" : "off", app->exit_code);
+    fflush(stdout);
+}
+
+static void app_list_modes(void)
+{
+    if (!SDL_Init(SDL_INIT_AUDIO | SDL_INIT_CAMERA))
+    {
+        fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        return;
+    }
+    DeviceCatalog catalog;
+    SDL_zero(catalog);
+    device_catalog_refresh_cameras(&catalog, 0.0f);
+    device_catalog_refresh_audio(&catalog);
+    for (int camera_index = 0; camera_index < catalog.camera_count; ++camera_index)
+    {
+        const CameraEntry* camera = &catalog.cameras[camera_index];
+        printf("video \"%s\" (%d supported modes, * = Auto pick for a 60 Hz display)\n", camera->name, camera->mode_count);
+        for (int mode_index = 0; mode_index < camera->mode_count; ++mode_index)
+        {
+            const SDL_CameraSpec* mode = &camera->modes[mode_index];
+            const char* format = mode->format == SDL_PIXELFORMAT_MJPG ? "MJPEG"
+                                 : mode->format == SDL_PIXELFORMAT_NV12 ? "NV12"
+                                 : mode->format == SDL_PIXELFORMAT_YUY2 ? "YUY2"
+                                                                        : "UYVY";
+            printf("  %c --mode %dx%d@%.2f:%s\n", mode_index == camera->preferred_mode_index ? '*' : ' ', mode->width,
+                   mode->height, (double)capture_spec_frame_rate(mode), format);
+        }
+    }
+    for (int device_index = 0; device_index < catalog.recording_device_count; ++device_index)
+    {
+        printf("audio input \"%s\"\n", catalog.recording_devices[device_index].name);
+    }
+    for (int device_index = 0; device_index < catalog.playback_device_count; ++device_index)
+    {
+        printf("audio output \"%s\"\n", catalog.playback_devices[device_index].name);
+    }
+    fflush(stdout);
+    device_catalog_free(&catalog);
+    SDL_Quit();
+}
+
 static void app_run(App* app)
 {
     bool retry_soon = false;
@@ -677,6 +922,10 @@ static void app_run(App* app)
         }
 
         app_refresh_dirty_catalogs(app);
+        if (!app->command_line_applied)
+        {
+            app_apply_command_line(app);
+        }
 
         const CaptureFrame* latest_frame = capture_take_latest_frame(&app->capture);
         if (latest_frame != NULL)
@@ -697,29 +946,67 @@ static void app_run(App* app)
             retry_soon = false;
             continue;
         }
+        const CaptureFrame* presented_frame = NULL;
         if (app->pending_frame != NULL || app->window_needs_redraw || app->settings.overlay_visible || retry_soon)
         {
+            const CaptureFrame* drawn_frame = app->pending_frame;
             retry_soon = app_draw(app);
+            if (drawn_frame != NULL && app->pending_frame == NULL)
+            {
+                presented_frame = drawn_frame;
+            }
+        }
+        if (app->is_test_run)
+        {
+            app_advance_test_run(app, presented_frame);
         }
     }
 }
 
 int main(int argc, char* argv[])
 {
-    (void)argc;
-    (void)argv;
     log_init();
     diagnostics_install_exit_handlers();
+
+    static CommandLineOptions options;
+    char error_message[256];
+    if (!settings_parse_command_line(argc, argv, &options, error_message, sizeof(error_message)))
+    {
+        fprintf(stderr, "%s\n\n%s", error_message, command_line_usage);
+        diagnostics_mark_clean_exit();
+        return 2;
+    }
+    if (options.show_help)
+    {
+        printf("%s", command_line_usage);
+        diagnostics_mark_clean_exit();
+        return 0;
+    }
+    if (options.list_modes)
+    {
+        app_list_modes();
+        diagnostics_mark_clean_exit();
+        return 0;
+    }
+
     App app;
     SDL_zero(app);
+    app.options = &options;
+    app.is_test_run = options.run_seconds > 0.0f || options.screenshot_path[0] != '\0';
     if (!app_init(&app))
     {
         diagnostics_mark_clean_exit();
         return 1;
     }
+    app.started_ns = SDL_GetTicksNS();
     app_run(&app);
+    if (app.is_test_run)
+    {
+        app_print_test_summary(&app);
+    }
+    const int exit_code = app.exit_code;
     app_shutdown(&app);
     diagnostics_mark_clean_exit();
     diagnostics_write_raw("[Diagnostics] Exited normally\n");
-    return 0;
+    return exit_code;
 }

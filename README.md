@@ -55,6 +55,18 @@ The `ci-*` presets build without the Linux desktop feature, so their SDL has no 
 
 The overlay opens on start. Pick the video device and, if the audio input was not matched automatically, the capture card's audio input. Raise **Audio delay** until sound lines up with the picture. **F1** hides the overlay and the cursor, **F11** or **Alt+Enter** toggles borderless fullscreen.
 
+## Command line testing
+
+Options preset the same settings the overlay changes. Run `capture_viewer --help` for the full list.
+
+```
+capture_viewer --list-modes
+capture_viewer --device ShadowCast --mode 1280x720@60:MJPEG --run-seconds 10 --no-overlay
+capture_viewer --mode 1920x1080@60:NV12 --range limited --screenshot nv12_limited.png --dump-yuv nv12_limited
+```
+
+`--run-seconds` prints one `summary key=value` line on stdout with delivered and presented fps, latency, skipped frames, and the range and matrix in use. `--screenshot` saves one frame at source resolution with no scaling or overlay. `--dump-yuv` also writes the raw luma and CbCr planes. Exit codes: 0 ok, 2 bad arguments or no matching device or mode, 3 the mode delivered under 80% of its frame rate, 4 no frames or the screenshot failed. Use the debug build on Windows so stdout and the log reach the console.
+
 ## License
 
 To be decided. FFmpeg is built as LGPL and linked dynamically so the project's own license stays open.

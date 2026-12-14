@@ -70,6 +70,48 @@ int settings_find_mode(const CameraEntry* camera, int width, int height, const S
 // Pure name matcher behind device_catalog_match_recording_device, exposed for tests.
 bool device_names_match(const char* camera_name, const char* audio_name);
 
+// Command line for scripted testing. Options preset Settings before the first frame, so they go
+// through settings_apply_changes like any overlay change (ADR 0005).
+
+#define COMMAND_LINE_PATH_CAPACITY 512
+
+// Any part may be missing: "1280x720", "@60", ":MJPEG", "1280x720@59.94:NV12".
+typedef struct ModeRequest
+{
+    int width; // 0 = any.
+    int height;
+    float frame_rate; // 0 = any.
+    SDL_PixelFormat format; // SDL_PIXELFORMAT_UNKNOWN = any.
+} ModeRequest;
+
+typedef struct CommandLineOptions
+{
+    bool show_help;
+    bool list_modes;
+    char device_name[DEVICE_NAME_CAPACITY]; // Case-insensitive substring. Empty = default device.
+    bool has_mode;
+    ModeRequest mode;
+    ColorRange range;   // UNKNOWN = automatic.
+    ColorMatrix matrix; // UNKNOWN = automatic.
+    int audio_delay_ms; // -1 = unset.
+    bool hide_overlay;
+    float run_seconds;  // 0 = until closed.
+    char screenshot_path[COMMAND_LINE_PATH_CAPACITY];
+    float screenshot_after_seconds;
+    char dump_yuv_path[COMMAND_LINE_PATH_CAPACITY];
+} CommandLineOptions;
+
+extern const char* const command_line_usage;
+
+// Returns false with a message in error_message when an argument is unknown or malformed.
+bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_options, char* error_message,
+                                 size_t error_message_size);
+bool settings_parse_mode_request(const char* text, ModeRequest* out_request);
+// Best mode matching every part the request names, or -1.
+int settings_match_mode_request(const CameraEntry* camera, const ModeRequest* request);
+const char* settings_range_token(ColorRange range);
+const char* settings_matrix_token(ColorMatrix matrix);
+
 // Read-only state shown in the overlay.
 typedef struct OverlayStatus
 {

@@ -254,6 +254,301 @@ SDL_AudioDeviceID device_catalog_match_recording_device(const DeviceCatalog* cat
     return 0;
 }
 
+// Command line
+
+const char* const command_line_usage =
+    "Usage: capture_viewer [options]\n"
+    "  --list-modes                 Print video devices, their modes and audio devices, then exit\n"
+    "  --device <name>              Video device whose name contains <name> (case-insensitive)\n"
+    "  --mode <WxH@fps:FORMAT>      Any part may be left out, for example 1280x720, @60, :MJPEG\n"
+    "                               Formats: NV12, YUY2, UYVY, MJPEG\n"
+    "  --range auto|limited|full    Color range override\n"
+    "  --matrix auto|601|709|2020   Color matrix override\n"
+    "  --audio-delay <ms>           Audio delay, 0-500\n"
+    "  --no-overlay                 Start with the overlay hidden\n"
+    "  --run-seconds <s>            Run for <s> seconds after the mode opens, print a summary line, exit\n"
+    "  --screenshot <file.png>      Save one frame at source resolution, then exit unless --run-seconds is longer\n"
+    "  --screenshot-after <s>       Seconds after the mode opens before the screenshot (default 3)\n"
+    "  --dump-yuv <prefix>          With --screenshot, also write the raw luma and CbCr planes\n"
+    "  --help                       Show this text\n"
+    "Exit codes: 0 ok, 1 startup failure, 2 bad arguments or no matching device or mode,\n"
+    "            3 mode delivered under 80% of its frame rate, 4 no frames or screenshot failed\n";
+
+static bool settings_parse_float(const char* text, float minimum, float maximum, float* out_value)
+{
+    char* end = NULL;
+    const double value = SDL_strtod(text, &end);
+    if (end == text || *end != '\0' || value < (double)minimum || value > (double)maximum)
+    {
+        return false;
+    }
+    *out_value = (float)value;
+    return true;
+}
+
+static bool settings_parse_format(const char* text, SDL_PixelFormat* out_format)
+{
+    if (SDL_strcasecmp(text, "NV12") == 0)
+    {
+        *out_format = SDL_PIXELFORMAT_NV12;
+    }
+    else if (SDL_strcasecmp(text, "YUY2") == 0 || SDL_strcasecmp(text, "YUYV") == 0)
+    {
+        *out_format = SDL_PIXELFORMAT_YUY2;
+    }
+    else if (SDL_strcasecmp(text, "UYVY") == 0)
+    {
+        *out_format = SDL_PIXELFORMAT_UYVY;
+    }
+    else if (SDL_strcasecmp(text, "MJPEG") == 0 || SDL_strcasecmp(text, "MJPG") == 0)
+    {
+        *out_format = SDL_PIXELFORMAT_MJPG;
+    }
+    else
+    {
+        return false;
+    }
+    return true;
+}
+
+bool settings_parse_mode_request(const char* text, ModeRequest* out_request)
+{
+    SDL_zerop(out_request);
+    char buffer[64];
+    if (SDL_strlcpy(buffer, text, sizeof(buffer)) >= sizeof(buffer) || buffer[0] == '\0')
+    {
+        return false;
+    }
+
+    char* format_part = SDL_strchr(buffer, ':');
+    if (format_part != NULL)
+    {
+        *format_part++ = '\0';
+        if (!settings_parse_format(format_part, &out_request->format))
+        {
+            return false;
+        }
+    }
+    char* rate_part = SDL_strchr(buffer, '@');
+    if (rate_part != NULL)
+    {
+        *rate_part++ = '\0';
+        if (!settings_parse_float(rate_part, 1.0f, 1000.0f, &out_request->frame_rate))
+        {
+            return false;
+        }
+    }
+    if (buffer[0] != '\0')
+    {
+        char* separator = SDL_strchr(buffer, 'x');
+        if (separator == NULL)
+        {
+            return false;
+        }
+        *separator++ = '\0';
+        char* width_end = NULL;
+        char* height_end = NULL;
+        const long width = SDL_strtol(buffer, &width_end, 10);
+        const long height = SDL_strtol(separator, &height_end, 10);
+        if (width_end == buffer || *width_end != '\0' || height_end == separator || *height_end != '\0' ||
+            width <= 0 || height <= 0 || width > 16384 || height > 16384)
+        {
+            return false;
+        }
+        out_request->width = (int)width;
+        out_request->height = (int)height;
+    }
+    return true;
+}
+
+int settings_match_mode_request(const CameraEntry* camera, const ModeRequest* request)
+{
+    // Close enough for "59.94" to name 60000/1001 and "60" to name 60/1, but not each other.
+    const float frame_rate_tolerance = 0.02f;
+    for (int mode_index = 0; mode_index < camera->mode_count; ++mode_index)
+    {
+        const SDL_CameraSpec* mode = &camera->modes[mode_index];
+        if (request->width != 0 && (mode->width != request->width || mode->height != request->height))
+        {
+            continue;
+        }
+        if (request->frame_rate > 0.0f && SDL_fabsf(capture_spec_frame_rate(mode) - request->frame_rate) > frame_rate_tolerance)
+        {
+            continue;
+        }
+        if (request->format != SDL_PIXELFORMAT_UNKNOWN && mode->format != request->format)
+        {
+            continue;
+        }
+        return mode_index;
+    }
+    return -1;
+}
+
+const char* settings_range_token(ColorRange range)
+{
+    switch (range)
+    {
+    case COLOR_RANGE_LIMITED:
+        return "limited";
+    case COLOR_RANGE_FULL:
+        return "full";
+    default:
+        return "auto";
+    }
+}
+
+const char* settings_matrix_token(ColorMatrix matrix)
+{
+    switch (matrix)
+    {
+    case COLOR_MATRIX_BT601:
+        return "601";
+    case COLOR_MATRIX_BT709:
+        return "709";
+    case COLOR_MATRIX_BT2020:
+        return "2020";
+    default:
+        return "auto";
+    }
+}
+
+bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_options, char* error_message,
+                                 size_t error_message_size)
+{
+    SDL_zerop(out_options);
+    out_options->audio_delay_ms = -1;
+    out_options->screenshot_after_seconds = 3.0f;
+    error_message[0] = '\0';
+
+    for (int argument_index = 1; argument_index < argc; ++argument_index)
+    {
+        const char* argument = argv[argument_index];
+        const char* value = argument_index + 1 < argc ? argv[argument_index + 1] : NULL;
+        bool consumed_value = false;
+        bool is_valid = true;
+
+        if (SDL_strcmp(argument, "--help") == 0 || SDL_strcmp(argument, "-h") == 0)
+        {
+            out_options->show_help = true;
+        }
+        else if (SDL_strcmp(argument, "--list-modes") == 0)
+        {
+            out_options->list_modes = true;
+        }
+        else if (SDL_strcmp(argument, "--no-overlay") == 0)
+        {
+            out_options->hide_overlay = true;
+        }
+        else if (value == NULL && (SDL_strcmp(argument, "--device") == 0 || SDL_strcmp(argument, "--mode") == 0 ||
+                                   SDL_strcmp(argument, "--range") == 0 || SDL_strcmp(argument, "--matrix") == 0 ||
+                                   SDL_strcmp(argument, "--audio-delay") == 0 || SDL_strcmp(argument, "--run-seconds") == 0 ||
+                                   SDL_strcmp(argument, "--screenshot") == 0 ||
+                                   SDL_strcmp(argument, "--screenshot-after") == 0 || SDL_strcmp(argument, "--dump-yuv") == 0))
+        {
+            SDL_snprintf(error_message, error_message_size, "%s needs a value", argument);
+            return false;
+        }
+        else if (SDL_strcmp(argument, "--device") == 0)
+        {
+            SDL_strlcpy(out_options->device_name, value, sizeof(out_options->device_name));
+            consumed_value = true;
+        }
+        else if (SDL_strcmp(argument, "--mode") == 0)
+        {
+            out_options->has_mode = true;
+            is_valid = settings_parse_mode_request(value, &out_options->mode);
+            consumed_value = true;
+        }
+        else if (SDL_strcmp(argument, "--range") == 0)
+        {
+            if (SDL_strcasecmp(value, "limited") == 0)
+            {
+                out_options->range = COLOR_RANGE_LIMITED;
+            }
+            else if (SDL_strcasecmp(value, "full") == 0)
+            {
+                out_options->range = COLOR_RANGE_FULL;
+            }
+            else
+            {
+                is_valid = SDL_strcasecmp(value, "auto") == 0;
+            }
+            consumed_value = true;
+        }
+        else if (SDL_strcmp(argument, "--matrix") == 0)
+        {
+            if (SDL_strcmp(value, "601") == 0)
+            {
+                out_options->matrix = COLOR_MATRIX_BT601;
+            }
+            else if (SDL_strcmp(value, "709") == 0)
+            {
+                out_options->matrix = COLOR_MATRIX_BT709;
+            }
+            else if (SDL_strcmp(value, "2020") == 0)
+            {
+                out_options->matrix = COLOR_MATRIX_BT2020;
+            }
+            else
+            {
+                is_valid = SDL_strcasecmp(value, "auto") == 0;
+            }
+            consumed_value = true;
+        }
+        else if (SDL_strcmp(argument, "--audio-delay") == 0)
+        {
+            float delay_ms = 0.0f;
+            is_valid = settings_parse_float(value, 0.0f, (float)AUDIO_MAX_DELAY_MS, &delay_ms);
+            out_options->audio_delay_ms = (int)delay_ms;
+            consumed_value = true;
+        }
+        else if (SDL_strcmp(argument, "--run-seconds") == 0)
+        {
+            is_valid = settings_parse_float(value, 0.1f, 86400.0f, &out_options->run_seconds);
+            consumed_value = true;
+        }
+        else if (SDL_strcmp(argument, "--screenshot") == 0)
+        {
+            is_valid = SDL_strlcpy(out_options->screenshot_path, value, sizeof(out_options->screenshot_path)) <
+                       sizeof(out_options->screenshot_path);
+            consumed_value = true;
+        }
+        else if (SDL_strcmp(argument, "--screenshot-after") == 0)
+        {
+            is_valid = settings_parse_float(value, 0.0f, 3600.0f, &out_options->screenshot_after_seconds);
+            consumed_value = true;
+        }
+        else if (SDL_strcmp(argument, "--dump-yuv") == 0)
+        {
+            is_valid = SDL_strlcpy(out_options->dump_yuv_path, value, sizeof(out_options->dump_yuv_path)) <
+                       sizeof(out_options->dump_yuv_path);
+            consumed_value = true;
+        }
+        else
+        {
+            SDL_snprintf(error_message, error_message_size, "Unknown argument %s", argument);
+            return false;
+        }
+
+        if (!is_valid)
+        {
+            SDL_snprintf(error_message, error_message_size, "Bad value for %s: %s", argument, value);
+            return false;
+        }
+        if (consumed_value)
+        {
+            ++argument_index;
+        }
+    }
+    if (out_options->dump_yuv_path[0] != '\0' && out_options->screenshot_path[0] == '\0')
+    {
+        SDL_snprintf(error_message, error_message_size, "--dump-yuv needs --screenshot");
+        return false;
+    }
+    return true;
+}
+
 // Overlay
 
 static const ImVec2_c overlay_zero_size = {0.0f, 0.0f};

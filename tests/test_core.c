@@ -287,6 +287,68 @@ static void test_mode_picker(void)
     EXPECT_TRUE(settings_find_mode(&camera, 640, 480, NULL, SDL_PIXELFORMAT_UNKNOWN) == -1);
 }
 
+static void test_command_line(void)
+{
+    char error_message[128];
+    CommandLineOptions options;
+
+    char* full_arguments[] = {"capture_viewer", "--device", "ShadowCast", "--mode", "1280x720@59.94:mjpeg", "--range",
+                              "full", "--matrix", "709", "--audio-delay", "40", "--no-overlay", "--run-seconds", "10",
+                              "--screenshot", "out.png", "--screenshot-after", "2", "--dump-yuv", "planes"};
+    EXPECT_TRUE(settings_parse_command_line((int)SDL_arraysize(full_arguments), full_arguments, &options, error_message,
+                                            sizeof(error_message)));
+    EXPECT_TRUE(SDL_strcmp(options.device_name, "ShadowCast") == 0);
+    EXPECT_TRUE(options.has_mode && options.mode.width == 1280 && options.mode.height == 720);
+    EXPECT_NEAR(options.mode.frame_rate, 59.94, 1e-4);
+    EXPECT_TRUE(options.mode.format == SDL_PIXELFORMAT_MJPG);
+    EXPECT_TRUE(options.range == COLOR_RANGE_FULL && options.matrix == COLOR_MATRIX_BT709);
+    EXPECT_TRUE(options.audio_delay_ms == 40 && options.hide_overlay);
+    EXPECT_NEAR(options.run_seconds, 10.0, 1e-6);
+    EXPECT_NEAR(options.screenshot_after_seconds, 2.0, 1e-6);
+    EXPECT_TRUE(SDL_strcmp(options.screenshot_path, "out.png") == 0 && SDL_strcmp(options.dump_yuv_path, "planes") == 0);
+
+    char* defaults[] = {"capture_viewer"};
+    EXPECT_TRUE(settings_parse_command_line(1, defaults, &options, error_message, sizeof(error_message)));
+    EXPECT_TRUE(!options.has_mode && options.audio_delay_ms == -1 && options.run_seconds == 0.0f);
+
+    char* unknown[] = {"capture_viewer", "--bogus"};
+    EXPECT_TRUE(!settings_parse_command_line(2, unknown, &options, error_message, sizeof(error_message)));
+    char* missing_value[] = {"capture_viewer", "--mode"};
+    EXPECT_TRUE(!settings_parse_command_line(2, missing_value, &options, error_message, sizeof(error_message)));
+    char* bad_delay[] = {"capture_viewer", "--audio-delay", "900"};
+    EXPECT_TRUE(!settings_parse_command_line(3, bad_delay, &options, error_message, sizeof(error_message)));
+    char* dump_without_screenshot[] = {"capture_viewer", "--dump-yuv", "planes"};
+    EXPECT_TRUE(!settings_parse_command_line(3, dump_without_screenshot, &options, error_message, sizeof(error_message)));
+
+    ModeRequest request;
+    EXPECT_TRUE(settings_parse_mode_request("@60", &request) && request.width == 0 && request.frame_rate == 60.0f);
+    EXPECT_TRUE(settings_parse_mode_request(":NV12", &request) && request.format == SDL_PIXELFORMAT_NV12);
+    EXPECT_TRUE(!settings_parse_mode_request("1280", &request));
+    EXPECT_TRUE(!settings_parse_mode_request("1280x720:H264", &request));
+    EXPECT_TRUE(!settings_parse_mode_request("", &request));
+
+    SDL_CameraSpec modes[] = {
+        make_spec(SDL_PIXELFORMAT_NV12, 1920, 1080, 60),
+        make_spec(SDL_PIXELFORMAT_MJPG, 1920, 1080, 60),
+        make_spec(SDL_PIXELFORMAT_NV12, 1280, 720, 60),
+        make_spec(SDL_PIXELFORMAT_NV12, 1280, 720, 60),
+    };
+    modes[3].framerate_numerator = 60000;
+    modes[3].framerate_denominator = 1001;
+    CameraEntry camera;
+    SDL_zero(camera);
+    camera.modes = modes;
+    camera.mode_count = (int)SDL_arraysize(modes);
+    settings_parse_mode_request(":MJPEG", &request);
+    EXPECT_TRUE(settings_match_mode_request(&camera, &request) == 1);
+    settings_parse_mode_request("1280x720@59.94", &request);
+    EXPECT_TRUE(settings_match_mode_request(&camera, &request) == 3);
+    settings_parse_mode_request("1280x720@60", &request);
+    EXPECT_TRUE(settings_match_mode_request(&camera, &request) == 2);
+    settings_parse_mode_request("640x480", &request);
+    EXPECT_TRUE(settings_match_mode_request(&camera, &request) == -1);
+}
+
 static void test_device_name_matching(void)
 {
     EXPECT_TRUE(device_names_match("Game Capture HD60 X", "Digital Audio Interface (Game Capture HD60 X)"));
@@ -306,6 +368,7 @@ int main(int argc, char* argv[])
     test_fit_rect();
     test_audio_queue_policy();
     test_mode_picker();
+    test_command_line();
     test_device_name_matching();
     if (failure_count > 0)
     {

@@ -502,3 +502,153 @@ RenderResult render_frame(RenderContext* context, const CaptureFrame* new_frame,
     }
     return RENDER_RESULT_PRESENTED;
 }
+
+// Screenshot
+
+static SDL_PixelFormat render_surface_format_for(SDL_GPUTextureFormat texture_format)
+{
+    switch (texture_format)
+    {
+    case SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM:
+        return SDL_PIXELFORMAT_BGRA32;
+    case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM:
+        return SDL_PIXELFORMAT_RGBA32;
+    default:
+        return SDL_PIXELFORMAT_UNKNOWN;
+    }
+}
+
+bool render_save_screenshot(RenderContext* context, const RenderColorConversion* color, const char* path)
+{
+    bool succeeded = false;
+    SDL_GPUTexture* target = NULL;
+    SDL_GPUTransferBuffer* download_buffer = NULL;
+    SDL_GPUFence* fence = NULL;
+    SDL_Surface* surface = NULL;
+
+    if (!context->has_video)
+    {
+        LOG_ERROR(LOG_CHANNEL_RENDER, "Screenshot requested with no video frame");
+        return false;
+    }
+    // The pipeline targets the swapchain format, so the offscreen target uses it too.
+    const SDL_GPUTextureFormat target_format = render_swapchain_format(context);
+    const SDL_PixelFormat surface_format = render_surface_format_for(target_format);
+    if (surface_format == SDL_PIXELFORMAT_UNKNOWN)
+    {
+        LOG_ERROR(LOG_CHANNEL_RENDER, "Screenshot unsupported for swapchain format %d", (int)target_format);
+        return false;
+    }
+    const Uint32 width = (Uint32)context->luma_texture_width;
+    const Uint32 height = (Uint32)context->luma_texture_height;
+    const Uint32 row_pitch = render_align(width * 4u, RENDER_UPLOAD_ROW_ALIGNMENT);
+
+    SDL_GPUTextureCreateInfo texture_info;
+    SDL_zero(texture_info);
+    texture_info.type = SDL_GPU_TEXTURETYPE_2D;
+    texture_info.format = target_format;
+    texture_info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+    texture_info.width = width;
+    texture_info.height = height;
+    texture_info.layer_count_or_depth = 1;
+    texture_info.num_levels = 1;
+    target = SDL_CreateGPUTexture(context->device, &texture_info);
+
+    SDL_GPUTransferBufferCreateInfo buffer_info;
+    SDL_zero(buffer_info);
+    buffer_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    buffer_info.size = row_pitch * height;
+    download_buffer = SDL_CreateGPUTransferBuffer(context->device, &buffer_info);
+    if (target == NULL || download_buffer == NULL)
+    {
+        LOG_ERROR(LOG_CHANNEL_RENDER, "Screenshot resources failed: %s", SDL_GetError());
+        goto cleanup;
+    }
+
+    SDL_GPUCommandBuffer* command_buffer = SDL_AcquireGPUCommandBuffer(context->device);
+    if (command_buffer == NULL)
+    {
+        LOG_ERROR(LOG_CHANNEL_RENDER, "SDL_AcquireGPUCommandBuffer failed: %s", SDL_GetError());
+        goto cleanup;
+    }
+    SDL_GPUColorTargetInfo color_target;
+    SDL_zero(color_target);
+    color_target.texture = target;
+    color_target.clear_color.a = 1.0f;
+    color_target.load_op = SDL_GPU_LOADOP_CLEAR;
+    color_target.store_op = SDL_GPU_STOREOP_STORE;
+    SDL_GPURenderPass* render_pass = SDL_BeginGPURenderPass(command_buffer, &color_target, 1, NULL);
+    const SDL_GPUViewport viewport = {0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f};
+    const SDL_GPUTextureSamplerBinding sampler_bindings[2] = {
+        {context->luma_texture, context->bilinear_sampler},
+        {context->chroma_texture, context->bilinear_sampler},
+    };
+    SDL_BindGPUGraphicsPipeline(render_pass, context->video_pipeline);
+    SDL_SetGPUViewport(render_pass, &viewport);
+    SDL_BindGPUFragmentSamplers(render_pass, 0, sampler_bindings, 2);
+    SDL_PushGPUFragmentUniformData(command_buffer, 0, color, sizeof(*color));
+    SDL_DrawGPUPrimitives(render_pass, 3, 1, 0, 0);
+    SDL_EndGPURenderPass(render_pass);
+
+    SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(command_buffer);
+    SDL_GPUTextureRegion source;
+    SDL_zero(source);
+    source.texture = target;
+    source.w = width;
+    source.h = height;
+    source.d = 1;
+    SDL_GPUTextureTransferInfo destination;
+    SDL_zero(destination);
+    destination.transfer_buffer = download_buffer;
+    destination.pixels_per_row = row_pitch / 4u;
+    destination.rows_per_layer = height;
+    SDL_DownloadFromGPUTexture(copy_pass, &source, &destination);
+    SDL_EndGPUCopyPass(copy_pass);
+
+    fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command_buffer);
+    if (fence == NULL || !SDL_WaitForGPUFences(context->device, true, &fence, 1))
+    {
+        LOG_ERROR(LOG_CHANNEL_RENDER, "Screenshot submit or wait failed: %s", SDL_GetError());
+        goto cleanup;
+    }
+
+    const Uint8* mapped = (const Uint8*)SDL_MapGPUTransferBuffer(context->device, download_buffer, false);
+    if (mapped == NULL)
+    {
+        LOG_ERROR(LOG_CHANNEL_RENDER, "SDL_MapGPUTransferBuffer failed: %s", SDL_GetError());
+        goto cleanup;
+    }
+    surface = SDL_CreateSurface((int)width, (int)height, surface_format);
+    if (surface != NULL)
+    {
+        for (Uint32 row = 0; row < height; ++row)
+        {
+            SDL_memcpy((Uint8*)surface->pixels + (size_t)row * (size_t)surface->pitch, mapped + (size_t)row * row_pitch,
+                       (size_t)width * 4u);
+        }
+    }
+    SDL_UnmapGPUTransferBuffer(context->device, download_buffer);
+    if (surface == NULL || !SDL_SavePNG(surface, path))
+    {
+        LOG_ERROR(LOG_CHANNEL_RENDER, "Saving screenshot %s failed: %s", path, SDL_GetError());
+        goto cleanup;
+    }
+    LOG_INFO(LOG_CHANNEL_RENDER, "Screenshot saved: %s (%ux%u)", path, (unsigned)width, (unsigned)height);
+    succeeded = true;
+
+cleanup:
+    SDL_DestroySurface(surface);
+    if (fence != NULL)
+    {
+        SDL_ReleaseGPUFence(context->device, fence);
+    }
+    if (download_buffer != NULL)
+    {
+        SDL_ReleaseGPUTransferBuffer(context->device, download_buffer);
+    }
+    if (target != NULL)
+    {
+        SDL_ReleaseGPUTexture(context->device, target);
+    }
+    return succeeded;
+}
