@@ -68,7 +68,7 @@ If a task cannot meet its criteria, stop and report what failed and why. Do not 
 **Issues**
 
 - One issue per design doc task, titled with the task number and name, for example `1.3: raw path - frame pool, NV12 and YUY2 upload`. Bugs and decisions get their own issues.
-- Milestones are build phases (`Phase 1`, `Phase 2`, ...).
+- Milestones are build phases (`Phase 1`, `Phase 2`, ...). Each milestone's description holds its work order.
 - Labels:
   - `type:task`, `type:bug`, `type:decision`
   - `area:capture`, `area:decode`, `area:render`, `area:audio`, `area:settings`, `area:timing`, `area:build`
@@ -79,7 +79,7 @@ If a task cannot meet its criteria, stop and report what failed and why. Do not 
 
 **Lifecycle**
 
-1. **Pick.** Take the lowest-numbered open task in the current milestone that is labeled `agent-ready` and not `in-progress`, unless the owner assigned something else.
+1. **Pick.** Take the first issue in the work order in the current milestone's description that is open, labeled `agent-ready` and not `in-progress`, unless the owner assigned something else.
 2. **Claim.** Add `in-progress` and post a comment starting with `Claimed by <agent or tool name>.` followed by the plan in a few lines. Do not work an issue someone else has claimed.
 3. **Branch.** `task/<task number>-<short-slug>` for tasks (for example `task/1.3-raw-path`), `fix/<issue number>-<short-slug>` for bugs.
 4. **Draft PR early.** Open a draft pull request as soon as the first commit exists. The body includes `Closes #<issue>` and follows the PR template.
