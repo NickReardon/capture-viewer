@@ -58,8 +58,10 @@ typedef struct DeviceCatalog
 void device_catalog_refresh_cameras(DeviceCatalog* catalog, float display_refresh_hz);
 void device_catalog_refresh_audio(DeviceCatalog* catalog);
 void device_catalog_free(DeviceCatalog* catalog);
-// Adds the still source as the first entry, with its one mode.
-bool device_catalog_add_still_source(DeviceCatalog* catalog, const CaptureStillSource* source);
+// Adds the replay source as the first video entry, with its one mode, and when it has audio, its audio
+// as the first input under the same name so "Match video device" picks it.
+bool device_catalog_add_replay_source(DeviceCatalog* catalog, const CaptureReplaySource* source);
+bool device_catalog_add_replay_audio(DeviceCatalog* catalog, const CaptureReplaySource* source);
 const CameraEntry* device_catalog_find_camera(const DeviceCatalog* catalog, SDL_CameraID camera_id);
 bool device_catalog_has_recording_device(const DeviceCatalog* catalog, SDL_AudioDeviceID device_id);
 bool device_catalog_has_playback_device(const DeviceCatalog* catalog, SDL_AudioDeviceID device_id);
@@ -101,7 +103,8 @@ typedef struct CommandLineOptions
     char screenshot_path[COMMAND_LINE_PATH_CAPACITY];
     float screenshot_after_seconds;
     char dump_yuv_path[COMMAND_LINE_PATH_CAPACITY];
-    char input_frame_path[COMMAND_LINE_PATH_CAPACITY]; // Empty = live device.
+    char replay_path[COMMAND_LINE_PATH_CAPACITY]; // Empty = live device.
+    CaptureReplayEnd replay_end;
 } CommandLineOptions;
 
 extern const char* const command_line_usage;

@@ -1,5 +1,6 @@
 // Unit tests for the pure parts of the pipeline: mode policy, frame pool, pixel conversion, color
-// conversion, fit rect, audio queue policy and device name matching. No device, window or GPU needed.
+// conversion, fit rect, audio queue policy, device name matching and the replay source, including the
+// capture thread playing a replay file. No device, window or GPU needed.
 
 #include "audio.h"
 #include "capture.h"
@@ -321,9 +322,14 @@ static void test_command_line(void)
     EXPECT_TRUE(!settings_parse_command_line(3, dump_without_screenshot, &options, error_message, sizeof(error_message)));
     char* input_frame[] = {"capture_viewer", "--input-frame", "frame.mjpg"};
     EXPECT_TRUE(settings_parse_command_line(3, input_frame, &options, error_message, sizeof(error_message)));
-    EXPECT_TRUE(SDL_strcmp(options.input_frame_path, "frame.mjpg") == 0);
-    char* input_frame_with_device[] = {"capture_viewer", "--input-frame", "frame.mjpg", "--device", "ShadowCast"};
-    EXPECT_TRUE(!settings_parse_command_line(5, input_frame_with_device, &options, error_message, sizeof(error_message)));
+    EXPECT_TRUE(SDL_strcmp(options.replay_path, "frame.mjpg") == 0 && options.replay_end == CAPTURE_REPLAY_END_LOOP);
+    char* replay[] = {"capture_viewer", "--replay", "capture.avi", "--replay-end", "lost"};
+    EXPECT_TRUE(settings_parse_command_line(5, replay, &options, error_message, sizeof(error_message)));
+    EXPECT_TRUE(SDL_strcmp(options.replay_path, "capture.avi") == 0 && options.replay_end == CAPTURE_REPLAY_END_DEVICE_LOST);
+    char* bad_replay_end[] = {"capture_viewer", "--replay", "capture.avi", "--replay-end", "stop"};
+    EXPECT_TRUE(!settings_parse_command_line(5, bad_replay_end, &options, error_message, sizeof(error_message)));
+    char* replay_with_device[] = {"capture_viewer", "--replay", "capture.avi", "--device", "ShadowCast"};
+    EXPECT_TRUE(!settings_parse_command_line(5, replay_with_device, &options, error_message, sizeof(error_message)));
 
     ModeRequest request;
     EXPECT_TRUE(settings_parse_mode_request("@60", &request) && request.width == 0 && request.frame_rate == 60.0f);
@@ -362,9 +368,9 @@ static void test_device_name_matching(void)
     EXPECT_TRUE(!device_names_match("", "Anything"));
 }
 
-static void test_still_source(void)
+static void test_replay_still(void)
 {
-    CaptureStillSource source;
+    CaptureReplaySource source;
 
     // Planes as --dump-yuv writes them, round-tripped exactly. Written to the working directory.
     Uint8 luma[6 * 4];
@@ -379,37 +385,40 @@ static void test_still_source(void)
     }
     EXPECT_TRUE(SDL_SaveFile("still_test_luma_6x4.raw", luma, sizeof(luma)));
     EXPECT_TRUE(SDL_SaveFile("still_test_cbcr_3x2.raw", chroma, sizeof(chroma)));
-    EXPECT_TRUE(capture_still_source_load("still_test_luma_6x4.raw", &source));
+    EXPECT_TRUE(capture_replay_source_load("still_test_luma_6x4.raw", CAPTURE_REPLAY_END_LOOP, &source));
     EXPECT_TRUE(source.spec.format == SDL_PIXELFORMAT_NV12 && source.spec.width == 6 && source.spec.height == 4);
-    EXPECT_TRUE(source.spec.framerate_numerator == CAPTURE_STILL_SOURCE_FRAME_RATE);
+    EXPECT_TRUE(source.spec.framerate_numerator == CAPTURE_REPLAY_STILL_FRAME_RATE);
+    EXPECT_TRUE(!capture_replay_source_is_container(&source) && source.audio_stream == NULL);
     EXPECT_TRUE(source.planes.chroma_width == 3 && source.planes.chroma_height == 2);
     EXPECT_TRUE(source.planes.luma_plane != NULL && SDL_memcmp(source.planes.luma_plane, luma, sizeof(luma)) == 0);
     EXPECT_TRUE(source.planes.chroma_plane != NULL && SDL_memcmp(source.planes.chroma_plane, chroma, sizeof(chroma)) == 0);
     EXPECT_TRUE(SDL_strcmp(source.name, "still_test_luma_6x4.raw") == 0);
 
-    // The still source becomes the first catalog entry with its one mode, which Auto picks.
+    // The replay source becomes the first catalog entry with its one mode, which Auto picks.
     DeviceCatalog catalog;
     SDL_zero(catalog);
-    EXPECT_TRUE(device_catalog_add_still_source(&catalog, &source));
-    const CameraEntry* entry = device_catalog_find_camera(&catalog, CAPTURE_STILL_SOURCE_ID);
+    EXPECT_TRUE(device_catalog_add_replay_source(&catalog, &source));
+    const CameraEntry* entry = device_catalog_find_camera(&catalog, CAPTURE_REPLAY_SOURCE_ID);
     EXPECT_TRUE(entry == &catalog.cameras[0] && entry->mode_count == 1 && entry->preferred_mode_index == 0);
     EXPECT_TRUE(entry != NULL && SDL_strcmp(entry->name, "File: still_test_luma_6x4.raw") == 0);
+    // No audio, so no audio entry.
+    EXPECT_TRUE(device_catalog_add_replay_audio(&catalog, &source) && catalog.recording_device_count == 0);
     device_catalog_free(&catalog);
-    capture_still_source_free(&source);
+    capture_replay_source_free(&source);
 
     // Wrong luma size, missing chroma file and an unrecognized name all fail cleanly.
     EXPECT_TRUE(SDL_SaveFile("still_test_luma_8x4.raw", luma, sizeof(luma)));
-    EXPECT_TRUE(!capture_still_source_load("still_test_luma_8x4.raw", &source));
+    EXPECT_TRUE(!capture_replay_source_load("still_test_luma_8x4.raw", CAPTURE_REPLAY_END_LOOP, &source));
     EXPECT_TRUE(SDL_SaveFile("still_lone_luma_6x4.raw", luma, sizeof(luma)));
-    EXPECT_TRUE(!capture_still_source_load("still_lone_luma_6x4.raw", &source));
+    EXPECT_TRUE(!capture_replay_source_load("still_lone_luma_6x4.raw", CAPTURE_REPLAY_END_LOOP, &source));
     EXPECT_TRUE(SDL_SaveFile("still_unnamed.raw", luma, sizeof(luma)));
-    EXPECT_TRUE(!capture_still_source_load("still_unnamed.raw", &source));
-    EXPECT_TRUE(!capture_still_source_load("still_does_not_exist.mjpg", &source));
+    EXPECT_TRUE(!capture_replay_source_load("still_unnamed.raw", CAPTURE_REPLAY_END_LOOP, &source));
+    EXPECT_TRUE(!capture_replay_source_load("still_does_not_exist.mjpg", CAPTURE_REPLAY_END_LOOP, &source));
     EXPECT_TRUE(source.planes.luma_plane == NULL && source.packet == NULL);
 
     // A capture card style MJPEG packet: 4:2:2, full range, flat mid gray. Decoding needs FFmpeg.
     const char* mjpeg_path = CAPTURE_VIEWER_TEST_DATA_DIR "/still_gray_64x32_422.mjpg";
-    const bool mjpeg_loaded = capture_still_source_load(mjpeg_path, &source);
+    const bool mjpeg_loaded = capture_replay_source_load(mjpeg_path, CAPTURE_REPLAY_END_LOOP, &source);
     EXPECT_TRUE(mjpeg_loaded == capture_has_mjpeg_support());
     if (mjpeg_loaded)
     {
@@ -427,8 +436,182 @@ static void test_still_source(void)
             largest_error = SDL_max(largest_error, SDL_abs((int)source.planes.chroma_plane[index] - 128));
         }
         EXPECT_TRUE(largest_error <= 1);
-        capture_still_source_free(&source);
+        capture_replay_source_free(&source);
     }
+}
+
+static void test_replay_timing_helpers(void)
+{
+    // 59.94 fps: frame 60000 lands exactly on 1001 s, with no accumulated rounding.
+    const SDL_CameraSpec ntsc = make_spec(SDL_PIXELFORMAT_NV12, 1920, 1080, 60);
+    SDL_CameraSpec spec = ntsc;
+    spec.framerate_numerator = 60000;
+    spec.framerate_denominator = 1001;
+    EXPECT_TRUE(capture_replay_frame_time_ns(&spec, 0) == 0);
+    EXPECT_TRUE(capture_replay_frame_time_ns(&spec, 1) == 16683333);
+    EXPECT_TRUE(capture_replay_frame_time_ns(&spec, 60000) == 1001 * SDL_NS_PER_SECOND);
+
+    // NV12 64x36 packed tightly, then with rows padded to 80 bytes. YUY2 needs 2 bytes per pixel.
+    int pitch = 0;
+    EXPECT_TRUE(capture_replay_raw_pitch(SDL_PIXELFORMAT_NV12, 64, 36, 64 * 54, &pitch) && pitch == 64);
+    EXPECT_TRUE(capture_replay_raw_pitch(SDL_PIXELFORMAT_NV12, 64, 36, 80 * 54, &pitch) && pitch == 80);
+    EXPECT_TRUE(!capture_replay_raw_pitch(SDL_PIXELFORMAT_NV12, 64, 36, 64 * 36, &pitch));
+    EXPECT_TRUE(capture_replay_raw_pitch(SDL_PIXELFORMAT_YUY2, 64, 36, 128 * 36, &pitch) && pitch == 128);
+    EXPECT_TRUE(!capture_replay_raw_pitch(SDL_PIXELFORMAT_YUY2, 64, 36, 64 * 36, &pitch));
+    EXPECT_TRUE(!capture_replay_raw_pitch(SDL_PIXELFORMAT_YUY2, 64, 36, 128 * 36 + 1, &pitch));
+
+    // 48 kHz stereo 16-bit: 4 bytes per sample frame, whole frames only, capped at the file's audio.
+    CaptureReplaySource source;
+    SDL_zero(source);
+    source.audio_spec.format = SDL_AUDIO_S16LE;
+    source.audio_spec.channels = 2;
+    source.audio_spec.freq = 48000;
+    source.audio_byte_count = 96000;
+    EXPECT_TRUE(capture_replay_audio_bytes_at(&source, SDL_NS_PER_SECOND / 100) == 1920);
+    EXPECT_TRUE(capture_replay_audio_bytes_at(&source, 10000) == 0);
+    EXPECT_TRUE(capture_replay_audio_bytes_at(&source, 30000) == 4);
+    EXPECT_TRUE(capture_replay_audio_bytes_at(&source, 10 * SDL_NS_PER_SECOND) == 96000);
+}
+
+static void test_replay_avi_load(void)
+{
+    // Files from tools/generate_test_frames.sh: 0.5 s of testsrc2 at 64x36.
+    CaptureReplaySource source;
+    EXPECT_TRUE(capture_replay_source_load(CAPTURE_VIEWER_TEST_DATA_DIR "/replay_nv12_64x36_30fps_tone.avi",
+                                           CAPTURE_REPLAY_END_LOOP, &source));
+    EXPECT_TRUE(source.spec.format == SDL_PIXELFORMAT_NV12 && source.spec.width == 64 && source.spec.height == 36);
+    EXPECT_TRUE(source.spec.framerate_numerator == 30 && source.spec.framerate_denominator == 1);
+    EXPECT_TRUE(source.video_chunk_count == 15);
+    for (int frame_index = 0; frame_index < source.video_chunk_count; ++frame_index)
+    {
+        EXPECT_TRUE(source.video_chunks[frame_index].size == 64 * 54);
+    }
+    EXPECT_TRUE(source.audio_stream != NULL && source.audio_spec.freq == 48000 && source.audio_spec.channels == 2);
+    EXPECT_TRUE(source.audio_spec.format == SDL_AUDIO_S16LE && source.audio_byte_count == 96000);
+
+    // The audio input entry shares the video entry's name, so "Match video device" pairs them.
+    DeviceCatalog catalog;
+    SDL_zero(catalog);
+    EXPECT_TRUE(device_catalog_add_replay_source(&catalog, &source) && device_catalog_add_replay_audio(&catalog, &source));
+    EXPECT_TRUE(catalog.recording_device_count == 1 && catalog.recording_devices[0].id == AUDIO_REPLAY_INPUT_ID);
+    EXPECT_TRUE(device_catalog_match_recording_device(&catalog, catalog.cameras[0].name) == AUDIO_REPLAY_INPUT_ID);
+    device_catalog_free(&catalog);
+    capture_replay_source_free(&source);
+
+    EXPECT_TRUE(capture_replay_source_load(CAPTURE_VIEWER_TEST_DATA_DIR "/replay_yuy2_64x36_30fps.avi",
+                                           CAPTURE_REPLAY_END_LOOP, &source));
+    EXPECT_TRUE(source.spec.format == SDL_PIXELFORMAT_YUY2 && source.video_chunk_count == 15);
+    EXPECT_TRUE(source.audio_stream == NULL && source.audio_chunk_count == 0);
+    capture_replay_source_free(&source);
+
+    const bool mjpeg_loaded = capture_replay_source_load(CAPTURE_VIEWER_TEST_DATA_DIR "/replay_mjpeg_64x36_60fps.avi",
+                                                         CAPTURE_REPLAY_END_LOOP, &source);
+    EXPECT_TRUE(mjpeg_loaded == capture_has_mjpeg_support());
+    if (mjpeg_loaded)
+    {
+        EXPECT_TRUE(source.spec.format == SDL_PIXELFORMAT_MJPG && source.spec.framerate_numerator == 60);
+        EXPECT_TRUE(source.video_chunk_count == 30);
+        capture_replay_source_free(&source);
+    }
+
+    // A truncated AVI loads the frames it holds. A file cut inside the headers fails cleanly.
+    size_t file_size = 0;
+    Uint8* file_data = (Uint8*)SDL_LoadFile(CAPTURE_VIEWER_TEST_DATA_DIR "/replay_yuy2_64x36_30fps.avi", &file_size);
+    EXPECT_TRUE(file_data != NULL && file_size > 40000);
+    if (file_data != NULL)
+    {
+        EXPECT_TRUE(SDL_SaveFile("replay_truncated.avi", file_data, 40000));
+        EXPECT_TRUE(capture_replay_source_load("replay_truncated.avi", CAPTURE_REPLAY_END_LOOP, &source));
+        EXPECT_TRUE(source.video_chunk_count > 0 && source.video_chunk_count < 15);
+        capture_replay_source_free(&source);
+        EXPECT_TRUE(SDL_SaveFile("replay_headers_only.avi", file_data, 200));
+        EXPECT_TRUE(!capture_replay_source_load("replay_headers_only.avi", CAPTURE_REPLAY_END_LOOP, &source));
+        SDL_free(file_data);
+    }
+}
+
+// Runs the capture thread on a replay file and collects what reaches the main thread's side of the pool.
+typedef struct ReplayRunResult
+{
+    int frame_count;
+    Uint64 last_sequence;
+    int distinct_frame_count; // Consecutive frames whose luma differs.
+    bool saw_device_lost;
+    int audio_bytes_available;
+} ReplayRunResult;
+
+static ReplayRunResult run_replay(const char* path, CaptureReplayEnd end_behavior, Uint64 run_ns)
+{
+    ReplayRunResult result;
+    SDL_zero(result);
+    CaptureReplaySource source;
+    if (!capture_replay_source_load(path, end_behavior, &source))
+    {
+        ++failure_count;
+        return result;
+    }
+    const Uint32 wake_event_type = SDL_RegisterEvents(1);
+    CaptureContext capture;
+    EXPECT_TRUE(capture_start(&capture, wake_event_type, &source));
+    EXPECT_TRUE(capture_request_open(&capture, CAPTURE_REPLAY_SOURCE_ID, &source.spec));
+    Uint8 previous_luma[64 * 36];
+    SDL_zeroa(previous_luma);
+    const Uint64 end_ns = SDL_GetTicksNS() + run_ns;
+    while (SDL_GetTicksNS() < end_ns)
+    {
+        SDL_Event event;
+        while (SDL_PollEvent(&event))
+        {
+            if (event.type == wake_event_type && event.user.code == CAPTURE_EVENT_DEVICE_LOST)
+            {
+                result.saw_device_lost = true;
+            }
+        }
+        const CaptureFrame* frame = capture_take_latest_frame(&capture);
+        if (frame != NULL)
+        {
+            ++result.frame_count;
+            result.last_sequence = frame->sequence;
+            EXPECT_TRUE(frame->width == 64 && frame->height == 36);
+            if (SDL_memcmp(previous_luma, frame->luma_plane, sizeof(previous_luma)) != 0)
+            {
+                ++result.distinct_frame_count;
+                SDL_memcpy(previous_luma, frame->luma_plane, sizeof(previous_luma));
+            }
+        }
+        SDL_Delay(1);
+    }
+    capture_stop(&capture);
+    if (source.audio_stream != NULL)
+    {
+        result.audio_bytes_available = SDL_GetAudioStreamAvailable(source.audio_stream);
+    }
+    capture_replay_source_free(&source);
+    return result;
+}
+
+static void test_replay_playback(void)
+{
+    // 0.4 s of a 30 fps file: about 12 frames, each published once, through the frame pool. testsrc2
+    // repeats some frames, so only part of them differ. Timing tolerance covers a loaded CI machine.
+    const char* nv12_path = CAPTURE_VIEWER_TEST_DATA_DIR "/replay_nv12_64x36_30fps_tone.avi";
+    const ReplayRunResult looped = run_replay(nv12_path, CAPTURE_REPLAY_END_LOOP, SDL_MS_TO_NS(400));
+    EXPECT_TRUE(looped.last_sequence >= 10 && looped.last_sequence <= 14);
+    EXPECT_TRUE(looped.frame_count >= 5 && looped.distinct_frame_count >= 3);
+    EXPECT_TRUE(!looped.saw_device_lost);
+    // Audio follows the frames: about 0.4 s of 48 kHz stereo, held in the stream because nothing drains it.
+    const int bytes_per_second = 48000 * 2 * 2;
+    EXPECT_TRUE(looped.audio_bytes_available >= bytes_per_second * 3 / 10);
+    EXPECT_TRUE(looped.audio_bytes_available <= bytes_per_second / 2);
+
+    // Past the end it loops: 0.8 s of a 0.5 s file keeps delivering.
+    const ReplayRunResult past_end = run_replay(nv12_path, CAPTURE_REPLAY_END_LOOP, SDL_MS_TO_NS(800));
+    EXPECT_TRUE(past_end.last_sequence >= 20 && !past_end.saw_device_lost);
+
+    // With --replay-end lost, the 15 frames play, then the device is reported lost.
+    const ReplayRunResult lost = run_replay(CAPTURE_VIEWER_TEST_DATA_DIR "/replay_yuy2_64x36_30fps.avi",
+                                            CAPTURE_REPLAY_END_DEVICE_LOST, SDL_MS_TO_NS(800));
+    EXPECT_TRUE(lost.last_sequence == 15 && lost.saw_device_lost);
 }
 
 int main(int argc, char* argv[])
@@ -444,7 +627,19 @@ int main(int argc, char* argv[])
     test_mode_picker();
     test_command_line();
     test_device_name_matching();
-    test_still_source();
+    test_replay_still();
+    test_replay_timing_helpers();
+    test_replay_avi_load();
+    if (SDL_Init(SDL_INIT_EVENTS))
+    {
+        test_replay_playback();
+        SDL_Quit();
+    }
+    else
+    {
+        fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        ++failure_count;
+    }
     if (failure_count > 0)
     {
         fprintf(stderr, "%d expectation(s) failed\n", failure_count);

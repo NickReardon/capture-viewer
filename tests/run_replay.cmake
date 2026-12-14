@@ -1,0 +1,47 @@
+# Runs the app on a replay file for a few seconds and checks its summary line.
+# Usage: cmake -DAPP=<capture_viewer> -DREPLAY_FILE=<file.avi> -DFRAME_RATE=<fps> -DSECONDS=<s> -P run_replay.cmake
+# Prints the app's output, so CTest's SKIP_REGULAR_EXPRESSION can mark a machine without a GPU as skipped.
+
+execute_process(
+    COMMAND "${APP}" --replay "${REPLAY_FILE}" --run-seconds ${SECONDS} --no-overlay
+    OUTPUT_VARIABLE app_output
+    ERROR_VARIABLE app_output
+    RESULT_VARIABLE app_result
+    TIMEOUT 60
+)
+message("${app_output}")
+
+if(app_output MATCHES "SDL_CreateGPUDevice failed")
+    message("No GPU device on this machine, skipping")
+    return()
+endif()
+if(NOT app_output MATCHES "summary [^\n]* frames=([0-9]+) [^\n]* skipped=([0-9]+) [^\n]* audio=([a-z]+) exit=([0-9]+)")
+    message(FATAL_ERROR "No summary line (exit code ${app_result})")
+endif()
+set(frames ${CMAKE_MATCH_1})
+set(skipped ${CMAKE_MATCH_2})
+set(audio ${CMAKE_MATCH_3})
+set(summary_exit ${CMAKE_MATCH_4})
+
+# The summary counts from the first presented frame, so allow one frame short of the full run, plus
+# 10% for a loaded CI machine. Frames skipped by the main thread may happen while the GPU warms up.
+math(EXPR expected_frames "${FRAME_RATE} * ${SECONDS}")
+math(EXPR minimum_frames "${expected_frames} * 9 / 10 - 1")
+math(EXPR maximum_skipped "${expected_frames} / 20")
+set(failures "")
+if(NOT app_result EQUAL 0 OR NOT summary_exit EQUAL 0)
+    string(APPEND failures " exit code ${app_result}, summary exit=${summary_exit};")
+endif()
+if(frames LESS minimum_frames)
+    string(APPEND failures " ${frames} frames presented, expected at least ${minimum_frames};")
+endif()
+if(skipped GREATER maximum_skipped)
+    string(APPEND failures " ${skipped} frames skipped, expected at most ${maximum_skipped};")
+endif()
+if(NOT audio STREQUAL "on")
+    string(APPEND failures " replay audio is off;")
+endif()
+if(failures)
+    message(FATAL_ERROR "Replay run failed:${failures}")
+endif()
+message("Replay run passed: ${frames} frames, ${skipped} skipped, audio ${audio}")

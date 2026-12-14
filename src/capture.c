@@ -492,9 +492,369 @@ static bool mjpeg_decoder_decode(MjpegDecoder* decoder, const Uint8* data, size_
 
 #endif
 
-// Still source
+// Replay source
 
-static bool capture_still_source_load_planes(const char* path, const char* name, CaptureStillSource* source)
+bool capture_replay_source_is_container(const CaptureReplaySource* source)
+{
+    return source->video_chunk_count > 0;
+}
+
+Uint64 capture_replay_frame_time_ns(const SDL_CameraSpec* spec, int frame_index)
+{
+    // Exact per frame, so 59.94 fps does not drift the way an accumulated rounded period would.
+    return (Uint64)frame_index * (Uint64)spec->framerate_denominator * SDL_NS_PER_SECOND / (Uint64)spec->framerate_numerator;
+}
+
+static bool capture_replay_append_chunk(CaptureReplayChunk** chunks, int* count, Sint64 offset, Uint32 size)
+{
+    // Capacity is 64, then doubles each time the count reaches a power of two.
+    const bool is_full = *count == 0 || (*count >= 64 && (*count & (*count - 1)) == 0);
+    if (is_full)
+    {
+        const int capacity = *count == 0 ? 64 : *count * 2;
+        CaptureReplayChunk* grown = (CaptureReplayChunk*)SDL_realloc(*chunks, (size_t)capacity * sizeof(CaptureReplayChunk));
+        if (grown == NULL)
+        {
+            return false;
+        }
+        *chunks = grown;
+    }
+    (*chunks)[*count].offset = offset;
+    (*chunks)[*count].size = size;
+    ++*count;
+    return true;
+}
+
+// AVI parsing state, load time only.
+typedef struct AviStreams
+{
+    int stream_count;
+    int video_stream;
+    int audio_stream;
+} AviStreams;
+
+static bool avi_read_fourcc(SDL_IOStream* file, Uint32* out_fourcc)
+{
+    return SDL_ReadU32LE(file, out_fourcc);
+}
+
+static bool avi_read_bytes(SDL_IOStream* file, Uint32 size, Uint8* buffer, size_t buffer_size)
+{
+    // Reads min(size, buffer_size) bytes and skips the rest of the chunk, including the pad byte.
+    const size_t read_size = SDL_min((size_t)size, buffer_size);
+    SDL_memset(buffer, 0, buffer_size);
+    if (SDL_ReadIO(file, buffer, read_size) != read_size)
+    {
+        return false;
+    }
+    const Sint64 remaining = (Sint64)size - (Sint64)read_size + (Sint64)(size & 1);
+    return remaining == 0 || SDL_SeekIO(file, remaining, SDL_IO_SEEK_CUR) >= 0;
+}
+
+static Uint32 avi_u32(const Uint8* bytes)
+{
+    return (Uint32)bytes[0] | ((Uint32)bytes[1] << 8) | ((Uint32)bytes[2] << 16) | ((Uint32)bytes[3] << 24);
+}
+
+static Uint16 avi_u16(const Uint8* bytes)
+{
+    return (Uint16)(bytes[0] | (bytes[1] << 8));
+}
+
+static bool avi_parse_video_format(const Uint8* header, const Uint8* format, CaptureReplaySource* source)
+{
+    const Uint32 scale = avi_u32(header + 20);
+    const Uint32 rate = avi_u32(header + 24);
+    const Sint32 width = (Sint32)avi_u32(format + 4);
+    const Sint32 height = (Sint32)avi_u32(format + 8);
+    const Uint32 compression = avi_u32(format + 16);
+    switch (compression)
+    {
+    case SDL_FOURCC('N', 'V', '1', '2'):
+        source->spec.format = SDL_PIXELFORMAT_NV12;
+        break;
+    case SDL_FOURCC('Y', 'U', 'Y', '2'):
+        source->spec.format = SDL_PIXELFORMAT_YUY2;
+        break;
+    case SDL_FOURCC('U', 'Y', 'V', 'Y'):
+        source->spec.format = SDL_PIXELFORMAT_UYVY;
+        break;
+    case SDL_FOURCC('M', 'J', 'P', 'G'):
+        source->spec.format = SDL_PIXELFORMAT_MJPG;
+        break;
+    default:
+        LOG_ERROR(LOG_CHANNEL_CAPTURE, "%s: video format '%c%c%c%c' is not NV12, YUY2, UYVY or MJPG", source->name,
+                  (char)(compression & 0xFF), (char)((compression >> 8) & 0xFF), (char)((compression >> 16) & 0xFF),
+                  (char)(compression >> 24));
+        return false;
+    }
+    // A negative height marks top-down rows. YUV rows are always top-down, so only the size matters.
+    const Sint32 absolute_height = height < 0 ? -height : height;
+    if (width <= 0 || width > 16384 || absolute_height <= 0 || absolute_height > 16384 || scale == 0 || rate == 0 ||
+        rate / scale > 1000 || rate > (Uint32)SDL_MAX_SINT32 || scale > (Uint32)SDL_MAX_SINT32)
+    {
+        LOG_ERROR(LOG_CHANNEL_CAPTURE, "%s: implausible video header %dx%d at %u/%u fps", source->name, (int)width,
+                  (int)absolute_height, (unsigned)rate, (unsigned)scale);
+        return false;
+    }
+    source->spec.width = (int)width;
+    source->spec.height = (int)absolute_height;
+    source->spec.framerate_numerator = (int)rate;
+    source->spec.framerate_denominator = (int)scale;
+    return true;
+}
+
+static bool avi_parse_audio_format(const Uint8* format, CaptureReplaySource* source)
+{
+    Uint16 format_tag = avi_u16(format);
+    const Uint16 channel_count = avi_u16(format + 2);
+    const Uint32 sample_rate = avi_u32(format + 4);
+    const Uint16 bits_per_sample = avi_u16(format + 14);
+    if (format_tag == 0xFFFE)
+    {
+        // WAVE_FORMAT_EXTENSIBLE: the real tag opens the SubFormat GUID.
+        format_tag = avi_u16(format + 24);
+    }
+    SDL_AudioFormat audio_format = SDL_AUDIO_UNKNOWN;
+    if (format_tag == 1 && bits_per_sample == 8)
+    {
+        audio_format = SDL_AUDIO_U8;
+    }
+    else if (format_tag == 1 && bits_per_sample == 16)
+    {
+        audio_format = SDL_AUDIO_S16LE;
+    }
+    else if (format_tag == 1 && bits_per_sample == 32)
+    {
+        audio_format = SDL_AUDIO_S32LE;
+    }
+    else if (format_tag == 3 && bits_per_sample == 32)
+    {
+        audio_format = SDL_AUDIO_F32LE;
+    }
+    if (audio_format == SDL_AUDIO_UNKNOWN || channel_count == 0 || channel_count > 8 || sample_rate < 8000 ||
+        sample_rate > 384000)
+    {
+        // Video still plays. Audio is optional for a replay.
+        LOG_WARNING(LOG_CHANNEL_AUDIO, "%s: audio format tag %u, %u bits, %u channels, %u Hz is not supported, playing without audio",
+                    source->name, (unsigned)format_tag, (unsigned)bits_per_sample, (unsigned)channel_count,
+                    (unsigned)sample_rate);
+        return false;
+    }
+    source->audio_spec.format = audio_format;
+    source->audio_spec.channels = channel_count;
+    source->audio_spec.freq = (int)sample_rate;
+    return true;
+}
+
+static bool avi_parse_stream_list(SDL_IOStream* file, Sint64 list_end, CaptureReplaySource* source, AviStreams* streams)
+{
+    Uint8 header[56];
+    Uint8 format[40];
+    bool has_header = false;
+    bool has_format = false;
+    while (SDL_TellIO(file) + 8 <= list_end)
+    {
+        Uint32 chunk_id = 0;
+        Uint32 chunk_size = 0;
+        if (!avi_read_fourcc(file, &chunk_id) || !SDL_ReadU32LE(file, &chunk_size))
+        {
+            return false;
+        }
+        if (chunk_id == SDL_FOURCC('s', 't', 'r', 'h'))
+        {
+            has_header = avi_read_bytes(file, chunk_size, header, sizeof(header)) && chunk_size >= 28;
+        }
+        else if (chunk_id == SDL_FOURCC('s', 't', 'r', 'f'))
+        {
+            has_format = avi_read_bytes(file, chunk_size, format, sizeof(format)) && chunk_size >= 16;
+        }
+        else if (SDL_SeekIO(file, (Sint64)chunk_size + (chunk_size & 1), SDL_IO_SEEK_CUR) < 0)
+        {
+            return false;
+        }
+    }
+    const int stream_index = streams->stream_count++;
+    if (!has_header || !has_format)
+    {
+        return true;
+    }
+    const Uint32 stream_type = avi_u32(header);
+    if (stream_type == SDL_FOURCC('v', 'i', 'd', 's') && streams->video_stream < 0)
+    {
+        if (!avi_parse_video_format(header, format, source))
+        {
+            return false;
+        }
+        streams->video_stream = stream_index;
+    }
+    else if (stream_type == SDL_FOURCC('a', 'u', 'd', 's') && streams->audio_stream < 0 &&
+             avi_parse_audio_format(format, source))
+    {
+        streams->audio_stream = stream_index;
+    }
+    return true;
+}
+
+// Returns the stream number of a movi data chunk id such as '00dc', or -1.
+static int avi_chunk_stream(Uint32 chunk_id)
+{
+    const int tens = (int)(chunk_id & 0xFF) - '0';
+    const int ones = (int)((chunk_id >> 8) & 0xFF) - '0';
+    if (tens < 0 || tens > 9 || ones < 0 || ones > 9)
+    {
+        return -1;
+    }
+    return tens * 10 + ones;
+}
+
+// Walks a movi list, and any 'rec ' lists inside it, recording where each frame and audio chunk lies.
+static bool avi_index_movi(SDL_IOStream* file, Sint64 list_end, CaptureReplaySource* source, const AviStreams* streams)
+{
+    while (SDL_TellIO(file) + 8 <= list_end)
+    {
+        Uint32 chunk_id = 0;
+        Uint32 chunk_size = 0;
+        if (!avi_read_fourcc(file, &chunk_id) || !SDL_ReadU32LE(file, &chunk_size))
+        {
+            return false;
+        }
+        if (chunk_id == SDL_FOURCC('L', 'I', 'S', 'T'))
+        {
+            // Step into the list: its chunks follow its type, inside the same movi range.
+            Uint32 list_type = 0;
+            if (!avi_read_fourcc(file, &list_type))
+            {
+                return false;
+            }
+            continue;
+        }
+        const Sint64 data_offset = SDL_TellIO(file);
+        const int stream = avi_chunk_stream(chunk_id);
+        const Uint32 kind = chunk_id >> 16;
+        if (stream == streams->video_stream && (kind == SDL_FOURCC('d', 'c', 0, 0) || kind == SDL_FOURCC('d', 'b', 0, 0)))
+        {
+            if (!capture_replay_append_chunk(&source->video_chunks, &source->video_chunk_count, data_offset, chunk_size))
+            {
+                return false;
+            }
+        }
+        else if (stream == streams->audio_stream && kind == SDL_FOURCC('w', 'b', 0, 0) && chunk_size > 0)
+        {
+            if (!capture_replay_append_chunk(&source->audio_chunks, &source->audio_chunk_count, data_offset, chunk_size))
+            {
+                return false;
+            }
+            source->audio_byte_count += chunk_size;
+        }
+        if (SDL_SeekIO(file, data_offset + (Sint64)chunk_size + (chunk_size & 1), SDL_IO_SEEK_SET) < 0)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Reads the stream headers and indexes the movi data of every RIFF section (AVI, then OpenDML AVIX).
+// Ceiling: scans the movi lists instead of reading idx1 or OpenDML indexes, about 1 ms per thousand
+// chunks at load. Upgrade: read the OpenDML super index if multi-hour recordings load slowly.
+static bool capture_replay_load_avi(SDL_IOStream* file, CaptureReplaySource* source)
+{
+    AviStreams streams = {0, -1, -1};
+    const Sint64 file_size = SDL_GetIOSize(file);
+    while (SDL_TellIO(file) + 12 <= file_size)
+    {
+        Uint32 riff_id = 0;
+        Uint32 riff_size = 0;
+        Uint32 riff_type = 0;
+        if (!avi_read_fourcc(file, &riff_id) || !SDL_ReadU32LE(file, &riff_size) || !avi_read_fourcc(file, &riff_type))
+        {
+            break;
+        }
+        const Sint64 riff_end = SDL_min(SDL_TellIO(file) - 4 + (Sint64)riff_size, file_size);
+        if (riff_id != SDL_FOURCC('R', 'I', 'F', 'F') ||
+            (riff_type != SDL_FOURCC('A', 'V', 'I', ' ') && riff_type != SDL_FOURCC('A', 'V', 'I', 'X')))
+        {
+            break;
+        }
+        while (SDL_TellIO(file) + 8 <= riff_end)
+        {
+            Uint32 chunk_id = 0;
+            Uint32 chunk_size = 0;
+            if (!avi_read_fourcc(file, &chunk_id) || !SDL_ReadU32LE(file, &chunk_size))
+            {
+                return false;
+            }
+            const Sint64 chunk_end = SDL_min(SDL_TellIO(file) + (Sint64)chunk_size, riff_end);
+            Uint32 list_type = 0;
+            if (chunk_id == SDL_FOURCC('L', 'I', 'S', 'T') && avi_read_fourcc(file, &list_type))
+            {
+                if (list_type == SDL_FOURCC('h', 'd', 'r', 'l'))
+                {
+                    // hdrl holds avih, then one strl list per stream.
+                    while (SDL_TellIO(file) + 12 <= chunk_end)
+                    {
+                        Uint32 inner_id = 0;
+                        Uint32 inner_size = 0;
+                        Uint32 inner_type = 0;
+                        if (!avi_read_fourcc(file, &inner_id) || !SDL_ReadU32LE(file, &inner_size))
+                        {
+                            return false;
+                        }
+                        const Sint64 inner_end = SDL_TellIO(file) + (Sint64)inner_size + (inner_size & 1);
+                        if (inner_id == SDL_FOURCC('L', 'I', 'S', 'T') && avi_read_fourcc(file, &inner_type) &&
+                            inner_type == SDL_FOURCC('s', 't', 'r', 'l') &&
+                            !avi_parse_stream_list(file, SDL_min(inner_end, chunk_end), source, &streams))
+                        {
+                            return false;
+                        }
+                        if (SDL_SeekIO(file, inner_end, SDL_IO_SEEK_SET) < 0)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                else if (list_type == SDL_FOURCC('m', 'o', 'v', 'i'))
+                {
+                    if (streams.video_stream < 0)
+                    {
+                        LOG_ERROR(LOG_CHANNEL_CAPTURE, "%s: no supported video stream", source->name);
+                        return false;
+                    }
+                    if (!avi_index_movi(file, chunk_end, source, &streams))
+                    {
+                        return false;
+                    }
+                }
+            }
+            if (SDL_SeekIO(file, chunk_end + (chunk_size & 1), SDL_IO_SEEK_SET) < 0)
+            {
+                return false;
+            }
+        }
+        if (SDL_SeekIO(file, riff_end + (riff_size & 1), SDL_IO_SEEK_SET) < 0)
+        {
+            break;
+        }
+    }
+    if (source->video_chunk_count == 0)
+    {
+        LOG_ERROR(LOG_CHANNEL_CAPTURE, "%s: no video frames found", source->name);
+        return false;
+    }
+    if (streams.audio_stream < 0 || source->audio_byte_count == 0)
+    {
+        SDL_zero(source->audio_spec);
+        SDL_free(source->audio_chunks);
+        source->audio_chunks = NULL;
+        source->audio_chunk_count = 0;
+        source->audio_byte_count = 0;
+    }
+    return true;
+}
+
+// name points at the file name inside path.
+static bool capture_replay_load_planes(const char* path, const char* name, CaptureReplaySource* source)
 {
     const char* marker = SDL_strstr(name, "_luma_");
     int width = 0;
@@ -502,7 +862,7 @@ static bool capture_still_source_load_planes(const char* path, const char* name,
     if (marker == NULL || SDL_sscanf(marker + 6, "%dx%d", &width, &height) != 2 || width <= 0 || height <= 0 ||
         width > 16384 || height > 16384)
     {
-        LOG_ERROR(LOG_CHANNEL_CAPTURE, "%s is not a JPEG and not named like a --dump-yuv luma plane "
+        LOG_ERROR(LOG_CHANNEL_CAPTURE, "%s is not an AVI, not a JPEG and not named like a --dump-yuv luma plane "
                                        "(<prefix>_luma_<W>x<H>.raw)", name);
         return false;
     }
@@ -551,7 +911,48 @@ cleanup:
     return loaded;
 }
 
-bool capture_still_source_load(const char* path, CaptureStillSource* out_source)
+static bool capture_replay_load_still(const char* path, const char* name, CaptureReplaySource* source)
+{
+    MjpegDecoder* decoder = NULL;
+    size_t file_size = 0;
+    Uint8* file_data = (Uint8*)SDL_LoadFile(path, &file_size);
+    bool loaded = false;
+    if (file_data == NULL)
+    {
+        LOG_ERROR(LOG_CHANNEL_CAPTURE, "Reading %s failed: %s", path, SDL_GetError());
+        goto cleanup;
+    }
+    if (file_size >= 3 && file_data[0] == 0xFF && file_data[1] == 0xD8 && file_data[2] == 0xFF)
+    {
+        // Decoded once here to learn the size and validate the file. The capture thread decodes it again per frame.
+        decoder = mjpeg_decoder_create();
+        if (decoder == NULL || !mjpeg_decoder_decode(decoder, file_data, file_size, &source->planes))
+        {
+            LOG_ERROR(LOG_CHANNEL_CAPTURE, "%s: MJPEG decode failed", source->name);
+            goto cleanup;
+        }
+        source->spec.format = SDL_PIXELFORMAT_MJPG;
+        source->packet = file_data;
+        source->packet_size = file_size;
+        file_data = NULL;
+    }
+    else if (!capture_replay_load_planes(path, name, source))
+    {
+        goto cleanup;
+    }
+    source->spec.width = source->planes.width;
+    source->spec.height = source->planes.height;
+    source->spec.framerate_numerator = CAPTURE_REPLAY_STILL_FRAME_RATE;
+    source->spec.framerate_denominator = 1;
+    loaded = true;
+
+cleanup:
+    mjpeg_decoder_destroy(decoder);
+    SDL_free(file_data);
+    return loaded;
+}
+
+bool capture_replay_source_load(const char* path, CaptureReplayEnd end_behavior, CaptureReplaySource* out_source)
 {
     SDL_zerop(out_source);
     const char* name = path;
@@ -563,58 +964,86 @@ bool capture_still_source_load(const char* path, CaptureStillSource* out_source)
         }
     }
     SDL_strlcpy(out_source->name, name, sizeof(out_source->name));
-
-    MjpegDecoder* decoder = NULL;
-    size_t file_size = 0;
-    Uint8* file_data = (Uint8*)SDL_LoadFile(path, &file_size);
-    if (file_data == NULL)
+    if (SDL_strlcpy(out_source->path, path, sizeof(out_source->path)) >= sizeof(out_source->path))
     {
-        LOG_ERROR(LOG_CHANNEL_CAPTURE, "Reading %s failed: %s", path, SDL_GetError());
+        LOG_ERROR(LOG_CHANNEL_CAPTURE, "Replay path is too long: %s", path);
+        return false;
+    }
+    out_source->end_behavior = end_behavior;
+
+    SDL_IOStream* file = SDL_IOFromFile(path, "rb");
+    if (file == NULL)
+    {
+        LOG_ERROR(LOG_CHANNEL_CAPTURE, "Opening %s failed: %s", path, SDL_GetError());
         goto failed;
     }
-    if (file_size >= 3 && file_data[0] == 0xFF && file_data[1] == 0xD8 && file_data[2] == 0xFF)
+    Uint8 signature[12];
+    const bool is_avi = SDL_ReadIO(file, signature, sizeof(signature)) == sizeof(signature) &&
+                        SDL_memcmp(signature, "RIFF", 4) == 0 && SDL_memcmp(signature + 8, "AVI ", 4) == 0;
+    if (is_avi)
     {
-        // Decoded once here to learn the size and validate the file. The capture thread decodes it again per frame.
-        decoder = mjpeg_decoder_create();
-        if (decoder == NULL || !mjpeg_decoder_decode(decoder, file_data, file_size, &out_source->planes))
+        if (SDL_SeekIO(file, 0, SDL_IO_SEEK_SET) < 0 || !capture_replay_load_avi(file, out_source))
         {
-            LOG_ERROR(LOG_CHANNEL_CAPTURE, "%s: MJPEG decode failed", name);
+            LOG_ERROR(LOG_CHANNEL_CAPTURE, "%s: reading the AVI failed", name);
             goto failed;
         }
-        out_source->spec.format = SDL_PIXELFORMAT_MJPG;
-        out_source->packet = file_data;
-        out_source->packet_size = file_size;
-        file_data = NULL;
+        if (out_source->spec.format == SDL_PIXELFORMAT_MJPG && !capture_has_mjpeg_support())
+        {
+            LOG_ERROR(LOG_CHANNEL_DECODE, "%s: MJPEG replay needs FFmpeg, and this build has none", name);
+            goto failed;
+        }
+        if (out_source->audio_spec.freq > 0)
+        {
+            // The audio module sets the output side when it takes this stream as its input.
+            out_source->audio_stream = SDL_CreateAudioStream(&out_source->audio_spec, &out_source->audio_spec);
+            if (out_source->audio_stream == NULL)
+            {
+                LOG_ERROR(LOG_CHANNEL_AUDIO, "SDL_CreateAudioStream failed: %s", SDL_GetError());
+                goto failed;
+            }
+        }
+    }
+    SDL_CloseIO(file);
+    file = NULL;
+    if (!is_avi && !capture_replay_load_still(path, name, out_source))
+    {
+        goto failed;
+    }
+
+    char mode_description[96];
+    capture_describe_mode(&out_source->spec, mode_description, sizeof(mode_description));
+    if (is_avi)
+    {
+        LOG_INFO(LOG_CHANNEL_CAPTURE, "Replay %s: %s, %d frames (%.2f s), audio %s%d Hz %d channels, %s at the end",
+                 name, mode_description, out_source->video_chunk_count,
+                 (double)capture_replay_frame_time_ns(&out_source->spec, out_source->video_chunk_count) / 1.0e9,
+                 out_source->audio_stream != NULL ? "" : "none ", out_source->audio_spec.freq, out_source->audio_spec.channels,
+                 end_behavior == CAPTURE_REPLAY_END_LOOP ? "loop" : "device lost");
     }
     else
     {
-        SDL_free(file_data);
-        file_data = NULL;
-        if (!capture_still_source_load_planes(path, name, out_source))
-        {
-            goto failed;
-        }
+        LOG_INFO(LOG_CHANNEL_CAPTURE, "Replay %s: one frame, %s, chroma %dx%d", name, mode_description,
+                 out_source->planes.chroma_width, out_source->planes.chroma_height);
     }
-    mjpeg_decoder_destroy(decoder);
-    out_source->spec.width = out_source->planes.width;
-    out_source->spec.height = out_source->planes.height;
-    out_source->spec.framerate_numerator = CAPTURE_STILL_SOURCE_FRAME_RATE;
-    out_source->spec.framerate_denominator = 1;
-    char mode_description[96];
-    capture_describe_mode(&out_source->spec, mode_description, sizeof(mode_description));
-    LOG_INFO(LOG_CHANNEL_CAPTURE, "Still source %s: %s, chroma %dx%d", name, mode_description,
-             out_source->planes.chroma_width, out_source->planes.chroma_height);
     return true;
 
 failed:
-    mjpeg_decoder_destroy(decoder);
-    SDL_free(file_data);
-    capture_still_source_free(out_source);
+    if (file != NULL)
+    {
+        SDL_CloseIO(file);
+    }
+    capture_replay_source_free(out_source);
     return false;
 }
 
-void capture_still_source_free(CaptureStillSource* source)
+void capture_replay_source_free(CaptureReplaySource* source)
 {
+    if (source->audio_stream != NULL)
+    {
+        SDL_DestroyAudioStream(source->audio_stream);
+    }
+    SDL_free(source->video_chunks);
+    SDL_free(source->audio_chunks);
     SDL_free(source->packet);
     SDL_free(source->planes.luma_plane);
     SDL_free(source->planes.chroma_plane);
@@ -674,27 +1103,45 @@ static void capture_close_device(CaptureContext* context)
         context->camera = NULL;
         LOG_INFO(LOG_CHANNEL_CAPTURE, "Camera closed");
     }
-    if (context->is_still_source_open)
+    if (context->is_replay_open)
     {
-        context->is_still_source_open = false;
-        LOG_INFO(LOG_CHANNEL_CAPTURE, "Still source closed");
+        context->is_replay_open = false;
+        if (context->replay_file != NULL)
+        {
+            SDL_CloseIO(context->replay_file);
+            context->replay_file = NULL;
+        }
+        LOG_INFO(LOG_CHANNEL_CAPTURE, "Replay closed");
     }
+    SDL_free(context->replay_buffer);
+    context->replay_buffer = NULL;
+    context->replay_buffer_capacity = 0;
     mjpeg_decoder_destroy(context->mjpeg_decoder);
     context->mjpeg_decoder = NULL;
     SDL_zero(context->active_spec);
 }
 
+static void capture_replay_rewind(CaptureContext* context, Uint64 loop_start_ns)
+{
+    context->replay_loop_start_ns = loop_start_ns;
+    context->replay_frame_index = 0;
+    context->replay_audio_chunk_index = 0;
+    context->replay_audio_chunk_offset = 0;
+    context->replay_audio_bytes_delivered = 0;
+}
+
 static bool capture_open_device(CaptureContext* context, const CaptureRequest* request)
 {
-    const bool is_still_source = request->camera_id == CAPTURE_STILL_SOURCE_ID;
-    if (is_still_source && context->still_source == NULL)
+    const bool is_replay = request->camera_id == CAPTURE_REPLAY_SOURCE_ID;
+    const CaptureReplaySource* replay = context->replay_source;
+    if (is_replay && replay == NULL)
     {
-        LOG_ERROR(LOG_CHANNEL_CAPTURE, "Still source requested but none was loaded");
+        LOG_ERROR(LOG_CHANNEL_CAPTURE, "Replay requested but no replay file was loaded");
         return false;
     }
     char mode_description[96];
     capture_describe_mode(&request->spec, mode_description, sizeof(mode_description));
-    const char* camera_name = is_still_source ? context->still_source->name : SDL_GetCameraName(request->camera_id);
+    const char* camera_name = is_replay ? replay->name : SDL_GetCameraName(request->camera_id);
     LOG_INFO(LOG_CHANNEL_CAPTURE, "Opening camera %u (%s) as %s", (unsigned)request->camera_id,
              camera_name != NULL ? camera_name : "unnamed", mode_description);
 
@@ -707,11 +1154,25 @@ static bool capture_open_device(CaptureContext* context, const CaptureRequest* r
         }
     }
 
-    if (is_still_source)
+    if (is_replay)
     {
-        context->is_still_source_open = true;
+        if (capture_replay_source_is_container(replay))
+        {
+            context->replay_file = SDL_IOFromFile(replay->path, "rb");
+            if (context->replay_file == NULL)
+            {
+                LOG_ERROR(LOG_CHANNEL_CAPTURE, "Opening %s failed: %s", replay->path, SDL_GetError());
+                goto failed;
+            }
+        }
+        if (replay->audio_stream != NULL)
+        {
+            // Samples left from an earlier pass would play ahead of the new first frame.
+            SDL_ClearAudioStream(replay->audio_stream);
+        }
+        context->is_replay_open = true;
         context->active_spec = request->spec;
-        context->next_still_frame_ns = SDL_GetTicksNS();
+        capture_replay_rewind(context, SDL_GetTicksNS());
         return true;
     }
 
@@ -731,11 +1192,12 @@ failed:
     return false;
 }
 
-static bool capture_fill_slot(CaptureContext* context, const SDL_Surface* surface, CaptureFrame* frame)
+// Converts one frame in the active format into the pool's layout. For MJPEG, size is the packet size
+// (SDL stores it in an MJPEG surface's pitch). For raw formats it is the row pitch.
+static bool capture_fill_slot(CaptureContext* context, const Uint8* pixels, int pitch_or_size, int width, int height,
+                              SDL_Colorspace colorspace, CaptureFrame* frame)
 {
     const SDL_PixelFormat format = context->active_spec.format;
-    const int width = surface->w;
-    const int height = surface->h;
     switch (format)
     {
     case SDL_PIXELFORMAT_NV12:
@@ -743,8 +1205,8 @@ static bool capture_fill_slot(CaptureContext* context, const SDL_Surface* surfac
         {
             return false;
         }
-        capture_convert_nv12(frame, (const Uint8*)surface->pixels, surface->pitch, width, height);
-        capture_color_from_colorspace(context->active_spec.colorspace, frame);
+        capture_convert_nv12(frame, pixels, pitch_or_size, width, height);
+        capture_color_from_colorspace(colorspace, frame);
         return true;
     case SDL_PIXELFORMAT_YUY2:
     case SDL_PIXELFORMAT_UYVY:
@@ -752,16 +1214,24 @@ static bool capture_fill_slot(CaptureContext* context, const SDL_Surface* surfac
         {
             return false;
         }
-        capture_convert_packed_422(frame, (const Uint8*)surface->pixels, surface->pitch, width, height,
-                                   format == SDL_PIXELFORMAT_YUY2);
-        capture_color_from_colorspace(context->active_spec.colorspace, frame);
+        capture_convert_packed_422(frame, pixels, pitch_or_size, width, height, format == SDL_PIXELFORMAT_YUY2);
+        capture_color_from_colorspace(colorspace, frame);
         return true;
     case SDL_PIXELFORMAT_MJPG:
-        // SDL stores the compressed size in pitch for MJPEG surfaces.
-        return mjpeg_decoder_decode(context->mjpeg_decoder, (const Uint8*)surface->pixels, (size_t)surface->pitch, frame);
+        return mjpeg_decoder_decode(context->mjpeg_decoder, pixels, (size_t)pitch_or_size, frame);
     default:
         return false;
     }
+}
+
+static void capture_publish(CaptureContext* context, CaptureFrame* frame, Uint64 device_timestamp_ns, Uint64 acquired_ticks_ns)
+{
+    frame->device_timestamp_ns = device_timestamp_ns;
+    frame->acquired_ticks_ns = acquired_ticks_ns;
+    frame->ready_ticks_ns = SDL_GetTicksNS();
+    frame->sequence = ++context->next_sequence;
+    capture_frame_pool_publish(&context->pool);
+    capture_post_event(context, CAPTURE_EVENT_FRAME_READY);
 }
 
 static bool capture_poll_frame(CaptureContext* context)
@@ -774,66 +1244,206 @@ static bool capture_poll_frame(CaptureContext* context)
     }
     const Uint64 acquired_ticks_ns = SDL_GetTicksNS();
     CaptureFrame* frame = capture_frame_pool_capture_slot(&context->pool);
-    const bool filled = capture_fill_slot(context, surface, frame);
+    const bool filled = capture_fill_slot(context, (const Uint8*)surface->pixels, surface->pitch, surface->w, surface->h,
+                                          context->active_spec.colorspace, frame);
     SDL_ReleaseCameraFrame(context->camera, surface);
-    if (!filled)
+    if (filled)
     {
-        return true;
+        capture_publish(context, frame, device_timestamp_ns, acquired_ticks_ns);
     }
-    frame->device_timestamp_ns = device_timestamp_ns;
-    frame->acquired_ticks_ns = acquired_ticks_ns;
-    frame->ready_ticks_ns = SDL_GetTicksNS();
-    frame->sequence = ++context->next_sequence;
-    capture_frame_pool_publish(&context->pool);
-    capture_post_event(context, CAPTURE_EVENT_FRAME_READY);
     return true;
 }
 
-// Publishes the still source again once per tick. Returns false while the next tick is not due.
-static bool capture_poll_still_frame(CaptureContext* context)
+bool capture_replay_raw_pitch(SDL_PixelFormat format, int width, int height, Uint32 frame_size, int* out_pitch)
 {
-    const Uint64 now_ns = SDL_GetTicksNS();
-    if (now_ns < context->next_still_frame_ns)
+    // Rows may be padded, so the pitch comes from the frame size. NV12's chroma rows follow the luma rows.
+    const int row_count = format == SDL_PIXELFORMAT_NV12 ? height + (height + 1) / 2 : height;
+    const int minimum_pitch = format == SDL_PIXELFORMAT_NV12 ? ((width + 1) / 2) * 2 : ((width + 1) / 2) * 4;
+    if (row_count <= 0 || frame_size % (Uint32)row_count != 0 || frame_size / (Uint32)row_count < (Uint32)minimum_pitch ||
+        frame_size / (Uint32)row_count > (Uint32)SDL_MAX_SINT32)
     {
         return false;
     }
-    const Uint64 period_ns = SDL_NS_PER_SECOND / CAPTURE_STILL_SOURCE_FRAME_RATE;
-    context->next_still_frame_ns += period_ns;
-    if (context->next_still_frame_ns <= now_ns)
-    {
-        context->next_still_frame_ns = now_ns + period_ns;
-    }
+    *out_pitch = (int)(frame_size / (Uint32)row_count);
+    return true;
+}
 
-    const CaptureStillSource* source = context->still_source;
-    CaptureFrame* frame = capture_frame_pool_capture_slot(&context->pool);
-    bool filled = false;
-    if (source->spec.format == SDL_PIXELFORMAT_MJPG)
+static bool capture_replay_read(CaptureContext* context, const CaptureReplayChunk* chunk, Uint32 offset, Uint32 size)
+{
+    if ((size_t)size > context->replay_buffer_capacity)
     {
-        filled = mjpeg_decoder_decode(context->mjpeg_decoder, source->packet, source->packet_size, frame);
-    }
-    else
-    {
-        const CaptureFrame* planes = &source->planes;
-        filled = capture_frame_reserve(frame, planes->width, planes->height, planes->chroma_width, planes->chroma_height);
-        if (filled)
+        Uint8* grown = (Uint8*)SDL_realloc(context->replay_buffer, size);
+        if (grown == NULL)
         {
-            SDL_memcpy(frame->luma_plane, planes->luma_plane, (size_t)planes->width * (size_t)planes->height);
-            SDL_memcpy(frame->chroma_plane, planes->chroma_plane,
-                       (size_t)planes->chroma_width * (size_t)planes->chroma_height * 2);
-            frame->reported_range = COLOR_RANGE_UNKNOWN;
-            frame->reported_matrix = COLOR_MATRIX_UNKNOWN;
+            return false;
         }
+        context->replay_buffer = grown;
+        context->replay_buffer_capacity = size;
     }
-    if (!filled)
+    return SDL_SeekIO(context->replay_file, chunk->offset + (Sint64)offset, SDL_IO_SEEK_SET) >= 0 &&
+           SDL_ReadIO(context->replay_file, context->replay_buffer, size) == size;
+}
+
+static bool capture_replay_fill_frame(CaptureContext* context, int frame_index, CaptureFrame* frame)
+{
+    const CaptureReplaySource* replay = context->replay_source;
+    if (!capture_replay_source_is_container(replay))
     {
+        if (replay->spec.format == SDL_PIXELFORMAT_MJPG)
+        {
+            return capture_fill_slot(context, replay->packet, (int)replay->packet_size, replay->spec.width,
+                                     replay->spec.height, SDL_COLORSPACE_UNKNOWN, frame);
+        }
+        const CaptureFrame* planes = &replay->planes;
+        if (!capture_frame_reserve(frame, planes->width, planes->height, planes->chroma_width, planes->chroma_height))
+        {
+            return false;
+        }
+        SDL_memcpy(frame->luma_plane, planes->luma_plane, (size_t)planes->width * (size_t)planes->height);
+        SDL_memcpy(frame->chroma_plane, planes->chroma_plane, (size_t)planes->chroma_width * (size_t)planes->chroma_height * 2);
+        frame->reported_range = COLOR_RANGE_UNKNOWN;
+        frame->reported_matrix = COLOR_MATRIX_UNKNOWN;
         return true;
     }
-    frame->device_timestamp_ns = now_ns;
-    frame->acquired_ticks_ns = now_ns;
-    frame->ready_ticks_ns = SDL_GetTicksNS();
-    frame->sequence = ++context->next_sequence;
-    capture_frame_pool_publish(&context->pool);
-    capture_post_event(context, CAPTURE_EVENT_FRAME_READY);
+
+    const CaptureReplayChunk* chunk = &replay->video_chunks[frame_index];
+    if (chunk->size == 0)
+    {
+        // An empty chunk repeats the previous frame in AVI. A device would send nothing new.
+        return false;
+    }
+    if (!capture_replay_read(context, chunk, 0, chunk->size))
+    {
+        LOG_WARNING(LOG_CHANNEL_CAPTURE, "Replay frame %d: read failed: %s", frame_index, SDL_GetError());
+        return false;
+    }
+    int pitch_or_size = (int)chunk->size;
+    if (replay->spec.format != SDL_PIXELFORMAT_MJPG &&
+        !capture_replay_raw_pitch(replay->spec.format, replay->spec.width, replay->spec.height, chunk->size, &pitch_or_size))
+    {
+        LOG_WARNING(LOG_CHANNEL_CAPTURE, "Replay frame %d: %u bytes does not fit %dx%d", frame_index, (unsigned)chunk->size,
+                    replay->spec.width, replay->spec.height);
+        return false;
+    }
+    return capture_fill_slot(context, context->replay_buffer, pitch_or_size, replay->spec.width, replay->spec.height,
+                             SDL_COLORSPACE_UNKNOWN, frame);
+}
+
+Uint64 capture_replay_audio_bytes_at(const CaptureReplaySource* source, Uint64 media_time_ns)
+{
+    const Uint64 sample_frames = media_time_ns * (Uint64)source->audio_spec.freq / SDL_NS_PER_SECOND;
+    return SDL_min(sample_frames * (Uint64)SDL_AUDIO_FRAMESIZE(source->audio_spec), source->audio_byte_count);
+}
+
+// Puts the file's audio up to target_bytes into the replay audio stream, the way a capture card's
+// audio interface delivers the samples that belong to each frame.
+static void capture_replay_push_audio(CaptureContext* context, Uint64 target_bytes)
+{
+    const CaptureReplaySource* replay = context->replay_source;
+    if (replay->audio_stream == NULL)
+    {
+        return;
+    }
+    const int frame_size = SDL_AUDIO_FRAMESIZE(replay->audio_spec);
+    while (context->replay_audio_bytes_delivered < target_bytes && context->replay_audio_chunk_index < replay->audio_chunk_count)
+    {
+        const CaptureReplayChunk* chunk = &replay->audio_chunks[context->replay_audio_chunk_index];
+        Uint32 size = chunk->size - context->replay_audio_chunk_offset;
+        size = (Uint32)SDL_min((Uint64)size, target_bytes - context->replay_audio_bytes_delivered);
+        size -= size % (Uint32)frame_size;
+        if (size == 0)
+        {
+            break;
+        }
+        if (!capture_replay_read(context, chunk, context->replay_audio_chunk_offset, size) ||
+            !SDL_PutAudioStreamData(replay->audio_stream, context->replay_buffer, (int)size))
+        {
+            LOG_WARNING(LOG_CHANNEL_AUDIO, "Replay audio read failed: %s", SDL_GetError());
+            context->replay_audio_bytes_delivered = target_bytes;
+            break;
+        }
+        context->replay_audio_bytes_delivered += size;
+        context->replay_audio_chunk_offset += size;
+        if (context->replay_audio_chunk_offset >= chunk->size)
+        {
+            ++context->replay_audio_chunk_index;
+            context->replay_audio_chunk_offset = 0;
+        }
+    }
+    // With no audio output bound, nothing drains the stream. Keep at most a second, as a device's
+    // driver would drop unread input.
+    const int queued_bytes = SDL_GetAudioStreamQueued(replay->audio_stream);
+    if (queued_bytes > replay->audio_spec.freq * frame_size)
+    {
+        SDL_ClearAudioStream(replay->audio_stream);
+    }
+}
+
+// A capture card's audio interface hands over samples in small packets, about 10 ms after the OS
+// buffers them. Replay audio goes out at the same granularity, whatever the video frame rate.
+#define CAPTURE_REPLAY_AUDIO_PACKET_NS SDL_MS_TO_NS(10)
+
+// Delivers the replay frame that is due, if any, and the audio up to now. Returns false while no frame
+// is due yet.
+static bool capture_poll_replay_frame(CaptureContext* context)
+{
+    const CaptureReplaySource* replay = context->replay_source;
+    const SDL_CameraSpec* spec = &replay->spec;
+    const int frame_count = capture_replay_source_is_container(replay) ? replay->video_chunk_count : 1;
+    const Uint64 now_ns = SDL_GetTicksNS();
+
+    if (context->replay_frame_index >= frame_count)
+    {
+        // Every frame of this pass is out. The pass ends when the last frame's time is up.
+        const Uint64 pass_end_ns = context->replay_loop_start_ns + capture_replay_frame_time_ns(spec, frame_count);
+        if (now_ns < pass_end_ns)
+        {
+            const Uint64 media_time_ns = now_ns - context->replay_loop_start_ns;
+            capture_replay_push_audio(context, capture_replay_audio_bytes_at(
+                                                   replay, media_time_ns - media_time_ns % CAPTURE_REPLAY_AUDIO_PACKET_NS));
+            return false;
+        }
+        capture_replay_push_audio(context, replay->audio_byte_count);
+        if (replay->end_behavior == CAPTURE_REPLAY_END_DEVICE_LOST)
+        {
+            LOG_INFO(LOG_CHANNEL_CAPTURE, "Replay reached the end, reporting the device as lost");
+            capture_close_device(context);
+            capture_post_event(context, CAPTURE_EVENT_DEVICE_LOST);
+            return true;
+        }
+        capture_replay_rewind(context, pass_end_ns);
+    }
+
+    Uint64 due_ns = context->replay_loop_start_ns + capture_replay_frame_time_ns(spec, context->replay_frame_index);
+    if (now_ns >= due_ns && now_ns - due_ns > SDL_NS_PER_SECOND)
+    {
+        // Stalled for over a second (a debugger break, a suspended machine). Resume from here instead
+        // of racing through the backlog.
+        context->replay_loop_start_ns = now_ns - capture_replay_frame_time_ns(spec, context->replay_frame_index);
+        due_ns = now_ns;
+    }
+    const Uint64 media_time_ns = now_ns >= context->replay_loop_start_ns ? now_ns - context->replay_loop_start_ns : 0;
+    capture_replay_push_audio(
+        context, capture_replay_audio_bytes_at(replay, media_time_ns - media_time_ns % CAPTURE_REPLAY_AUDIO_PACKET_NS));
+    if (now_ns < due_ns)
+    {
+        return false;
+    }
+    // Behind by more than a frame: skip to the newest due frame, as a device drops what was not read.
+    while (context->replay_frame_index + 1 < frame_count &&
+           context->replay_loop_start_ns + capture_replay_frame_time_ns(spec, context->replay_frame_index + 1) <= now_ns)
+    {
+        ++context->replay_frame_index;
+        due_ns = context->replay_loop_start_ns + capture_replay_frame_time_ns(spec, context->replay_frame_index);
+    }
+
+    CaptureFrame* frame = capture_frame_pool_capture_slot(&context->pool);
+    if (capture_replay_fill_frame(context, context->replay_frame_index, frame))
+    {
+        // The due time stands in for the device timestamp, as if the frame arrived exactly on schedule.
+        capture_publish(context, frame, due_ns, now_ns);
+    }
+    ++context->replay_frame_index;
     return true;
 }
 
@@ -864,9 +1474,9 @@ static int SDLCALL capture_thread_main(void* user_data)
             continue;
         }
 
-        if (context->is_still_source_open)
+        if (context->is_replay_open)
         {
-            if (!capture_poll_still_frame(context))
+            if (!capture_poll_replay_frame(context))
             {
                 SDL_DelayPrecise(SDL_US_TO_NS(500));
             }
@@ -898,11 +1508,11 @@ static int SDLCALL capture_thread_main(void* user_data)
 
 // Main thread API
 
-bool capture_start(CaptureContext* context, Uint32 wake_event_type, const CaptureStillSource* still_source)
+bool capture_start(CaptureContext* context, Uint32 wake_event_type, const CaptureReplaySource* replay_source)
 {
     SDL_zerop(context);
     context->wake_event_type = wake_event_type;
-    context->still_source = still_source;
+    context->replay_source = replay_source;
     capture_frame_pool_init(&context->pool);
     SDL_SetAtomicInt(&context->command, CAPTURE_COMMAND_NONE);
     context->thread = SDL_CreateThread(capture_thread_main, "capture", context);

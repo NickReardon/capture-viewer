@@ -39,7 +39,8 @@ static bool audio_reserve_scratch(AudioContext* context, int size)
     return true;
 }
 
-// Runs on SDL's recording device thread each time new input is available.
+// Runs each time new input is available: on SDL's recording device thread, or for the replay input on
+// the capture thread inside SDL_PutAudioStreamData, under the stream's lock.
 static void SDLCALL audio_recording_callback(void* user_data, SDL_AudioStream* stream, int additional_amount, int total_amount)
 {
     (void)additional_amount;
@@ -98,7 +99,12 @@ static void SDLCALL audio_recording_callback(void* user_data, SDL_AudioStream* s
 
 bool audio_is_open(const AudioContext* context)
 {
-    return context->recording_stream != NULL;
+    return context->recording_stream != NULL || context->is_replay_input_bound;
+}
+
+void audio_set_replay_input(AudioContext* context, SDL_AudioStream* replay_input)
+{
+    context->replay_input = replay_input;
 }
 
 void audio_set_delay_ms(AudioContext* context, int delay_ms)
@@ -127,17 +133,43 @@ bool audio_open(AudioContext* context, SDL_AudioDeviceID recording_device, SDL_A
         LOG_ERROR(LOG_CHANNEL_AUDIO, "Opening playback device failed: %s", SDL_GetError());
         goto failed;
     }
+    // Streams open paused. Start playback first so the first captured chunk has somewhere to go.
+    if (!SDL_ResumeAudioStreamDevice(context->playback_stream))
+    {
+        LOG_ERROR(LOG_CHANNEL_AUDIO, "Resuming the playback device failed: %s", SDL_GetError());
+        goto failed;
+    }
+
+    if (recording_device == AUDIO_REPLAY_INPUT_ID)
+    {
+        if (context->replay_input == NULL)
+        {
+            LOG_ERROR(LOG_CHANNEL_AUDIO, "Replay audio selected but the replay file has no audio");
+            goto failed;
+        }
+        // The replay stream converts from the file's format to ours. Setting the callback takes the
+        // stream's lock, so from here on the capture thread's puts feed this context.
+        if (!SDL_SetAudioStreamFormat(context->replay_input, NULL, &spec) ||
+            !SDL_SetAudioStreamPutCallback(context->replay_input, audio_recording_callback, context))
+        {
+            LOG_ERROR(LOG_CHANNEL_AUDIO, "Binding the replay audio failed: %s", SDL_GetError());
+            goto failed;
+        }
+        context->is_replay_input_bound = true;
+        LOG_INFO(LOG_CHANNEL_AUDIO, "Audio open: input replay file -> output '%s', delay %d ms",
+                 SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(context->playback_stream)), delay_ms);
+        return true;
+    }
+
     context->recording_stream = SDL_OpenAudioDeviceStream(recording_device, &spec, audio_recording_callback, context);
     if (context->recording_stream == NULL)
     {
         LOG_ERROR(LOG_CHANNEL_AUDIO, "Opening recording device failed: %s", SDL_GetError());
         goto failed;
     }
-
-    // Streams open paused. Start playback first so the first captured chunk has somewhere to go.
-    if (!SDL_ResumeAudioStreamDevice(context->playback_stream) || !SDL_ResumeAudioStreamDevice(context->recording_stream))
+    if (!SDL_ResumeAudioStreamDevice(context->recording_stream))
     {
-        LOG_ERROR(LOG_CHANNEL_AUDIO, "Resuming audio devices failed: %s", SDL_GetError());
+        LOG_ERROR(LOG_CHANNEL_AUDIO, "Resuming the recording device failed: %s", SDL_GetError());
         goto failed;
     }
 
@@ -160,11 +192,17 @@ failed:
 
 void audio_close(AudioContext* context)
 {
-    // Destroying the recording stream first stops the callback before the playback stream goes away.
+    // Stopping the input first ends the callback before the playback stream goes away. Clearing the
+    // replay callback waits on the stream's lock, so no capture-thread call is still inside it.
     if (context->recording_stream != NULL)
     {
         SDL_DestroyAudioStream(context->recording_stream);
         context->recording_stream = NULL;
+    }
+    if (context->is_replay_input_bound)
+    {
+        SDL_SetAudioStreamPutCallback(context->replay_input, NULL, NULL);
+        context->is_replay_input_bound = false;
     }
     if (context->playback_stream != NULL)
     {

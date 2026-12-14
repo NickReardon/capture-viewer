@@ -182,7 +182,12 @@ static void device_catalog_load_audio_list(AudioDeviceEntry** out_entries, int* 
     SDL_free(device_ids);
 }
 
-bool device_catalog_add_still_source(DeviceCatalog* catalog, const CaptureStillSource* source)
+static void device_catalog_replay_name(const CaptureReplaySource* source, char* buffer, size_t buffer_size)
+{
+    SDL_snprintf(buffer, buffer_size, "File: %s", source->name);
+}
+
+bool device_catalog_add_replay_source(DeviceCatalog* catalog, const CaptureReplaySource* source)
 {
     CameraEntry* cameras = (CameraEntry*)SDL_realloc(catalog->cameras, (size_t)(catalog->camera_count + 1) * sizeof(CameraEntry));
     if (cameras == NULL)
@@ -199,12 +204,33 @@ bool device_catalog_add_still_source(DeviceCatalog* catalog, const CaptureStillS
     // First, so it is the default pick.
     SDL_memmove(&cameras[1], &cameras[0], (size_t)catalog->camera_count * sizeof(CameraEntry));
     SDL_zero(cameras[0]);
-    cameras[0].id = CAPTURE_STILL_SOURCE_ID;
-    SDL_snprintf(cameras[0].name, sizeof(cameras[0].name), "File: %s", source->name);
+    cameras[0].id = CAPTURE_REPLAY_SOURCE_ID;
+    device_catalog_replay_name(source, cameras[0].name, sizeof(cameras[0].name));
     cameras[0].modes = modes;
     cameras[0].mode_count = 1;
     cameras[0].preferred_mode_index = 0;
     ++catalog->camera_count;
+    return true;
+}
+
+bool device_catalog_add_replay_audio(DeviceCatalog* catalog, const CaptureReplaySource* source)
+{
+    if (source->audio_stream == NULL)
+    {
+        return true;
+    }
+    AudioDeviceEntry* devices = (AudioDeviceEntry*)SDL_realloc(
+        catalog->recording_devices, (size_t)(catalog->recording_device_count + 1) * sizeof(AudioDeviceEntry));
+    if (devices == NULL)
+    {
+        return false;
+    }
+    catalog->recording_devices = devices;
+    SDL_memmove(&devices[1], &devices[0], (size_t)catalog->recording_device_count * sizeof(AudioDeviceEntry));
+    SDL_zero(devices[0]);
+    devices[0].id = AUDIO_REPLAY_INPUT_ID;
+    device_catalog_replay_name(source, devices[0].name, sizeof(devices[0].name));
+    ++catalog->recording_device_count;
     return true;
 }
 
@@ -289,8 +315,11 @@ SDL_AudioDeviceID device_catalog_match_recording_device(const DeviceCatalog* cat
 const char* const command_line_usage =
     "Usage: capture_viewer [options]\n"
     "  --list-modes                 Print video devices, their modes and audio devices, then exit\n"
-    "  --input-frame <file>         Replay one captured frame in place of a device, looped at 60 fps:\n"
-    "                               a raw MJPEG packet, or the luma file written by --dump-yuv\n"
+    "  --replay <file>              Play a file in place of a device: an AVI (NV12, YUY2, UYVY or MJPEG video,\n"
+    "                               PCM audio) at its frame rate, or one frame repeated at 60 fps (a raw\n"
+    "                               MJPEG packet, or the luma file written by --dump-yuv)\n"
+    "  --replay-end loop|lost       At the end of the file, start over (default) or act as an unplugged device\n"
+    "  --input-frame <file>         Same as --replay\n"
     "  --device <name>              Video device whose name contains <name> (case-insensitive)\n"
     "  --mode <WxH@fps:FORMAT>      Any part may be left out, for example 1280x720, @60, :MJPEG\n"
     "                               Formats: NV12, YUY2, UYVY, MJPEG\n"
@@ -449,7 +478,7 @@ static bool settings_option_takes_value(const char* argument)
 {
     static const char* const options_with_values[] = {
         "--device", "--mode", "--range", "--matrix", "--audio-delay", "--run-seconds",
-        "--screenshot", "--screenshot-after", "--dump-yuv", "--input-frame",
+        "--screenshot", "--screenshot-after", "--dump-yuv", "--input-frame", "--replay", "--replay-end",
     };
     for (size_t option_index = 0; option_index < SDL_arraysize(options_with_values); ++option_index)
     {
@@ -560,10 +589,21 @@ bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_
             is_valid = SDL_strlcpy(out_options->dump_yuv_path, value, sizeof(out_options->dump_yuv_path)) <
                        sizeof(out_options->dump_yuv_path);
         }
-        else if (SDL_strcmp(argument, "--input-frame") == 0)
+        else if (SDL_strcmp(argument, "--replay") == 0 || SDL_strcmp(argument, "--input-frame") == 0)
         {
-            is_valid = SDL_strlcpy(out_options->input_frame_path, value, sizeof(out_options->input_frame_path)) <
-                       sizeof(out_options->input_frame_path);
+            is_valid = SDL_strlcpy(out_options->replay_path, value, sizeof(out_options->replay_path)) <
+                       sizeof(out_options->replay_path);
+        }
+        else if (SDL_strcmp(argument, "--replay-end") == 0)
+        {
+            if (SDL_strcasecmp(value, "lost") == 0)
+            {
+                out_options->replay_end = CAPTURE_REPLAY_END_DEVICE_LOST;
+            }
+            else
+            {
+                is_valid = SDL_strcasecmp(value, "loop") == 0;
+            }
         }
         else
         {
@@ -586,9 +626,9 @@ bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_
         SDL_snprintf(error_message, error_message_size, "--dump-yuv needs --screenshot");
         return false;
     }
-    if (out_options->input_frame_path[0] != '\0' && out_options->device_name[0] != '\0')
+    if (out_options->replay_path[0] != '\0' && out_options->device_name[0] != '\0')
     {
-        SDL_snprintf(error_message, error_message_size, "--input-frame replaces the device, leave out --device");
+        SDL_snprintf(error_message, error_message_size, "--replay replaces the device, leave out --device");
         return false;
     }
     return true;

@@ -7,7 +7,9 @@
 #pragma once
 
 #include <SDL3/SDL_atomic.h>
+#include <SDL3/SDL_audio.h>
 #include <SDL3/SDL_camera.h>
+#include <SDL3/SDL_iostream.h>
 #include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_thread.h>
 
@@ -113,27 +115,66 @@ typedef struct CaptureRequest
 
 typedef struct MjpegDecoder MjpegDecoder;
 
-// Still source: one captured frame from a file, replayed through the normal capture path in place of
-// a device. It appears in the device catalog under CAPTURE_STILL_SOURCE_ID. Every tick the capture
-// thread publishes it again, decoding an MJPEG packet each time the way a device frame would be.
-// Ceiling: one frame looped at a fixed 60 fps. Upgrade: the replay backend (#7) with recorded timing.
-#define CAPTURE_STILL_SOURCE_ID ((SDL_CameraID)0xFFFFFFFFu)
-#define CAPTURE_STILL_SOURCE_FRAME_RATE 60
+// Replay source: a recorded file played through the normal capture path in place of a device, for
+// development and CI without a capture card. It appears in the device catalog under
+// CAPTURE_REPLAY_SOURCE_ID with its one mode. Three kinds of file load:
+// - AVI with NV12, YUY2, UYVY or MJPEG video and optional PCM audio. The capture thread reads each
+//   frame from disk at the file's frame rate, and puts the audio recorded alongside each frame into
+//   audio_stream, which the audio module drains like a recording device (audio.h).
+// - One raw MJPEG packet (detected by its JPEG start marker), repeated at 60 fps.
+// - Planes written by --dump-yuv, given the luma file (<prefix>_luma_<W>x<H>.raw with
+//   <prefix>_cbcr_<CW>x<CH>.raw beside it), repeated at 60 fps.
+// Raw AVI frames and dumped planes carry no color metadata, so Auto color falls back to ADR 0008 defaults.
+#define CAPTURE_REPLAY_SOURCE_ID ((SDL_CameraID)0xFFFFFFFFu)
+#define CAPTURE_REPLAY_STILL_FRAME_RATE 60
 
-typedef struct CaptureStillSource
+typedef enum CaptureReplayEnd
 {
-    char name[128];       // File name without directories.
-    SDL_CameraSpec spec;  // MJPG for a packet, NV12 for dumped planes (whatever their chroma size).
-    Uint8* packet;        // MJPEG only, the file's bytes.
-    size_t packet_size;
-    CaptureFrame planes;  // Decoded at load for MJPEG, read from the files for dumped planes.
-} CaptureStillSource;
+    CAPTURE_REPLAY_END_LOOP = 0,
+    CAPTURE_REPLAY_END_DEVICE_LOST // Close and post CAPTURE_EVENT_DEVICE_LOST, as an unplugged device does.
+} CaptureReplayEnd;
 
-// Loads a raw MJPEG packet (detected by its JPEG start marker) or planes written by --dump-yuv,
-// given the path of the luma file (<prefix>_luma_<W>x<H>.raw, with <prefix>_cbcr_<CW>x<CH>.raw beside it).
-// Dumped planes carry no color metadata, so Auto color falls back to ADR 0008 defaults.
-bool capture_still_source_load(const char* path, CaptureStillSource* out_source);
-void capture_still_source_free(CaptureStillSource* source);
+typedef struct CaptureReplayChunk
+{
+    Sint64 offset; // Of the chunk data in the file.
+    Uint32 size;
+} CaptureReplayChunk;
+
+// Loaded by the main thread before the capture thread starts and never changed until it stops, so the
+// capture thread reads it without a channel. audio_stream is SDL's own locked queue (see audio.h).
+typedef struct CaptureReplaySource
+{
+    char name[128];  // File name without directories.
+    char path[1024];
+    SDL_CameraSpec spec; // As recorded. MJPG for MJPEG, NV12 for dumped planes whatever their chroma size.
+    CaptureReplayEnd end_behavior;
+
+    // AVI: chunk index into the file, read on the capture thread.
+    CaptureReplayChunk* video_chunks;
+    int video_chunk_count;
+    CaptureReplayChunk* audio_chunks;
+    int audio_chunk_count;
+    Uint64 audio_byte_count;
+    SDL_AudioSpec audio_spec;      // freq 0 when there is no audio.
+    SDL_AudioStream* audio_stream; // File format in, AUDIO_SAMPLE_RATE stereo float out. NULL without audio.
+
+    // Single frame, held in memory.
+    Uint8* packet;  // MJPEG only, the file's bytes.
+    size_t packet_size;
+    CaptureFrame planes; // Dumped planes. For an MJPEG packet, its load-time decode.
+} CaptureReplaySource;
+
+bool capture_replay_source_load(const char* path, CaptureReplayEnd end_behavior, CaptureReplaySource* out_source);
+void capture_replay_source_free(CaptureReplaySource* source);
+bool capture_replay_source_is_container(const CaptureReplaySource* source);
+
+// Pure helpers, exposed for tests.
+// When frame_index is due, counted from frame 0 of a pass.
+Uint64 capture_replay_frame_time_ns(const SDL_CameraSpec* spec, int frame_index);
+// Audio bytes the file holds up to media_time_ns, in whole sample frames, capped at the audio length.
+Uint64 capture_replay_audio_bytes_at(const CaptureReplaySource* source, Uint64 media_time_ns);
+// Row pitch of a raw NV12, YUY2 or UYVY frame of frame_size bytes. False when the size does not fit.
+bool capture_replay_raw_pitch(SDL_PixelFormat format, int width, int height, Uint32 frame_size, int* out_pitch);
 
 typedef struct CaptureContext
 {
@@ -149,20 +190,28 @@ typedef struct CaptureContext
     CaptureFramePool pool;
 
     // Set before the thread starts and never changed, so the thread reads it without a channel. NULL
-    // when no still source was given.
-    const CaptureStillSource* still_source;
+    // when no replay source was given.
+    const CaptureReplaySource* replay_source;
 
     // Capture thread only.
     SDL_Camera* camera;
     SDL_CameraSpec active_spec;
     MjpegDecoder* mjpeg_decoder;
-    bool is_still_source_open;
-    Uint64 next_still_frame_ns;
     Uint64 next_sequence;
+    // Replay playback, capture thread only.
+    bool is_replay_open;
+    SDL_IOStream* replay_file;
+    Uint8* replay_buffer;
+    size_t replay_buffer_capacity;
+    int replay_frame_index;        // Next frame to deliver.
+    Uint64 replay_loop_start_ns;   // When frame 0 of the current pass was due.
+    int replay_audio_chunk_index;  // Audio read position.
+    Uint32 replay_audio_chunk_offset;
+    Uint64 replay_audio_bytes_delivered; // In this pass.
 } CaptureContext;
 
-// still_source may be NULL. It must outlive capture_stop.
-bool capture_start(CaptureContext* context, Uint32 wake_event_type, const CaptureStillSource* still_source);
+// replay_source may be NULL. It must outlive capture_stop.
+bool capture_start(CaptureContext* context, Uint32 wake_event_type, const CaptureReplaySource* replay_source);
 void capture_stop(CaptureContext* context);
 // Returns false when an earlier command is still pending. The caller retries on a later frame.
 bool capture_request_open(CaptureContext* context, SDL_CameraID camera_id, const SDL_CameraSpec* spec);
