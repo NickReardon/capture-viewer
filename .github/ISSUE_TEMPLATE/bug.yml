@@ -1,0 +1,42 @@
+name: Bug
+description: Something behaves differently from the design doc
+labels: ["type:bug"]
+body:
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened and what was expected
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Include the replay file or synthetic test command if the bug reproduces without a device.
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Capture device and mode
+      description: Model, connection (USB 2.0 / 3.x / PCIe), format, resolution and frame rate. "Replay" if none.
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: OS and version, GPU and driver, display refresh and VRR state.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Commit
+      description: Commit hash or release the bug was seen on.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and timing data
+      description: Relevant log lines (channel names included) and timing CSV excerpts.
+      render: text
