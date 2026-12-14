@@ -20,7 +20,8 @@ typedef struct FrameStatistics
 {
     Uint64 window_start_ns;
     Uint64 window_start_sequence;
-    Uint32 window_count;
+    Uint64 mode_opened_ns;       // When the current mode started delivering, for the heartbeat.
+    Uint64 next_heartbeat_ns;
     Uint32 presented_in_window;
     double latency_sum_ms;
     double latency_max_ms;
@@ -288,6 +289,7 @@ static void app_handle_capture_event(App* app, Sint32 code)
         app->capture_state = "Running";
         SDL_zero(app->statistics);
         capture_describe_mode(&app->requested_spec, app->active_mode, sizeof(app->active_mode));
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Mode running: %s", app->active_mode);
         break;
     case CAPTURE_EVENT_OPEN_FAILED:
         app->capture_state = "Open failed, see log";
@@ -448,7 +450,6 @@ static void app_record_presented_frame(App* app, const CaptureFrame* frame)
         (float)((double)(frame->sequence - statistics->window_start_sequence) * 1.0e9 / (double)elapsed_ns);
     statistics->average_latency_ms = (float)(statistics->latency_sum_ms / statistics->presented_in_window);
     statistics->maximum_latency_ms = (float)statistics->latency_max_ms;
-    ++statistics->window_count;
 
     // Some devices advertise modes faster than they deliver, for example 1080p60 that arrives at 30 fps.
     const float requested_frame_rate = capture_spec_frame_rate(&app->requested_spec);
@@ -470,10 +471,18 @@ static void app_record_presented_frame(App* app, const CaptureFrame* frame)
                 (double)statistics->frame_rate, (double)statistics->delivered_frame_rate,
                 (double)statistics->average_latency_ms, (double)statistics->maximum_latency_ms,
                 (unsigned long long)statistics->skipped_frame_count);
-    if (statistics->window_count % HEARTBEAT_INTERVAL_SECONDS == 0)
+    // Time-based so it fires on every mode, whatever the frame rate or window boundaries.
+    if (statistics->mode_opened_ns == 0)
     {
-        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Running %u s on this mode: %.1f fps delivered, %.2f ms avg latency, %llu skipped",
-                 (unsigned)statistics->window_count, (double)statistics->delivered_frame_rate,
+        statistics->mode_opened_ns = statistics->window_start_ns;
+        statistics->next_heartbeat_ns = statistics->mode_opened_ns + HEARTBEAT_INTERVAL_SECONDS * SDL_NS_PER_SECOND;
+    }
+    if (now_ns >= statistics->next_heartbeat_ns)
+    {
+        statistics->next_heartbeat_ns = now_ns + HEARTBEAT_INTERVAL_SECONDS * SDL_NS_PER_SECOND;
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Running %u s on %s: %.1f fps delivered, %.2f ms avg latency, %llu skipped",
+                 (unsigned)((now_ns - statistics->mode_opened_ns) / SDL_NS_PER_SECOND), app->active_mode,
+                 (double)statistics->delivered_frame_rate,
                  (double)statistics->average_latency_ms, (unsigned long long)statistics->skipped_frame_count);
     }
     statistics->window_start_ns = now_ns;
