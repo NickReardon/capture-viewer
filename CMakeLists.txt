@@ -74,7 +74,8 @@ endif()
 
 add_library(capture_viewer_options INTERFACE)
 if(MSVC)
-    target_compile_options(capture_viewer_options INTERFACE /W4 /WX /external:W0)
+    # C11 <stdatomic.h> for the cross-thread channels (ADR 0004) is still experimental in MSVC's C compiler.
+    target_compile_options(capture_viewer_options INTERFACE /W4 /WX /external:W0 $<$<COMPILE_LANGUAGE:C>:/experimental:c11atomics>)
 else()
     target_compile_options(capture_viewer_options INTERFACE -Wall -Wextra -Werror)
 endif()
@@ -135,4 +136,20 @@ if(BUILD_TESTING)
     target_link_libraries(capture_viewer_tests PRIVATE capture_viewer_core cimgui capture_viewer_options)
     target_compile_definitions(capture_viewer_tests PRIVATE CAPTURE_VIEWER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     add_test(NAME capture_viewer_tests COMMAND capture_viewer_tests)
+
+    # The whole app on a replay file: capture thread, upload, render, present and replay audio through
+    # the dummy audio driver. Skipped on machines where SDL finds no GPU device.
+    add_test(NAME capture_viewer_replay_run
+        COMMAND ${CMAKE_COMMAND} -DAPP=$<TARGET_FILE:capture_viewer>
+            -DREPLAY_FILE=${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replay_nv12_64x36_30fps_tone.avi
+            -DFRAME_RATE=30 -DSECONDS=3 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_replay.cmake)
+    set(replay_run_environment SDL_AUDIO_DRIVER=dummy)
+    if(NOT WIN32)
+        # Runs without a display server. SDL's offscreen driver still presents through Vulkan.
+        list(APPEND replay_run_environment SDL_VIDEO_DRIVER=offscreen)
+    endif()
+    set_tests_properties(capture_viewer_replay_run PROPERTIES
+        ENVIRONMENT "${replay_run_environment}"
+        SKIP_REGULAR_EXPRESSION "No GPU device on this machine"
+    )
 endif()

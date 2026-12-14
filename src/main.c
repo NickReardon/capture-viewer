@@ -48,8 +48,8 @@ typedef struct App
     SDL_Window* window;
     RenderContext render;
     CaptureContext capture;
-    CaptureStillSource still_source; // Loaded from --input-frame, read by the capture thread.
-    bool has_still_source;
+    CaptureReplaySource replay_source; // Loaded from --replay, read by the capture thread.
+    bool has_replay_source;
     AudioContext audio;
     DeviceCatalog catalog;
     Settings settings;
@@ -425,14 +425,18 @@ static void app_refresh_dirty_catalogs(App* app)
     if (app->camera_catalog_dirty)
     {
         device_catalog_refresh_cameras(&app->catalog, app_display_refresh_hz(app));
-        if (app->has_still_source && !device_catalog_add_still_source(&app->catalog, &app->still_source))
+        if (app->has_replay_source && !device_catalog_add_replay_source(&app->catalog, &app->replay_source))
         {
-            LOG_ERROR(LOG_CHANNEL_DEVICE, "Adding the still source to the device list failed");
+            LOG_ERROR(LOG_CHANNEL_DEVICE, "Adding the replay file to the device list failed");
         }
     }
     if (app->audio_catalog_dirty)
     {
         device_catalog_refresh_audio(&app->catalog);
+        if (app->has_replay_source && !device_catalog_add_replay_audio(&app->catalog, &app->replay_source))
+        {
+            LOG_ERROR(LOG_CHANNEL_DEVICE, "Adding the replay audio to the device list failed");
+        }
     }
     app->camera_catalog_dirty = false;
     app->audio_catalog_dirty = false;
@@ -628,8 +632,9 @@ static void app_shutdown(App* app)
     LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Shutting down");
     audio_close(&app->audio);
     capture_stop(&app->capture);
-    capture_still_source_free(&app->still_source);
-    app->has_still_source = false;
+    // After audio_close and capture_stop, so neither thread still uses its audio stream.
+    capture_replay_source_free(&app->replay_source);
+    app->has_replay_source = false;
     if (app->imgui_ready)
     {
         ui_backend_shutdown();
@@ -674,8 +679,9 @@ static bool app_init(App* app)
         goto failed;
     }
     const Uint32 wake_event_type = SDL_RegisterEvents(1);
-    const CaptureStillSource* still_source = app->has_still_source ? &app->still_source : NULL;
-    if (wake_event_type == 0 || !capture_start(&app->capture, wake_event_type, still_source))
+    const CaptureReplaySource* replay_source = app->has_replay_source ? &app->replay_source : NULL;
+    audio_set_replay_input(&app->audio, app->replay_source.audio_stream);
+    if (wake_event_type == 0 || !capture_start(&app->capture, wake_event_type, replay_source))
     {
         LOG_ERROR(LOG_CHANNEL_CAPTURE, "Capture thread start failed");
         goto failed;
@@ -724,9 +730,9 @@ static void app_apply_command_line(App* app)
         }
         settings->camera_id = match->id;
     }
-    if (app->has_still_source)
+    if (app->has_replay_source)
     {
-        settings->camera_id = CAPTURE_STILL_SOURCE_ID;
+        settings->camera_id = CAPTURE_REPLAY_SOURCE_ID;
     }
     if (options->has_mode)
     {
@@ -859,9 +865,9 @@ static void app_print_test_summary(App* app)
         app->exit_code = 3;
     }
     printf("summary device=\"%s\" mode=\"%s\" seconds=%.1f requested_fps=%.2f delivered_fps=%.2f presented_fps=%.2f "
-           "latency_avg_ms=%.2f latency_max_ms=%.2f skipped=%llu range=%s matrix=%s present=%s audio=%s exit=%d\n",
+           "frames=%llu latency_avg_ms=%.2f latency_max_ms=%.2f skipped=%llu range=%s matrix=%s present=%s audio=%s exit=%d\n",
            camera != NULL ? camera->name : "none", app->active_mode, elapsed_seconds, requested_frame_rate,
-           delivered_frame_rate, presented_frame_rate,
+           delivered_frame_rate, presented_frame_rate, (unsigned long long)statistics->total_presented,
            statistics->total_presented > 0 ? statistics->total_latency_sum_ms / (double)statistics->total_presented : 0.0,
            statistics->total_latency_max_ms, (unsigned long long)statistics->skipped_frame_count, settings_range_token(range),
            settings_matrix_token(matrix), render_present_mode_name(app->render.present_mode),
@@ -1006,14 +1012,14 @@ int main(int argc, char* argv[])
     SDL_zero(app);
     app.options = &options;
     app.is_test_run = options.run_seconds > 0.0f || options.screenshot_path[0] != '\0';
-    if (options.input_frame_path[0] != '\0')
+    if (options.replay_path[0] != '\0')
     {
-        if (!capture_still_source_load(options.input_frame_path, &app.still_source))
+        if (!capture_replay_source_load(options.replay_path, options.replay_end, &app.replay_source))
         {
             diagnostics_mark_clean_exit();
             return 2;
         }
-        app.has_still_source = true;
+        app.has_replay_source = true;
     }
     if (!app_init(&app))
     {
