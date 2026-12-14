@@ -13,6 +13,31 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Task and fix branches must not edit governance files (see AGENTS.md).
+  # Ceiling: runs from the pull request's own copy of this file, so a pull request that edits it can
+  # disable the check. Upgrade: make this job a required status check on main and require owner review
+  # for .github/ with CODEOWNERS.
+  governance:
+    if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'task/') || startsWith(github.head_ref, 'fix/'))
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Fail if governance files changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          changed=$(gh api "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" --paginate --jq '.[].filename' \
+            | grep -E '^(AGENTS\.md|CLAUDE\.md|docs/design\.md|docs/adr/|\.github/)' || true)
+          if [ -n "$changed" ]; then
+            echo "::error::task/* and fix/* branches must not edit governance files. Open a needs-owner issue instead."
+            echo "$changed"
+            exit 1
+          fi
+          echo "No governance files changed."
+
   # The build jobs need CMakeLists.txt, which task 1.1 adds. Until then CI passes as a no-op.
   detect:
     runs-on: ubuntu-latest
@@ -49,6 +74,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Runs before VCPKG_ROOT is set: the developer environment exports VCPKG_ROOT pointing at the
+      # vcpkg bundled with Visual Studio, which would otherwise replace the runner's copy.
+      - name: Set up MSVC environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
       # Ceiling: uses the vcpkg preinstalled on the runner image, which can lag the manifest's
       # builtin-baseline. Upgrade: pin vcpkg as a submodule and bootstrap it here if the image copy breaks.
       - name: Point VCPKG_ROOT at the runner's vcpkg
@@ -61,15 +92,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
-          key: vcpkg-${{ matrix.preset }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
+          key: vcpkg-${{ matrix.preset }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'CMakePresets.json') }}
           restore-keys: vcpkg-${{ matrix.preset }}-
 
       # SDL3 and FFmpeg ports may need Linux system packages (X11 and Wayland headers, nasm
       # and similar). Adding them is a governance change, raised from task 1.1 as an issue.
-
-      - name: Set up MSVC environment
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
 
       - name: Configure
         run: cmake --preset ${{ matrix.preset }}
