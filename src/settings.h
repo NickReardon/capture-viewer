@@ -71,7 +71,10 @@ typedef struct OverlayStatus
 {
     const char* capture_state;
     char active_mode[96];
-    float measured_frame_rate;
+    float measured_frame_rate;   // Presented to the screen.
+    float delivered_frame_rate;  // Produced by the device.
+    float requested_frame_rate;  // What the open mode advertises.
+    bool is_under_delivering;
     float average_latency_ms; // Frame acquired by the capture thread to command buffer submitted.
     float maximum_latency_ms;
     Uint64 skipped_frame_count;

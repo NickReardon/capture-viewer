@@ -468,8 +468,15 @@ static void overlay_draw_status(const OverlayStatus* status)
     {
         igText("Mode: %s", status->active_mode);
     }
-    igText("Frame rate: %.1f fps   Skipped: %llu", (double)status->measured_frame_rate,
-           (unsigned long long)status->skipped_frame_count);
+    igText("Frame rate: %.1f fps delivered of %.2f requested, %.1f presented   Skipped: %llu",
+           (double)status->delivered_frame_rate, (double)status->requested_frame_rate,
+           (double)status->measured_frame_rate, (unsigned long long)status->skipped_frame_count);
+    if (status->is_under_delivering)
+    {
+        const ImVec4_c warning_color = {1.0f, 0.75f, 0.2f, 1.0f};
+        igTextColored(warning_color, "The device delivers fewer frames than this mode advertises.");
+        igTextColored(warning_color, "Try a lower resolution at the same frame rate in Mode.");
+    }
     igText("App latency: %.2f ms avg, %.2f ms max", (double)status->average_latency_ms, (double)status->maximum_latency_ms);
     igTextDisabled("Measured from frame acquired to GPU submit. Excludes the device, the OS compositor and the display.");
     igText("Present: %s on %s", render_present_mode_name(status->present_mode), status->gpu_driver);

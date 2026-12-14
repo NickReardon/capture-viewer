@@ -111,6 +111,8 @@ target_link_libraries(capture_viewer_core
 )
 
 add_executable(capture_viewer
+    src/diagnostics.c
+    src/diagnostics.h
     src/main.c
     src/settings.c
     src/settings.h
@@ -118,6 +120,10 @@ add_executable(capture_viewer
     src/ui_backend.h
 )
 target_link_libraries(capture_viewer PRIVATE capture_viewer_core cimgui capture_viewer_options)
+if(WIN32)
+    # MiniDumpWriteDump for the crash dump in diagnostics.c. Part of Windows, not a third-party dependency.
+    target_link_libraries(capture_viewer PRIVATE dbghelp)
+endif()
 # A console window in debug builds shows the log. Release builds are a plain windowed app.
 set_target_properties(capture_viewer PROPERTIES WIN32_EXECUTABLE $<CONFIG:Release,MinSizeRel>)
 

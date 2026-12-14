@@ -3,6 +3,7 @@
 
 #include "audio.h"
 #include "capture.h"
+#include "diagnostics.h"
 #include "log.h"
 #include "render.h"
 #include "settings.h"
@@ -11,18 +12,23 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
+
 #define CIMGUI_DEFINE_ENUMS_AND_STRUCTS
 #include "cimgui.h"
 
 typedef struct FrameStatistics
 {
     Uint64 window_start_ns;
+    Uint64 window_start_sequence;
+    Uint32 window_count;
     Uint32 presented_in_window;
     double latency_sum_ms;
     double latency_max_ms;
     Uint64 last_sequence;
     Uint64 skipped_frame_count;
     float frame_rate;
+    float delivered_frame_rate;
+    Uint32 under_delivering_seconds;
     float average_latency_ms;
     float maximum_latency_ms;
 } FrameStatistics;
@@ -48,6 +54,8 @@ typedef struct App
     int last_frame_height;
     FrameStatistics statistics;
     bool window_needs_redraw;
+    bool camera_catalog_dirty;
+    bool audio_catalog_dirty;
     bool imgui_ready;
     bool running;
 } App;
@@ -278,6 +286,7 @@ static void app_handle_capture_event(App* app, Sint32 code)
         break;
     case CAPTURE_EVENT_OPENED:
         app->capture_state = "Running";
+        SDL_zero(app->statistics);
         capture_describe_mode(&app->requested_spec, app->active_mode, sizeof(app->active_mode));
         break;
     case CAPTURE_EVENT_OPEN_FAILED:
@@ -329,7 +338,19 @@ static void app_handle_event(App* app, const SDL_Event* event)
     switch (event->type)
     {
     case SDL_EVENT_QUIT:
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Quit requested (window closed, Alt+F4 or OS signal)");
         app->running = false;
+        break;
+    case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Window close requested");
+        break;
+    case SDL_EVENT_TERMINATING:
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "OS is terminating the app");
+        break;
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+    case SDL_EVENT_WINDOW_MINIMIZED:
+        LOG_VERBOSE(LOG_CHANNEL_DIAGNOSTICS, "Window event 0x%x", (unsigned)event->type);
         break;
     case SDL_EVENT_KEY_DOWN:
         app_handle_key(app, &event->key);
@@ -349,24 +370,48 @@ static void app_handle_event(App* app, const SDL_Event* event)
     case SDL_EVENT_CAMERA_DEVICE_ADDED:
     case SDL_EVENT_CAMERA_DEVICE_REMOVED:
         // Ceiling: replugging reopens from scratch with no no-signal handling. Upgrade: #9.
-        LOG_INFO(LOG_CHANNEL_DEVICE, "Video device %s", event->type == SDL_EVENT_CAMERA_DEVICE_ADDED ? "added" : "removed");
-        device_catalog_refresh_cameras(&app->catalog, app_display_refresh_hz(app));
-        app_select_default_devices(app);
+        LOG_VERBOSE(LOG_CHANNEL_DEVICE, "Video device %u %s", (unsigned)event->cdevice.which,
+                    event->type == SDL_EVENT_CAMERA_DEVICE_ADDED ? "added" : "removed");
+        app->camera_catalog_dirty = true;
         break;
     case SDL_EVENT_CAMERA_DEVICE_DENIED:
         app->capture_state = "Permission denied by the OS";
         break;
     case SDL_EVENT_AUDIO_DEVICE_ADDED:
     case SDL_EVENT_AUDIO_DEVICE_REMOVED:
-        device_catalog_refresh_audio(&app->catalog);
-        app_select_default_devices(app);
+        // SDL announces every existing device at startup. The flag folds a burst into one refresh.
+        app->audio_catalog_dirty = true;
         break;
     default:
         break;
     }
 }
 
+static void app_refresh_dirty_catalogs(App* app)
+{
+    if (!app->camera_catalog_dirty && !app->audio_catalog_dirty)
+    {
+        return;
+    }
+    if (app->camera_catalog_dirty)
+    {
+        device_catalog_refresh_cameras(&app->catalog, app_display_refresh_hz(app));
+    }
+    if (app->audio_catalog_dirty)
+    {
+        device_catalog_refresh_audio(&app->catalog);
+    }
+    app->camera_catalog_dirty = false;
+    app->audio_catalog_dirty = false;
+    app_select_default_devices(app);
+}
+
 // Diagnostics
+
+// Delivered below this share of the requested rate counts as under-delivering.
+#define UNDER_DELIVERY_RATIO 0.8f
+#define UNDER_DELIVERY_WARNING_SECONDS 3u
+#define HEARTBEAT_INTERVAL_SECONDS 10u
 
 static void app_record_presented_frame(App* app, const CaptureFrame* frame)
 {
@@ -383,6 +428,7 @@ static void app_record_presented_frame(App* app, const CaptureFrame* frame)
     if (statistics->window_start_ns == 0)
     {
         statistics->window_start_ns = now_ns;
+        statistics->window_start_sequence = frame->sequence;
     }
     ++statistics->presented_in_window;
     statistics->latency_sum_ms += latency_ms;
@@ -392,19 +438,49 @@ static void app_record_presented_frame(App* app, const CaptureFrame* frame)
     }
 
     const Uint64 elapsed_ns = now_ns - statistics->window_start_ns;
-    if (elapsed_ns >= SDL_NS_PER_SECOND)
+    if (elapsed_ns < SDL_NS_PER_SECOND)
     {
-        statistics->frame_rate = (float)((double)statistics->presented_in_window * 1.0e9 / (double)elapsed_ns);
-        statistics->average_latency_ms = (float)(statistics->latency_sum_ms / statistics->presented_in_window);
-        statistics->maximum_latency_ms = (float)statistics->latency_max_ms;
-        LOG_VERBOSE(LOG_CHANNEL_DIAGNOSTICS, "%.1f fps, latency %.2f ms avg %.2f ms max, %llu skipped",
-                    (double)statistics->frame_rate, (double)statistics->average_latency_ms,
-                    (double)statistics->maximum_latency_ms, (unsigned long long)statistics->skipped_frame_count);
-        statistics->window_start_ns = now_ns;
-        statistics->presented_in_window = 0;
-        statistics->latency_sum_ms = 0.0;
-        statistics->latency_max_ms = 0.0;
+        return;
     }
+    // Presented counts what reached the screen, delivered counts what the device produced (sequence numbers).
+    statistics->frame_rate = (float)((double)statistics->presented_in_window * 1.0e9 / (double)elapsed_ns);
+    statistics->delivered_frame_rate =
+        (float)((double)(frame->sequence - statistics->window_start_sequence) * 1.0e9 / (double)elapsed_ns);
+    statistics->average_latency_ms = (float)(statistics->latency_sum_ms / statistics->presented_in_window);
+    statistics->maximum_latency_ms = (float)statistics->latency_max_ms;
+    ++statistics->window_count;
+
+    // Some devices advertise modes faster than they deliver, for example 1080p60 that arrives at 30 fps.
+    const float requested_frame_rate = capture_spec_frame_rate(&app->requested_spec);
+    if (requested_frame_rate > 0.0f && statistics->delivered_frame_rate < requested_frame_rate * UNDER_DELIVERY_RATIO)
+    {
+        ++statistics->under_delivering_seconds;
+        if (statistics->under_delivering_seconds == UNDER_DELIVERY_WARNING_SECONDS)
+        {
+            LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Device delivers %.1f fps of the %.2f fps requested by mode %s",
+                        (double)statistics->delivered_frame_rate, (double)requested_frame_rate, app->active_mode);
+        }
+    }
+    else
+    {
+        statistics->under_delivering_seconds = 0;
+    }
+
+    LOG_VERBOSE(LOG_CHANNEL_DIAGNOSTICS, "%.1f fps presented, %.1f fps delivered, latency %.2f ms avg %.2f ms max, %llu skipped",
+                (double)statistics->frame_rate, (double)statistics->delivered_frame_rate,
+                (double)statistics->average_latency_ms, (double)statistics->maximum_latency_ms,
+                (unsigned long long)statistics->skipped_frame_count);
+    if (statistics->window_count % HEARTBEAT_INTERVAL_SECONDS == 0)
+    {
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Running %u s on this mode: %.1f fps delivered, %.2f ms avg latency, %llu skipped",
+                 (unsigned)statistics->window_count, (double)statistics->delivered_frame_rate,
+                 (double)statistics->average_latency_ms, (unsigned long long)statistics->skipped_frame_count);
+    }
+    statistics->window_start_ns = now_ns;
+    statistics->window_start_sequence = frame->sequence;
+    statistics->presented_in_window = 0;
+    statistics->latency_sum_ms = 0.0;
+    statistics->latency_max_ms = 0.0;
 }
 
 // Frame
@@ -435,6 +511,9 @@ static bool app_draw(App* app)
         status.capture_state = app->capture_state;
         SDL_strlcpy(status.active_mode, app->active_mode, sizeof(status.active_mode));
         status.measured_frame_rate = app->statistics.frame_rate;
+        status.delivered_frame_rate = app->statistics.delivered_frame_rate;
+        status.requested_frame_rate = capture_spec_frame_rate(&app->requested_spec);
+        status.is_under_delivering = app->statistics.under_delivering_seconds >= UNDER_DELIVERY_WARNING_SECONDS;
         status.average_latency_ms = app->statistics.average_latency_ms;
         status.maximum_latency_ms = app->statistics.maximum_latency_ms;
         status.skipped_frame_count = app->statistics.skipped_frame_count;
@@ -494,6 +573,7 @@ static bool app_init_imgui(App* app)
 
 static void app_shutdown(App* app)
 {
+    LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Shutting down");
     audio_close(&app->audio);
     capture_stop(&app->capture);
     if (app->imgui_ready)
@@ -549,9 +629,9 @@ static bool app_init(App* app)
     settings_set_defaults(&app->settings);
     app->settings_previous = app->settings;
     app->capture_state = "No device";
-    device_catalog_refresh_cameras(&app->catalog, app_display_refresh_hz(app));
-    device_catalog_refresh_audio(&app->catalog);
-    app_select_default_devices(app);
+    // The first loop iteration loads both catalogs, after SDL's startup burst of device-added events.
+    app->camera_catalog_dirty = true;
+    app->audio_catalog_dirty = true;
     app->window_needs_redraw = true;
     app->running = true;
     return true;
@@ -587,6 +667,8 @@ static void app_run(App* app)
             has_event = SDL_PollEvent(&event);
         }
 
+        app_refresh_dirty_catalogs(app);
+
         const CaptureFrame* latest_frame = capture_take_latest_frame(&app->capture);
         if (latest_frame != NULL)
         {
@@ -618,13 +700,17 @@ int main(int argc, char* argv[])
     (void)argc;
     (void)argv;
     log_init();
+    diagnostics_install_exit_handlers();
     App app;
     SDL_zero(app);
     if (!app_init(&app))
     {
+        diagnostics_mark_clean_exit();
         return 1;
     }
     app_run(&app);
     app_shutdown(&app);
+    diagnostics_mark_clean_exit();
+    diagnostics_write_raw("[Diagnostics] Exited normally\n");
     return 0;
 }
