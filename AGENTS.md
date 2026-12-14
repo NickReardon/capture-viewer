@@ -69,17 +69,17 @@ If a task cannot meet its criteria, stop and report what failed and why. Do not 
 
 - One issue per design doc task, titled with the task number and name, for example `1.3: raw path - frame pool, NV12 and YUY2 upload`. Bugs and decisions get their own issues.
 - Milestones are build phases (`Phase 1`, `Phase 2`, ...). Each milestone's description holds its work order.
+- Ordering between issues uses GitHub's native issue dependencies ("Blocked by"). An issue is blocked while any issue it is blocked by is still open. Check with `gh api repos/NickReardon/capture-viewer/issues/<number>/dependencies/blocked_by --jq '.[] | select(.state == "open") | .number'`. Empty output means not blocked.
 - Labels:
   - `type:task`, `type:bug`, `type:decision`
   - `area:capture`, `area:decode`, `area:render`, `area:audio`, `area:settings`, `area:timing`, `area:build`
-  - `agent-ready` - fully specified, any agent may pick it up
   - `needs-owner` - blocked on an owner decision, do not start
   - `in-progress` - claimed, someone is working on it
   - `exploratory` - idea under evaluation, may not ship, kept out of milestones. Do not start without the owner
 
 **Lifecycle**
 
-1. **Pick.** Take the first issue in the work order in the current milestone's description that is open, labeled `agent-ready` and not `in-progress`, unless the owner assigned something else.
+1. **Pick.** Take the first issue in the current milestone's work order that is open, not blocked, and not labeled `needs-owner`, `exploratory` or `in-progress`, unless the owner assigned something else. The owner holds an issue back by adding `needs-owner`.
 2. **Claim.** Add `in-progress` and post a comment starting with `Claimed by <agent or tool name>.` followed by the plan in a few lines. Do not work an issue someone else has claimed.
 3. **Branch.** `task/<task number>-<short-slug>` for tasks (for example `task/1.3-raw-path`), `fix/<issue number>-<short-slug>` for bugs.
 4. **Draft PR early.** Open a draft pull request as soon as the first commit exists. The body includes `Closes #<issue>` and follows the PR template.
