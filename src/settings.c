@@ -6,6 +6,10 @@
 
 #include <SDL3/SDL.h>
 
+#if defined(__clang_analyzer__) && !defined(_WIN32)
+#include <strings.h> // SDL maps SDL_strcasecmp to strcasecmp for static analyzers.
+#endif
+
 #define CIMGUI_DEFINE_ENUMS_AND_STRUCTS
 #include "cimgui.h"
 
@@ -413,6 +417,22 @@ const char* settings_matrix_token(ColorMatrix matrix)
     }
 }
 
+static bool settings_option_takes_value(const char* argument)
+{
+    static const char* const options_with_values[] = {
+        "--device", "--mode", "--range", "--matrix", "--audio-delay", "--run-seconds",
+        "--screenshot", "--screenshot-after", "--dump-yuv",
+    };
+    for (size_t option_index = 0; option_index < SDL_arraysize(options_with_values); ++option_index)
+    {
+        if (SDL_strcmp(argument, options_with_values[option_index]) == 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_options, char* error_message,
                                  size_t error_message_size)
 {
@@ -424,8 +444,13 @@ bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_
     for (int argument_index = 1; argument_index < argc; ++argument_index)
     {
         const char* argument = argv[argument_index];
-        const char* value = argument_index + 1 < argc ? argv[argument_index + 1] : NULL;
-        bool consumed_value = false;
+        const bool takes_value = settings_option_takes_value(argument);
+        if (takes_value && argument_index + 1 >= argc)
+        {
+            SDL_snprintf(error_message, error_message_size, "%s needs a value", argument);
+            return false;
+        }
+        const char* value = takes_value ? argv[argument_index + 1] : "";
         bool is_valid = true;
 
         if (SDL_strcmp(argument, "--help") == 0 || SDL_strcmp(argument, "-h") == 0)
@@ -440,25 +465,14 @@ bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_
         {
             out_options->hide_overlay = true;
         }
-        else if (value == NULL && (SDL_strcmp(argument, "--device") == 0 || SDL_strcmp(argument, "--mode") == 0 ||
-                                   SDL_strcmp(argument, "--range") == 0 || SDL_strcmp(argument, "--matrix") == 0 ||
-                                   SDL_strcmp(argument, "--audio-delay") == 0 || SDL_strcmp(argument, "--run-seconds") == 0 ||
-                                   SDL_strcmp(argument, "--screenshot") == 0 ||
-                                   SDL_strcmp(argument, "--screenshot-after") == 0 || SDL_strcmp(argument, "--dump-yuv") == 0))
-        {
-            SDL_snprintf(error_message, error_message_size, "%s needs a value", argument);
-            return false;
-        }
         else if (SDL_strcmp(argument, "--device") == 0)
         {
             SDL_strlcpy(out_options->device_name, value, sizeof(out_options->device_name));
-            consumed_value = true;
         }
         else if (SDL_strcmp(argument, "--mode") == 0)
         {
             out_options->has_mode = true;
             is_valid = settings_parse_mode_request(value, &out_options->mode);
-            consumed_value = true;
         }
         else if (SDL_strcmp(argument, "--range") == 0)
         {
@@ -474,7 +488,6 @@ bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_
             {
                 is_valid = SDL_strcasecmp(value, "auto") == 0;
             }
-            consumed_value = true;
         }
         else if (SDL_strcmp(argument, "--matrix") == 0)
         {
@@ -494,36 +507,30 @@ bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_
             {
                 is_valid = SDL_strcasecmp(value, "auto") == 0;
             }
-            consumed_value = true;
         }
         else if (SDL_strcmp(argument, "--audio-delay") == 0)
         {
             float delay_ms = 0.0f;
             is_valid = settings_parse_float(value, 0.0f, (float)AUDIO_MAX_DELAY_MS, &delay_ms);
             out_options->audio_delay_ms = (int)delay_ms;
-            consumed_value = true;
         }
         else if (SDL_strcmp(argument, "--run-seconds") == 0)
         {
             is_valid = settings_parse_float(value, 0.1f, 86400.0f, &out_options->run_seconds);
-            consumed_value = true;
         }
         else if (SDL_strcmp(argument, "--screenshot") == 0)
         {
             is_valid = SDL_strlcpy(out_options->screenshot_path, value, sizeof(out_options->screenshot_path)) <
                        sizeof(out_options->screenshot_path);
-            consumed_value = true;
         }
         else if (SDL_strcmp(argument, "--screenshot-after") == 0)
         {
             is_valid = settings_parse_float(value, 0.0f, 3600.0f, &out_options->screenshot_after_seconds);
-            consumed_value = true;
         }
         else if (SDL_strcmp(argument, "--dump-yuv") == 0)
         {
             is_valid = SDL_strlcpy(out_options->dump_yuv_path, value, sizeof(out_options->dump_yuv_path)) <
                        sizeof(out_options->dump_yuv_path);
-            consumed_value = true;
         }
         else
         {
@@ -536,7 +543,7 @@ bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_
             SDL_snprintf(error_message, error_message_size, "Bad value for %s: %s", argument, value);
             return false;
         }
-        if (consumed_value)
+        if (takes_value)
         {
             ++argument_index;
         }
