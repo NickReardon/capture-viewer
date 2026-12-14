@@ -1,0 +1,179 @@
+#include "audio.h"
+
+#include "log.h"
+
+#include <SDL3/SDL.h>
+
+int audio_bytes_for_ms(int milliseconds, int bytes_per_frame)
+{
+    const Sint64 frames = (Sint64)AUDIO_SAMPLE_RATE * milliseconds / 1000;
+    return (int)(frames * bytes_per_frame);
+}
+
+AudioQueueAction audio_decide_queue_action(int queued_bytes, int target_bytes, int tolerance_bytes)
+{
+    if (queued_bytes > target_bytes + tolerance_bytes)
+    {
+        return AUDIO_QUEUE_DROP_CHUNK;
+    }
+    if (queued_bytes < target_bytes - tolerance_bytes || queued_bytes == 0)
+    {
+        return AUDIO_QUEUE_PAD_THEN_APPEND;
+    }
+    return AUDIO_QUEUE_APPEND;
+}
+
+static bool audio_reserve_scratch(AudioContext* context, int size)
+{
+    if (size <= context->scratch_capacity)
+    {
+        return true;
+    }
+    Uint8* scratch_buffer = (Uint8*)SDL_realloc(context->scratch_buffer, (size_t)size);
+    if (scratch_buffer == NULL)
+    {
+        return false;
+    }
+    context->scratch_buffer = scratch_buffer;
+    context->scratch_capacity = size;
+    return true;
+}
+
+// Runs on SDL's recording device thread each time new input is available.
+static void SDLCALL audio_recording_callback(void* user_data, SDL_AudioStream* stream, int additional_amount, int total_amount)
+{
+    (void)additional_amount;
+    (void)total_amount;
+    AudioContext* context = (AudioContext*)user_data;
+
+    const int available = SDL_GetAudioStreamAvailable(stream);
+    if (available <= 0 || !audio_reserve_scratch(context, available))
+    {
+        return;
+    }
+    const int received = SDL_GetAudioStreamData(stream, context->scratch_buffer, available);
+    if (received <= 0)
+    {
+        return;
+    }
+
+    // Ceiling: drop and pad in whole chunks, which is audible as a click when the input and output
+    // clocks drift apart far enough to cross the tolerance. Upgrade: resampling drift correction (#10).
+    const int target_bytes = SDL_GetAtomicInt(&context->target_queued_bytes);
+    const int tolerance_bytes = audio_bytes_for_ms(AUDIO_TOLERANCE_MS, context->bytes_per_frame);
+    const int queued_bytes = SDL_GetAudioStreamQueued(context->playback_stream);
+    const AudioQueueAction action = audio_decide_queue_action(queued_bytes, target_bytes, tolerance_bytes);
+
+    if (action == AUDIO_QUEUE_DROP_CHUNK)
+    {
+        ++context->dropped_chunk_count;
+    }
+    else
+    {
+        if (action == AUDIO_QUEUE_PAD_THEN_APPEND)
+        {
+            int silence_bytes = target_bytes - queued_bytes;
+            silence_bytes -= silence_bytes % context->bytes_per_frame;
+            if (silence_bytes > 0 && audio_reserve_scratch(context, received + silence_bytes))
+            {
+                // F32 silence is all zero bits. Place it after the received samples in the scratch buffer.
+                SDL_memset(context->scratch_buffer + received, 0, (size_t)silence_bytes);
+                SDL_PutAudioStreamData(context->playback_stream, context->scratch_buffer + received, silence_bytes);
+                ++context->inserted_silence_count;
+            }
+        }
+        SDL_PutAudioStreamData(context->playback_stream, context->scratch_buffer, received);
+    }
+
+    const Uint64 now_ms = SDL_GetTicks();
+    if (now_ms - context->last_report_ticks_ms >= 5000 && (context->dropped_chunk_count > 0 || context->inserted_silence_count > 1))
+    {
+        LOG_INFO(LOG_CHANNEL_AUDIO, "Queue corrections in the last 5 s: %llu dropped chunks, %llu silence pads",
+                 (unsigned long long)context->dropped_chunk_count, (unsigned long long)context->inserted_silence_count);
+        context->dropped_chunk_count = 0;
+        context->inserted_silence_count = 0;
+        context->last_report_ticks_ms = now_ms;
+    }
+}
+
+bool audio_is_open(const AudioContext* context)
+{
+    return context->recording_stream != NULL;
+}
+
+void audio_set_delay_ms(AudioContext* context, int delay_ms)
+{
+    const int clamped_delay = SDL_clamp(delay_ms, 0, AUDIO_MAX_DELAY_MS);
+    SDL_SetAtomicInt(&context->target_queued_bytes,
+                     audio_bytes_for_ms(AUDIO_BASE_BUFFER_MS + clamped_delay, context->bytes_per_frame));
+}
+
+bool audio_open(AudioContext* context, SDL_AudioDeviceID recording_device, SDL_AudioDeviceID playback_device, int delay_ms)
+{
+    audio_close(context);
+    if (recording_device == 0)
+    {
+        return true;
+    }
+
+    const SDL_AudioSpec spec = {SDL_AUDIO_F32, AUDIO_CHANNEL_COUNT, AUDIO_SAMPLE_RATE};
+    context->bytes_per_frame = SDL_AUDIO_FRAMESIZE(spec);
+    audio_set_delay_ms(context, delay_ms);
+
+    const SDL_AudioDeviceID playback_target = playback_device != 0 ? playback_device : SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    context->playback_stream = SDL_OpenAudioDeviceStream(playback_target, &spec, NULL, NULL);
+    if (context->playback_stream == NULL)
+    {
+        LOG_ERROR(LOG_CHANNEL_AUDIO, "Opening playback device failed: %s", SDL_GetError());
+        goto failed;
+    }
+    context->recording_stream = SDL_OpenAudioDeviceStream(recording_device, &spec, audio_recording_callback, context);
+    if (context->recording_stream == NULL)
+    {
+        LOG_ERROR(LOG_CHANNEL_AUDIO, "Opening recording device failed: %s", SDL_GetError());
+        goto failed;
+    }
+
+    // Streams open paused. Start playback first so the first captured chunk has somewhere to go.
+    if (!SDL_ResumeAudioStreamDevice(context->playback_stream) || !SDL_ResumeAudioStreamDevice(context->recording_stream))
+    {
+        LOG_ERROR(LOG_CHANNEL_AUDIO, "Resuming audio devices failed: %s", SDL_GetError());
+        goto failed;
+    }
+
+    int playback_buffer_frames = 0;
+    int recording_buffer_frames = 0;
+    SDL_AudioSpec playback_device_spec;
+    SDL_AudioSpec recording_device_spec;
+    SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(context->playback_stream), &playback_device_spec, &playback_buffer_frames);
+    SDL_GetAudioDeviceFormat(recording_device, &recording_device_spec, &recording_buffer_frames);
+    LOG_INFO(LOG_CHANNEL_AUDIO, "Audio open: input '%s' %d Hz, %d frame buffer -> output '%s' %d Hz, %d frame buffer, delay %d ms",
+             SDL_GetAudioDeviceName(recording_device), recording_device_spec.freq, recording_buffer_frames,
+             SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(context->playback_stream)), playback_device_spec.freq,
+             playback_buffer_frames, delay_ms);
+    return true;
+
+failed:
+    audio_close(context);
+    return false;
+}
+
+void audio_close(AudioContext* context)
+{
+    // Destroying the recording stream first stops the callback before the playback stream goes away.
+    if (context->recording_stream != NULL)
+    {
+        SDL_DestroyAudioStream(context->recording_stream);
+        context->recording_stream = NULL;
+    }
+    if (context->playback_stream != NULL)
+    {
+        SDL_DestroyAudioStream(context->playback_stream);
+        context->playback_stream = NULL;
+    }
+    SDL_free(context->scratch_buffer);
+    context->scratch_buffer = NULL;
+    context->scratch_capacity = 0;
+    context->dropped_chunk_count = 0;
+    context->inserted_silence_count = 0;
+}

@@ -27,7 +27,62 @@ Humans and coding agents follow [AGENTS.md](AGENTS.md).
 
 ## Building
 
-Build instructions land with task 1.1.
+Needs CMake 3.25 or later, Ninja and [vcpkg](https://github.com/microsoft/vcpkg) with `VCPKG_ROOT` set. vcpkg builds SDL3 and FFmpeg from `vcpkg.json` on the first configure, which takes a while. Dear ImGui and cimgui are fetched by CMake.
+
+**Windows** (from a Developer PowerShell or "x64 Native Tools" prompt for Visual Studio 2022):
+
+```
+cmake --preset windows-release
+cmake --build --preset windows-release
+build\windows-release\capture_viewer.exe
+```
+
+Use `windows-debug` for a build with a console window that shows the log.
+
+**Linux** (desktop build with X11, ALSA, PulseAudio and MJPEG):
+
+```
+sudo apt install nasm libx11-dev libxext-dev libxcursor-dev libxi-dev libxfixes-dev libxrandr-dev libxrender-dev libxtst-dev
+cmake --preset linux-debug
+cmake --build --preset linux-debug
+```
+
+The `ci-*` presets build without the Linux desktop feature, so their SDL has no window or audio backend. They exist for compiling and unit tests.
+
+**Shaders** are compiled offline. After editing `shaders/present.hlsl`, run `tools/compile_shaders.sh` with DXC on `PATH` (or `DXC=/path/to/dxc`) and commit the regenerated `src/present_shaders.h`.
+
+## Using it
+
+The overlay opens on start. Pick the video device and, if the audio input was not matched automatically, the capture card's audio input. Raise **Audio delay** until sound lines up with the picture. **F1** hides the overlay and the cursor, **F11** or **Alt+Enter** toggles borderless fullscreen.
+
+## Command line testing
+
+Options preset the same settings the overlay changes. Run `capture_viewer --help` for the full list.
+
+```
+capture_viewer --list-modes
+capture_viewer --device ShadowCast --mode 1280x720@60:MJPEG --run-seconds 10 --no-overlay
+capture_viewer --mode 1920x1080@60:NV12 --range limited --screenshot nv12_limited.png --dump-yuv nv12_limited
+```
+
+`--run-seconds` prints one `summary key=value` line on stdout with delivered and presented fps, latency, skipped frames, and the range and matrix in use. `--screenshot` saves one frame at source resolution with no scaling or overlay. `--dump-yuv` also writes the raw luma and CbCr planes. Exit codes: 0 ok, 2 bad arguments or no matching device or mode, 3 the mode delivered under 80% of its frame rate, 4 no frames or the screenshot failed. Use the debug build on Windows so stdout and the log reach the console.
+
+### Replaying one captured frame
+
+`--input-frame <file>` replaces the device with a still source that loops one frame at 60 fps through the normal decode, upload and render path. With identical input, color comparisons are not disturbed by a moving scene.
+
+```
+# Grab one raw MJPEG packet from the card (Windows, DirectShow), then render it several ways.
+# "ffmpeg -list_devices true -f dshow -i dummy" prints the exact device name.
+ffmpeg -f dshow -video_size 1920x1080 -framerate 60 -vcodec mjpeg -i video="<device name>" -frames:v 1 -c copy -f mjpeg frame.mjpg
+capture_viewer --input-frame frame.mjpg --screenshot auto.png
+capture_viewer --input-frame frame.mjpg --range limited --matrix 709 --screenshot limited_709.png
+
+# Replay planes saved by --dump-yuv: pass the luma file, the CbCr file beside it is found by name.
+capture_viewer --input-frame nv12_limited_luma_1920x1080.raw --range full --matrix 601 --screenshot replay.png
+```
+
+An MJPEG packet is decoded on every tick, like a device frame. Dumped planes carry no color metadata, so pass `--range` and `--matrix` to match the original run. Without them, Auto falls back to the ADR 0008 defaults. The source shows in the device list as `File: <name>`.
 
 ## License
 
