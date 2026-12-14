@@ -1,0 +1,32 @@
+name: Governance
+
+# Task and fix branches must not edit governance files (see AGENTS.md).
+# pull_request_target runs this workflow as it exists on the base branch, so a
+# pull request cannot disable the check by editing it. It never checks out or
+# runs code from the pull request, only reads the list of changed files.
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  pull-requests: read
+
+jobs:
+  governance:
+    if: startsWith(github.head_ref, 'task/') || startsWith(github.head_ref, 'fix/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail if governance files changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          changed=$(gh api "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" --paginate --jq '.[].filename' \
+            | grep -E '^(AGENTS\.md|CLAUDE\.md|docs/design\.md|docs/adr/|\.github/)' || true)
+          if [ -n "$changed" ]; then
+            echo "::error::task/* and fix/* branches must not edit governance files. Open a needs-owner issue instead."
+            echo "$changed"
+            exit 1
+          fi
+          echo "No governance files changed."

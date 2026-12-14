@@ -14,13 +14,13 @@ Closes #
 - [ ] Clean under ASan, UBSan and TSan on Linux
 - [ ] `-Wall -Wextra -Werror` (GCC or Clang) and MSVC `/W4` warning-free
 - [ ] clang-tidy passes
-- [ ] Design doc updated for any changed decision, with an ADR where one applies
+- [ ] No governance files edited (AGENTS.md, CLAUDE.md, docs/design.md, docs/adr/, .github/)
 - [ ] CI green
 
 ## Uncertain
 
 <!-- Anything you are not sure of, or that needs owner review. "None" if none. -->
 
-## Doc and ADR changes
+## Governance issues raised
 
-<!-- Sections of docs/design.md and ADRs added or changed. "None" if none. -->
+<!-- needs-owner issues opened because design.md, an ADR or AGENTS.md should change. "None" if none. -->
