@@ -1,0 +1,131 @@
+cmake_minimum_required(VERSION 3.25)
+
+project(capture_viewer VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+set(CAPTURE_VIEWER_SANITIZER "" CACHE STRING "Sanitizer for GCC or Clang builds: address (with undefined) or thread")
+
+# Dependencies
+
+find_package(SDL3 CONFIG REQUIRED)
+
+# FFmpeg decodes MJPEG (ADR 0002). vcpkg provides it through its FindFFMPEG wrapper on Windows and with
+# the linux-desktop manifest feature. Otherwise pkg-config is tried, and without either the build drops
+# MJPEG modes.
+add_library(capture_viewer_ffmpeg INTERFACE)
+find_package(FFMPEG QUIET)
+if(FFMPEG_FOUND)
+    target_include_directories(capture_viewer_ffmpeg SYSTEM INTERFACE ${FFMPEG_INCLUDE_DIRS})
+    target_link_directories(capture_viewer_ffmpeg INTERFACE ${FFMPEG_LIBRARY_DIRS})
+    target_link_libraries(capture_viewer_ffmpeg INTERFACE ${FFMPEG_LIBRARIES})
+    set(CAPTURE_VIEWER_HAS_FFMPEG ON)
+else()
+    find_package(PkgConfig QUIET)
+    if(PKG_CONFIG_FOUND)
+        pkg_check_modules(LIBAVCODEC QUIET IMPORTED_TARGET libavcodec libavutil)
+    endif()
+    if(LIBAVCODEC_FOUND)
+        target_link_libraries(capture_viewer_ffmpeg INTERFACE PkgConfig::LIBAVCODEC)
+        set(CAPTURE_VIEWER_HAS_FFMPEG ON)
+    else()
+        set(CAPTURE_VIEWER_HAS_FFMPEG OFF)
+    endif()
+endif()
+message(STATUS "Capture Viewer: FFmpeg MJPEG decode ${CAPTURE_VIEWER_HAS_FFMPEG}")
+
+# cimgui and the Dear ImGui revision it was generated against (its imgui submodule).
+include(FetchContent)
+FetchContent_Declare(cimgui
+    GIT_REPOSITORY https://github.com/cimgui/cimgui.git
+    GIT_TAG c4461a7eadbd17b6a6a8124a8abbf499aba6318d # master, Dear ImGui 1.93.0
+    GIT_SUBMODULES imgui
+    SOURCE_SUBDIR do-not-add-subdirectory
+)
+FetchContent_MakeAvailable(cimgui)
+
+add_library(cimgui STATIC
+    ${cimgui_SOURCE_DIR}/cimgui.cpp
+    ${cimgui_SOURCE_DIR}/imgui/imgui.cpp
+    ${cimgui_SOURCE_DIR}/imgui/imgui_demo.cpp
+    ${cimgui_SOURCE_DIR}/imgui/imgui_draw.cpp
+    ${cimgui_SOURCE_DIR}/imgui/imgui_tables.cpp
+    ${cimgui_SOURCE_DIR}/imgui/imgui_widgets.cpp
+    ${cimgui_SOURCE_DIR}/imgui/backends/imgui_impl_sdl3.cpp
+    ${cimgui_SOURCE_DIR}/imgui/backends/imgui_impl_sdlgpu3.cpp
+)
+target_include_directories(cimgui SYSTEM PUBLIC
+    ${cimgui_SOURCE_DIR}
+    ${cimgui_SOURCE_DIR}/imgui
+    ${cimgui_SOURCE_DIR}/imgui/backends
+)
+target_compile_definitions(cimgui PUBLIC IMGUI_DISABLE_OBSOLETE_FUNCTIONS=1)
+target_link_libraries(cimgui PUBLIC SDL3::SDL3)
+if(WIN32)
+    target_link_libraries(cimgui PUBLIC imm32)
+endif()
+
+# Warnings and sanitizers for our own code only
+
+add_library(capture_viewer_options INTERFACE)
+if(MSVC)
+    target_compile_options(capture_viewer_options INTERFACE /W4 /WX /external:W0)
+else()
+    target_compile_options(capture_viewer_options INTERFACE -Wall -Wextra -Werror)
+endif()
+
+if(CAPTURE_VIEWER_SANITIZER STREQUAL "address")
+    set(sanitizer_flags -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+elseif(CAPTURE_VIEWER_SANITIZER STREQUAL "thread")
+    set(sanitizer_flags -fsanitize=thread)
+elseif(NOT CAPTURE_VIEWER_SANITIZER STREQUAL "")
+    message(FATAL_ERROR "Unknown CAPTURE_VIEWER_SANITIZER '${CAPTURE_VIEWER_SANITIZER}'")
+endif()
+if(sanitizer_flags)
+    target_compile_options(capture_viewer_options INTERFACE ${sanitizer_flags})
+    target_link_options(capture_viewer_options INTERFACE ${sanitizer_flags})
+endif()
+
+# Core: everything except the entry point and UI, so tests link the same code the app runs.
+
+add_library(capture_viewer_core STATIC
+    src/audio.c
+    src/audio.h
+    src/capture.c
+    src/capture.h
+    src/log.h
+    src/present_shaders.h
+    src/render.c
+    src/render.h
+)
+target_include_directories(capture_viewer_core PUBLIC src)
+target_compile_definitions(capture_viewer_core PUBLIC CAPTURE_VIEWER_HAS_FFMPEG=$<BOOL:${CAPTURE_VIEWER_HAS_FFMPEG}>)
+target_link_libraries(capture_viewer_core
+    PUBLIC SDL3::SDL3
+    PRIVATE capture_viewer_options capture_viewer_ffmpeg
+)
+
+add_executable(capture_viewer
+    src/main.c
+    src/settings.c
+    src/settings.h
+    src/ui_backend.cpp
+    src/ui_backend.h
+)
+target_link_libraries(capture_viewer PRIVATE capture_viewer_core cimgui capture_viewer_options)
+# A console window in debug builds shows the log. Release builds are a plain windowed app.
+set_target_properties(capture_viewer PROPERTIES WIN32_EXECUTABLE $<CONFIG:Release,MinSizeRel>)
+
+# Tests
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(capture_viewer_tests tests/test_core.c src/settings.c)
+    target_link_libraries(capture_viewer_tests PRIVATE capture_viewer_core cimgui capture_viewer_options)
+    add_test(NAME capture_viewer_tests COMMAND capture_viewer_tests)
+endif()

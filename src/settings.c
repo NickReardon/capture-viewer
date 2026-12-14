@@ -1,0 +1,501 @@
+#include "settings.h"
+
+#include "audio.h"
+#include "log.h"
+#include "render.h"
+
+#include <SDL3/SDL.h>
+
+#define CIMGUI_DEFINE_ENUMS_AND_STRUCTS
+#include "cimgui.h"
+
+void settings_set_defaults(Settings* settings)
+{
+    SDL_zerop(settings);
+    settings->audio_input_follows_camera = true;
+    settings->overlay_visible = true;
+}
+
+// Device catalog
+
+static void device_catalog_free_cameras(DeviceCatalog* catalog)
+{
+    for (int camera_index = 0; camera_index < catalog->camera_count; ++camera_index)
+    {
+        SDL_free(catalog->cameras[camera_index].modes);
+    }
+    SDL_free(catalog->cameras);
+    catalog->cameras = NULL;
+    catalog->camera_count = 0;
+}
+
+// Highest resolution first, then highest frame rate, then format preference order of the enum.
+static int SDLCALL device_catalog_compare_modes(const void* left_pointer, const void* right_pointer)
+{
+    const SDL_CameraSpec* left = (const SDL_CameraSpec*)left_pointer;
+    const SDL_CameraSpec* right = (const SDL_CameraSpec*)right_pointer;
+    const Sint64 left_pixels = (Sint64)left->width * left->height;
+    const Sint64 right_pixels = (Sint64)right->width * right->height;
+    if (left_pixels != right_pixels)
+    {
+        return left_pixels > right_pixels ? -1 : 1;
+    }
+    const float left_rate = capture_spec_frame_rate(left);
+    const float right_rate = capture_spec_frame_rate(right);
+    if (left_rate != right_rate)
+    {
+        return left_rate > right_rate ? -1 : 1;
+    }
+    const bool left_uncompressed = capture_is_format_uncompressed(left->format);
+    const bool right_uncompressed = capture_is_format_uncompressed(right->format);
+    if (left_uncompressed != right_uncompressed)
+    {
+        return left_uncompressed ? -1 : 1;
+    }
+    return (int)left->format - (int)right->format;
+}
+
+static bool device_catalog_load_camera(CameraEntry* entry, SDL_CameraID camera_id, float display_refresh_hz)
+{
+    SDL_zerop(entry);
+    entry->id = camera_id;
+    entry->preferred_mode_index = -1;
+    const char* name = SDL_GetCameraName(camera_id);
+    SDL_strlcpy(entry->name, name != NULL ? name : "Unnamed device", sizeof(entry->name));
+
+    int spec_count = 0;
+    SDL_CameraSpec** specs = SDL_GetCameraSupportedFormats(camera_id, &spec_count);
+    if (specs == NULL)
+    {
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "No formats for camera '%s': %s", entry->name, SDL_GetError());
+        return true;
+    }
+    entry->modes = (SDL_CameraSpec*)SDL_calloc((size_t)(spec_count > 0 ? spec_count : 1), sizeof(SDL_CameraSpec));
+    if (entry->modes == NULL)
+    {
+        SDL_free((void*)specs);
+        return false;
+    }
+    for (int spec_index = 0; spec_index < spec_count; ++spec_index)
+    {
+        char description[96];
+        capture_describe_mode(specs[spec_index], description, sizeof(description));
+        const bool supported = capture_is_format_supported(specs[spec_index]->format);
+        LOG_VERBOSE(LOG_CHANNEL_DEVICE, "  %s%s", description, supported ? "" : " (unsupported)");
+        if (supported)
+        {
+            entry->modes[entry->mode_count++] = *specs[spec_index];
+        }
+    }
+    SDL_free((void*)specs);
+
+    SDL_qsort(entry->modes, (size_t)entry->mode_count, sizeof(SDL_CameraSpec), device_catalog_compare_modes);
+
+    const SDL_CameraSpec** mode_pointers =
+        (const SDL_CameraSpec**)SDL_calloc((size_t)(entry->mode_count > 0 ? entry->mode_count : 1), sizeof(SDL_CameraSpec*));
+    if (mode_pointers == NULL)
+    {
+        return false;
+    }
+    for (int mode_index = 0; mode_index < entry->mode_count; ++mode_index)
+    {
+        mode_pointers[mode_index] = &entry->modes[mode_index];
+    }
+    entry->preferred_mode_index = capture_select_preferred_mode(mode_pointers, entry->mode_count, display_refresh_hz);
+    SDL_free((void*)mode_pointers);
+
+    if (entry->preferred_mode_index >= 0)
+    {
+        char description[96];
+        capture_describe_mode(&entry->modes[entry->preferred_mode_index], description, sizeof(description));
+        LOG_INFO(LOG_CHANNEL_DEVICE, "Camera '%s': %d supported modes, preferred %s", entry->name, entry->mode_count,
+                 description);
+    }
+    else
+    {
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "Camera '%s': no supported modes", entry->name);
+    }
+    return true;
+}
+
+void device_catalog_refresh_cameras(DeviceCatalog* catalog, float display_refresh_hz)
+{
+    device_catalog_free_cameras(catalog);
+    int camera_count = 0;
+    SDL_CameraID* camera_ids = SDL_GetCameras(&camera_count);
+    if (camera_ids == NULL)
+    {
+        LOG_ERROR(LOG_CHANNEL_DEVICE, "SDL_GetCameras failed: %s", SDL_GetError());
+        return;
+    }
+    if (camera_count > 0)
+    {
+        catalog->cameras = (CameraEntry*)SDL_calloc((size_t)camera_count, sizeof(CameraEntry));
+        if (catalog->cameras != NULL)
+        {
+            for (int camera_index = 0; camera_index < camera_count; ++camera_index)
+            {
+                if (device_catalog_load_camera(&catalog->cameras[catalog->camera_count], camera_ids[camera_index],
+                                               display_refresh_hz))
+                {
+                    ++catalog->camera_count;
+                }
+            }
+        }
+    }
+    SDL_free(camera_ids);
+    LOG_INFO(LOG_CHANNEL_DEVICE, "%d video devices (camera driver %s)", catalog->camera_count,
+             SDL_GetCurrentCameraDriver() != NULL ? SDL_GetCurrentCameraDriver() : "none");
+}
+
+static void device_catalog_load_audio_list(AudioDeviceEntry** out_entries, int* out_count, bool is_recording)
+{
+    SDL_free(*out_entries);
+    *out_entries = NULL;
+    *out_count = 0;
+    int device_count = 0;
+    SDL_AudioDeviceID* device_ids = is_recording ? SDL_GetAudioRecordingDevices(&device_count)
+                                                 : SDL_GetAudioPlaybackDevices(&device_count);
+    if (device_ids == NULL)
+    {
+        return;
+    }
+    if (device_count > 0)
+    {
+        *out_entries = (AudioDeviceEntry*)SDL_calloc((size_t)device_count, sizeof(AudioDeviceEntry));
+        if (*out_entries != NULL)
+        {
+            for (int device_index = 0; device_index < device_count; ++device_index)
+            {
+                AudioDeviceEntry* entry = &(*out_entries)[device_index];
+                const char* name = SDL_GetAudioDeviceName(device_ids[device_index]);
+                entry->id = device_ids[device_index];
+                SDL_strlcpy(entry->name, name != NULL ? name : "Unnamed device", sizeof(entry->name));
+            }
+            *out_count = device_count;
+        }
+    }
+    SDL_free(device_ids);
+}
+
+void device_catalog_refresh_audio(DeviceCatalog* catalog)
+{
+    device_catalog_load_audio_list(&catalog->recording_devices, &catalog->recording_device_count, true);
+    device_catalog_load_audio_list(&catalog->playback_devices, &catalog->playback_device_count, false);
+    LOG_INFO(LOG_CHANNEL_DEVICE, "%d audio inputs, %d audio outputs (audio driver %s)", catalog->recording_device_count,
+             catalog->playback_device_count, SDL_GetCurrentAudioDriver() != NULL ? SDL_GetCurrentAudioDriver() : "none");
+}
+
+void device_catalog_free(DeviceCatalog* catalog)
+{
+    device_catalog_free_cameras(catalog);
+    SDL_free(catalog->recording_devices);
+    SDL_free(catalog->playback_devices);
+    SDL_zerop(catalog);
+}
+
+const CameraEntry* device_catalog_find_camera(const DeviceCatalog* catalog, SDL_CameraID camera_id)
+{
+    for (int camera_index = 0; camera_index < catalog->camera_count; ++camera_index)
+    {
+        if (catalog->cameras[camera_index].id == camera_id)
+        {
+            return &catalog->cameras[camera_index];
+        }
+    }
+    return NULL;
+}
+
+static bool device_catalog_has_audio_device(const AudioDeviceEntry* entries, int count, SDL_AudioDeviceID device_id)
+{
+    for (int device_index = 0; device_index < count; ++device_index)
+    {
+        if (entries[device_index].id == device_id)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool device_catalog_has_recording_device(const DeviceCatalog* catalog, SDL_AudioDeviceID device_id)
+{
+    return device_catalog_has_audio_device(catalog->recording_devices, catalog->recording_device_count, device_id);
+}
+
+bool device_catalog_has_playback_device(const DeviceCatalog* catalog, SDL_AudioDeviceID device_id)
+{
+    return device_catalog_has_audio_device(catalog->playback_devices, catalog->playback_device_count, device_id);
+}
+
+static bool device_name_contains(const char* haystack, const char* needle)
+{
+    return needle[0] != '\0' && SDL_strcasestr(haystack, needle) != NULL;
+}
+
+bool device_names_match(const char* camera_name, const char* audio_name)
+{
+    // Capture cards usually expose the same product name on both interfaces, often wrapped by the OS,
+    // for example "Game Capture HD60 X" and "Digital Audio Interface (Game Capture HD60 X)".
+    // Ceiling: name matching misses cards whose interfaces are named differently. Upgrade: match on the
+    // shared USB container ID through a platform API.
+    return device_name_contains(audio_name, camera_name) || device_name_contains(camera_name, audio_name);
+}
+
+SDL_AudioDeviceID device_catalog_match_recording_device(const DeviceCatalog* catalog, const char* camera_name)
+{
+    for (int device_index = 0; device_index < catalog->recording_device_count; ++device_index)
+    {
+        if (device_names_match(camera_name, catalog->recording_devices[device_index].name))
+        {
+            return catalog->recording_devices[device_index].id;
+        }
+    }
+    return 0;
+}
+
+// Overlay
+
+static const ImVec2_c overlay_zero_size = {0.0f, 0.0f};
+
+static const char* overlay_range_name(ColorRange range)
+{
+    switch (range)
+    {
+    case COLOR_RANGE_LIMITED:
+        return "Limited (16-235)";
+    case COLOR_RANGE_FULL:
+        return "Full (0-255)";
+    default:
+        return "Auto";
+    }
+}
+
+static const char* overlay_matrix_name(ColorMatrix matrix)
+{
+    switch (matrix)
+    {
+    case COLOR_MATRIX_BT601:
+        return "BT.601";
+    case COLOR_MATRIX_BT709:
+        return "BT.709";
+    case COLOR_MATRIX_BT2020:
+        return "BT.2020";
+    default:
+        return "Auto";
+    }
+}
+
+static const char* overlay_find_audio_name(const AudioDeviceEntry* entries, int count, SDL_AudioDeviceID device_id)
+{
+    for (int device_index = 0; device_index < count; ++device_index)
+    {
+        if (entries[device_index].id == device_id)
+        {
+            return entries[device_index].name;
+        }
+    }
+    return NULL;
+}
+
+static void overlay_draw_video_controls(Settings* settings, const DeviceCatalog* catalog)
+{
+    const CameraEntry* selected_camera = device_catalog_find_camera(catalog, settings->camera_id);
+    if (igBeginCombo("Video device", selected_camera != NULL ? selected_camera->name : "None", 0))
+    {
+        if (igSelectable_Bool("None", selected_camera == NULL, 0, overlay_zero_size))
+        {
+            settings->camera_id = 0;
+            SDL_zero(settings->manual_mode);
+        }
+        for (int camera_index = 0; camera_index < catalog->camera_count; ++camera_index)
+        {
+            const CameraEntry* camera = &catalog->cameras[camera_index];
+            igPushID_Int(camera_index);
+            if (igSelectable_Bool(camera->name, camera->id == settings->camera_id, 0, overlay_zero_size))
+            {
+                if (camera->id != settings->camera_id)
+                {
+                    settings->camera_id = camera->id;
+                    SDL_zero(settings->manual_mode);
+                }
+            }
+            igPopID();
+        }
+        igEndCombo();
+    }
+
+    if (selected_camera == NULL)
+    {
+        return;
+    }
+    char automatic_label[128];
+    if (selected_camera->preferred_mode_index >= 0)
+    {
+        char description[96];
+        capture_describe_mode(&selected_camera->modes[selected_camera->preferred_mode_index], description, sizeof(description));
+        SDL_snprintf(automatic_label, sizeof(automatic_label), "Auto (%s)", description);
+    }
+    else
+    {
+        SDL_strlcpy(automatic_label, "Auto (no supported mode)", sizeof(automatic_label));
+    }
+    const bool is_automatic = settings->manual_mode.format == SDL_PIXELFORMAT_UNKNOWN;
+    char manual_label[96];
+    capture_describe_mode(&settings->manual_mode, manual_label, sizeof(manual_label));
+    if (igBeginCombo("Mode", is_automatic ? automatic_label : manual_label, 0))
+    {
+        if (igSelectable_Bool(automatic_label, is_automatic, 0, overlay_zero_size))
+        {
+            SDL_zero(settings->manual_mode);
+        }
+        for (int mode_index = 0; mode_index < selected_camera->mode_count; ++mode_index)
+        {
+            const SDL_CameraSpec* mode = &selected_camera->modes[mode_index];
+            char description[96];
+            capture_describe_mode(mode, description, sizeof(description));
+            igPushID_Int(mode_index);
+            const bool is_selected = !is_automatic && SDL_memcmp(mode, &settings->manual_mode, sizeof(*mode)) == 0;
+            if (igSelectable_Bool(description, is_selected, 0, overlay_zero_size))
+            {
+                settings->manual_mode = *mode;
+            }
+            igPopID();
+        }
+        igEndCombo();
+    }
+}
+
+static void overlay_draw_audio_controls(Settings* settings, const DeviceCatalog* catalog)
+{
+    const char* input_name = overlay_find_audio_name(catalog->recording_devices, catalog->recording_device_count,
+                                                     settings->audio_input_id);
+    char input_preview[DEVICE_NAME_CAPACITY + 32];
+    if (settings->audio_input_follows_camera)
+    {
+        SDL_snprintf(input_preview, sizeof(input_preview), "Match video (%s)", input_name != NULL ? input_name : "no match");
+    }
+    else
+    {
+        SDL_strlcpy(input_preview, input_name != NULL ? input_name : "None", sizeof(input_preview));
+    }
+    if (igBeginCombo("Audio input", input_preview, 0))
+    {
+        if (igSelectable_Bool("Match video device", settings->audio_input_follows_camera, 0, overlay_zero_size))
+        {
+            settings->audio_input_follows_camera = true;
+        }
+        if (igSelectable_Bool("None", !settings->audio_input_follows_camera && settings->audio_input_id == 0, 0,
+                              overlay_zero_size))
+        {
+            settings->audio_input_follows_camera = false;
+            settings->audio_input_id = 0;
+        }
+        for (int device_index = 0; device_index < catalog->recording_device_count; ++device_index)
+        {
+            const AudioDeviceEntry* device = &catalog->recording_devices[device_index];
+            igPushID_Int(device_index);
+            if (igSelectable_Bool(device->name, !settings->audio_input_follows_camera && device->id == settings->audio_input_id,
+                                  0, overlay_zero_size))
+            {
+                settings->audio_input_follows_camera = false;
+                settings->audio_input_id = device->id;
+            }
+            igPopID();
+        }
+        igEndCombo();
+    }
+
+    const char* output_name = overlay_find_audio_name(catalog->playback_devices, catalog->playback_device_count,
+                                                      settings->audio_output_id);
+    if (igBeginCombo("Audio output", output_name != NULL ? output_name : "System default", 0))
+    {
+        if (igSelectable_Bool("System default", settings->audio_output_id == 0, 0, overlay_zero_size))
+        {
+            settings->audio_output_id = 0;
+        }
+        for (int device_index = 0; device_index < catalog->playback_device_count; ++device_index)
+        {
+            const AudioDeviceEntry* device = &catalog->playback_devices[device_index];
+            igPushID_Int(device_index);
+            if (igSelectable_Bool(device->name, device->id == settings->audio_output_id, 0, overlay_zero_size))
+            {
+                settings->audio_output_id = device->id;
+            }
+            igPopID();
+        }
+        igEndCombo();
+    }
+
+    igSliderInt("Audio delay", &settings->audio_delay_ms, 0, AUDIO_MAX_DELAY_MS, "%d ms", ImGuiSliderFlags_AlwaysClamp);
+    igTextDisabled("Raise the delay until sound lines up with the picture. Ctrl+click to type a value.");
+}
+
+static void overlay_draw_color_controls(Settings* settings)
+{
+    if (igBeginCombo("Range", overlay_range_name(settings->range_override), 0))
+    {
+        const ColorRange ranges[] = {COLOR_RANGE_UNKNOWN, COLOR_RANGE_LIMITED, COLOR_RANGE_FULL};
+        for (size_t range_index = 0; range_index < SDL_arraysize(ranges); ++range_index)
+        {
+            if (igSelectable_Bool(overlay_range_name(ranges[range_index]), settings->range_override == ranges[range_index], 0,
+                                  overlay_zero_size))
+            {
+                settings->range_override = ranges[range_index];
+            }
+        }
+        igEndCombo();
+    }
+    if (igBeginCombo("Matrix", overlay_matrix_name(settings->matrix_override), 0))
+    {
+        const ColorMatrix matrices[] = {COLOR_MATRIX_UNKNOWN, COLOR_MATRIX_BT601, COLOR_MATRIX_BT709, COLOR_MATRIX_BT2020};
+        for (size_t matrix_index = 0; matrix_index < SDL_arraysize(matrices); ++matrix_index)
+        {
+            if (igSelectable_Bool(overlay_matrix_name(matrices[matrix_index]), settings->matrix_override == matrices[matrix_index],
+                                  0, overlay_zero_size))
+            {
+                settings->matrix_override = matrices[matrix_index];
+            }
+        }
+        igEndCombo();
+    }
+}
+
+static void overlay_draw_status(const OverlayStatus* status)
+{
+    igText("Capture: %s", status->capture_state);
+    if (status->active_mode[0] != '\0')
+    {
+        igText("Mode: %s", status->active_mode);
+    }
+    igText("Frame rate: %.1f fps   Skipped: %llu", (double)status->measured_frame_rate,
+           (unsigned long long)status->skipped_frame_count);
+    igText("App latency: %.2f ms avg, %.2f ms max", (double)status->average_latency_ms, (double)status->maximum_latency_ms);
+    igTextDisabled("Measured from frame acquired to GPU submit. Excludes the device, the OS compositor and the display.");
+    igText("Present: %s on %s", render_present_mode_name(status->present_mode), status->gpu_driver);
+    igText("Color: %s, %s", overlay_range_name(status->effective_range), overlay_matrix_name(status->effective_matrix));
+    igText("Audio: %s", status->audio_state);
+}
+
+void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const OverlayStatus* status)
+{
+    const ImVec2_c position = {12.0f, 12.0f};
+    igSetNextWindowPos(position, ImGuiCond_FirstUseEver, overlay_zero_size);
+    igSetNextWindowBgAlpha(0.88f);
+    if (igBegin("Capture Viewer", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse))
+    {
+        igPushItemWidth(360.0f);
+        igSeparatorText("Video");
+        overlay_draw_video_controls(settings, catalog);
+        igSeparatorText("Audio");
+        overlay_draw_audio_controls(settings, catalog);
+        igSeparatorText("Color");
+        overlay_draw_color_controls(settings);
+        igSeparatorText("Status");
+        overlay_draw_status(status);
+        igSeparator();
+        igTextDisabled("F1 hide this overlay   F11 or Alt+Enter fullscreen");
+        igPopItemWidth();
+    }
+    igEnd();
+}

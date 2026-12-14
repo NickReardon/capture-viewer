@@ -1,0 +1,44 @@
+{
+  "name": "capture-viewer",
+  "version-string": "0.1.0",
+  "dependencies": [
+    {
+      "name": "sdl3",
+      "default-features": false
+    },
+    {
+      "name": "ffmpeg",
+      "default-features": false,
+      "features": [
+        "avcodec"
+      ],
+      "platform": "windows"
+    }
+  ],
+  "features": {
+    "linux-desktop": {
+      "description": "X11 window and ALSA and PulseAudio audio for SDL3 on Linux, plus FFmpeg for MJPEG. Needs system packages (see README).",
+      "dependencies": [
+        {
+          "name": "sdl3",
+          "default-features": false,
+          "features": [
+            "alsa",
+            "pulseaudio",
+            "x11"
+          ],
+          "platform": "linux"
+        },
+        {
+          "name": "ffmpeg",
+          "default-features": false,
+          "features": [
+            "avcodec"
+          ],
+          "platform": "linux"
+        }
+      ]
+    }
+  },
+  "builtin-baseline": "ba33ef1a2fb3c6519e819cd767bb8fd1677f1323"
+}

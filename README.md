@@ -27,7 +27,33 @@ Humans and coding agents follow [AGENTS.md](AGENTS.md).
 
 ## Building
 
-Build instructions land with task 1.1.
+Needs CMake 3.25 or later, Ninja and [vcpkg](https://github.com/microsoft/vcpkg) with `VCPKG_ROOT` set. vcpkg builds SDL3 and FFmpeg from `vcpkg.json` on the first configure, which takes a while. Dear ImGui and cimgui are fetched by CMake.
+
+**Windows** (from a Developer PowerShell or "x64 Native Tools" prompt for Visual Studio 2022):
+
+```
+cmake --preset windows-release
+cmake --build --preset windows-release
+build\windows-release\capture_viewer.exe
+```
+
+Use `windows-debug` for a build with a console window that shows the log.
+
+**Linux** (desktop build with X11, ALSA, PulseAudio and MJPEG):
+
+```
+sudo apt install nasm libx11-dev libxext-dev libxcursor-dev libxi-dev libxfixes-dev libxrandr-dev libxrender-dev libxtst-dev
+cmake --preset linux-debug
+cmake --build --preset linux-debug
+```
+
+The `ci-*` presets build without the Linux desktop feature, so their SDL has no window or audio backend. They exist for compiling and unit tests.
+
+**Shaders** are compiled offline. After editing `shaders/present.hlsl`, run `tools/compile_shaders.sh` with DXC on `PATH` (or `DXC=/path/to/dxc`) and commit the regenerated `src/present_shaders.h`.
+
+## Using it
+
+The overlay opens on start. Pick the video device and, if the audio input was not matched automatically, the capture card's audio input. Raise **Audio delay** until sound lines up with the picture. **F1** hides the overlay and the cursor, **F11** or **Alt+Enter** toggles borderless fullscreen.
 
 ## License
 

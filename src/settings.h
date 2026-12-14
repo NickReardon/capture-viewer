@@ -1,0 +1,85 @@
+// Settings, the device catalog and the settings overlay.
+//
+// ADR 0005: the overlay edits Settings directly and has no side effects. settings_apply_changes in
+// main.c compares Settings with the previous frame's copy and performs every reconfiguration.
+#pragma once
+
+#include "capture.h"
+
+#include <SDL3/SDL_audio.h>
+#include <SDL3/SDL_camera.h>
+#include <SDL3/SDL_gpu.h>
+
+#include <stdbool.h>
+
+typedef struct Settings
+{
+    SDL_CameraID camera_id;             // 0 = none.
+    SDL_CameraSpec manual_mode;         // format SDL_PIXELFORMAT_UNKNOWN = automatic (ADR 0007 policy).
+    bool audio_input_follows_camera;    // Pick the input whose name matches the camera.
+    SDL_AudioDeviceID audio_input_id;   // 0 = none.
+    SDL_AudioDeviceID audio_output_id;  // 0 = system default.
+    int audio_delay_ms;
+    ColorRange range_override;          // UNKNOWN = automatic (ADR 0008).
+    ColorMatrix matrix_override;        // UNKNOWN = automatic (ADR 0008).
+    bool overlay_visible;
+    bool fullscreen;
+} Settings;
+
+void settings_set_defaults(Settings* settings);
+
+#define DEVICE_NAME_CAPACITY 128
+
+typedef struct CameraEntry
+{
+    SDL_CameraID id;
+    char name[DEVICE_NAME_CAPACITY];
+    SDL_CameraSpec* modes; // Supported modes only, sorted for display.
+    int mode_count;
+    int preferred_mode_index; // ADR 0007 pick, or -1 when no mode is supported.
+} CameraEntry;
+
+typedef struct AudioDeviceEntry
+{
+    SDL_AudioDeviceID id;
+    char name[DEVICE_NAME_CAPACITY];
+} AudioDeviceEntry;
+
+typedef struct DeviceCatalog
+{
+    CameraEntry* cameras;
+    int camera_count;
+    AudioDeviceEntry* recording_devices;
+    int recording_device_count;
+    AudioDeviceEntry* playback_devices;
+    int playback_device_count;
+} DeviceCatalog;
+
+void device_catalog_refresh_cameras(DeviceCatalog* catalog, float display_refresh_hz);
+void device_catalog_refresh_audio(DeviceCatalog* catalog);
+void device_catalog_free(DeviceCatalog* catalog);
+const CameraEntry* device_catalog_find_camera(const DeviceCatalog* catalog, SDL_CameraID camera_id);
+bool device_catalog_has_recording_device(const DeviceCatalog* catalog, SDL_AudioDeviceID device_id);
+bool device_catalog_has_playback_device(const DeviceCatalog* catalog, SDL_AudioDeviceID device_id);
+// Recording device whose name contains the camera name or is contained in it, or 0.
+SDL_AudioDeviceID device_catalog_match_recording_device(const DeviceCatalog* catalog, const char* camera_name);
+// Pure name matcher behind device_catalog_match_recording_device, exposed for tests.
+bool device_names_match(const char* camera_name, const char* audio_name);
+
+// Read-only state shown in the overlay.
+typedef struct OverlayStatus
+{
+    const char* capture_state;
+    char active_mode[96];
+    float measured_frame_rate;
+    float average_latency_ms; // Frame acquired by the capture thread to command buffer submitted.
+    float maximum_latency_ms;
+    Uint64 skipped_frame_count;
+    SDL_GPUPresentMode present_mode;
+    const char* gpu_driver;
+    const char* audio_state;
+    ColorRange effective_range;
+    ColorMatrix effective_matrix;
+} OverlayStatus;
+
+void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const OverlayStatus* status);

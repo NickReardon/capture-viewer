@@ -1,0 +1,14 @@
+# Correctness checks only. Style is reviewed by people, not enforced here.
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  -bugprone-assignment-in-if-condition,
+  clang-analyzer-*,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
+  performance-*,
+  misc-redundant-expression,
+  misc-misplaced-const
+WarningsAsErrors: "*"
+HeaderFilterRegex: "src/.*"
