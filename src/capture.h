@@ -6,13 +6,13 @@
 // main thread so it reads channel 1 without polling.
 #pragma once
 
-#include <SDL3/SDL_atomic.h>
 #include <SDL3/SDL_audio.h>
 #include <SDL3/SDL_camera.h>
 #include <SDL3/SDL_iostream.h>
 #include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_thread.h>
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -60,7 +60,7 @@ typedef struct CaptureFrame
 typedef struct CaptureFramePool
 {
     CaptureFrame slots[CAPTURE_FRAME_POOL_SIZE];
-    SDL_AtomicInt shared_slot; // Channel 1. Slot index, plus CAPTURE_FRAME_POOL_FRESH_BIT when unseen.
+    atomic_int shared_slot; // Channel 1. Slot index, plus CAPTURE_FRAME_POOL_FRESH_BIT when unseen.
     int capture_slot;          // Capture thread only.
     int main_slot;             // Main thread only.
 } CaptureFramePool;
@@ -183,7 +183,7 @@ typedef struct CaptureContext
 
     // Channel 2. Only the main thread moves it away from NONE, only the capture thread moves OPEN or
     // CLOSE back to NONE. QUIT is final.
-    SDL_AtomicInt command;
+    atomic_int command;
     // Written by the main thread only while command is NONE, read by the capture thread after it sees OPEN.
     CaptureRequest pending_request;
 

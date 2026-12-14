@@ -16,7 +16,7 @@ void capture_frame_pool_init(CaptureFramePool* pool)
 {
     SDL_zerop(pool);
     pool->capture_slot = 0;
-    SDL_SetAtomicInt(&pool->shared_slot, 1);
+    atomic_store(&pool->shared_slot, 1);
     pool->main_slot = 2;
 }
 
@@ -37,18 +37,18 @@ CaptureFrame* capture_frame_pool_capture_slot(CaptureFramePool* pool)
 
 void capture_frame_pool_publish(CaptureFramePool* pool)
 {
-    const int previous_shared = SDL_SetAtomicInt(&pool->shared_slot, pool->capture_slot | CAPTURE_FRAME_POOL_FRESH_BIT);
+    const int previous_shared = atomic_exchange(&pool->shared_slot, pool->capture_slot | CAPTURE_FRAME_POOL_FRESH_BIT);
     pool->capture_slot = previous_shared & CAPTURE_FRAME_POOL_INDEX_MASK;
 }
 
 CaptureFrame* capture_frame_pool_take_latest(CaptureFramePool* pool)
 {
-    if ((SDL_GetAtomicInt(&pool->shared_slot) & CAPTURE_FRAME_POOL_FRESH_BIT) == 0)
+    if ((atomic_load(&pool->shared_slot) & CAPTURE_FRAME_POOL_FRESH_BIT) == 0)
     {
         return NULL;
     }
     // Only the capture thread sets the fresh bit, so it is still set here and the swap takes it.
-    const int previous_shared = SDL_SetAtomicInt(&pool->shared_slot, pool->main_slot);
+    const int previous_shared = atomic_exchange(&pool->shared_slot, pool->main_slot);
     pool->main_slot = previous_shared & CAPTURE_FRAME_POOL_INDEX_MASK;
     return &pool->slots[pool->main_slot];
 }
@@ -1052,6 +1052,11 @@ void capture_replay_source_free(CaptureReplaySource* source)
 
 // Capture thread
 
+static bool capture_command_compare_exchange(CaptureContext* context, int expected, int desired)
+{
+    return atomic_compare_exchange_strong(&context->command, &expected, desired);
+}
+
 static void capture_post_event(const CaptureContext* context, CaptureEventCode code)
 {
     SDL_Event event;
@@ -1453,7 +1458,7 @@ static int SDLCALL capture_thread_main(void* user_data)
     LOG_INFO(LOG_CHANNEL_CAPTURE, "Capture thread started");
     for (;;)
     {
-        const int command = SDL_GetAtomicInt(&context->command);
+        const int command = atomic_load(&context->command);
         if (command == CAPTURE_COMMAND_QUIT)
         {
             break;
@@ -1461,14 +1466,14 @@ static int SDLCALL capture_thread_main(void* user_data)
         if (command == CAPTURE_COMMAND_OPEN)
         {
             const CaptureRequest request = context->pending_request;
-            SDL_CompareAndSwapAtomicInt(&context->command, CAPTURE_COMMAND_OPEN, CAPTURE_COMMAND_NONE);
+            capture_command_compare_exchange(context, CAPTURE_COMMAND_OPEN, CAPTURE_COMMAND_NONE);
             capture_close_device(context);
             capture_post_event(context, capture_open_device(context, &request) ? CAPTURE_EVENT_OPENED : CAPTURE_EVENT_OPEN_FAILED);
             continue;
         }
         if (command == CAPTURE_COMMAND_CLOSE)
         {
-            SDL_CompareAndSwapAtomicInt(&context->command, CAPTURE_COMMAND_CLOSE, CAPTURE_COMMAND_NONE);
+            capture_command_compare_exchange(context, CAPTURE_COMMAND_CLOSE, CAPTURE_COMMAND_NONE);
             capture_close_device(context);
             capture_post_event(context, CAPTURE_EVENT_CLOSED);
             continue;
@@ -1514,7 +1519,7 @@ bool capture_start(CaptureContext* context, Uint32 wake_event_type, const Captur
     context->wake_event_type = wake_event_type;
     context->replay_source = replay_source;
     capture_frame_pool_init(&context->pool);
-    SDL_SetAtomicInt(&context->command, CAPTURE_COMMAND_NONE);
+    atomic_store(&context->command, CAPTURE_COMMAND_NONE);
     context->thread = SDL_CreateThread(capture_thread_main, "capture", context);
     if (context->thread == NULL)
     {
@@ -1529,7 +1534,7 @@ void capture_stop(CaptureContext* context)
 {
     if (context->thread != NULL)
     {
-        SDL_SetAtomicInt(&context->command, CAPTURE_COMMAND_QUIT);
+        atomic_store(&context->command, CAPTURE_COMMAND_QUIT);
         SDL_WaitThread(context->thread, NULL);
         context->thread = NULL;
     }
@@ -1538,19 +1543,19 @@ void capture_stop(CaptureContext* context)
 
 bool capture_request_open(CaptureContext* context, SDL_CameraID camera_id, const SDL_CameraSpec* spec)
 {
-    if (SDL_GetAtomicInt(&context->command) != CAPTURE_COMMAND_NONE)
+    if (atomic_load(&context->command) != CAPTURE_COMMAND_NONE)
     {
         return false;
     }
     context->pending_request.camera_id = camera_id;
     context->pending_request.spec = *spec;
-    SDL_SetAtomicInt(&context->command, CAPTURE_COMMAND_OPEN);
+    atomic_store(&context->command, CAPTURE_COMMAND_OPEN);
     return true;
 }
 
 bool capture_request_close(CaptureContext* context)
 {
-    return SDL_CompareAndSwapAtomicInt(&context->command, CAPTURE_COMMAND_NONE, CAPTURE_COMMAND_CLOSE);
+    return capture_command_compare_exchange(context, CAPTURE_COMMAND_NONE, CAPTURE_COMMAND_CLOSE);
 }
 
 CaptureFrame* capture_take_latest_frame(CaptureContext* context)

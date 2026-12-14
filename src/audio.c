@@ -60,7 +60,7 @@ static void SDLCALL audio_recording_callback(void* user_data, SDL_AudioStream* s
 
     // Ceiling: drop and pad in whole chunks, which is audible as a click when the input and output
     // clocks drift apart far enough to cross the tolerance. Upgrade: resampling drift correction (#10).
-    const int target_bytes = SDL_GetAtomicInt(&context->target_queued_bytes);
+    const int target_bytes = atomic_load(&context->target_queued_bytes);
     const int tolerance_bytes = audio_bytes_for_ms(AUDIO_TOLERANCE_MS, context->bytes_per_frame);
     const int queued_bytes = SDL_GetAudioStreamQueued(context->playback_stream);
     const AudioQueueAction action = audio_decide_queue_action(queued_bytes, target_bytes, tolerance_bytes);
@@ -110,7 +110,7 @@ void audio_set_replay_input(AudioContext* context, SDL_AudioStream* replay_input
 void audio_set_delay_ms(AudioContext* context, int delay_ms)
 {
     const int clamped_delay = SDL_clamp(delay_ms, 0, AUDIO_MAX_DELAY_MS);
-    SDL_SetAtomicInt(&context->target_queued_bytes,
+    atomic_store(&context->target_queued_bytes,
                      audio_bytes_for_ms(AUDIO_BASE_BUFFER_MS + clamped_delay, context->bytes_per_frame));
 }
 

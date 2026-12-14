@@ -74,7 +74,8 @@ endif()
 
 add_library(capture_viewer_options INTERFACE)
 if(MSVC)
-    target_compile_options(capture_viewer_options INTERFACE /W4 /WX /external:W0)
+    # C11 <stdatomic.h> for the cross-thread channels (ADR 0004) is still experimental in MSVC's C compiler.
+    target_compile_options(capture_viewer_options INTERFACE /W4 /WX /external:W0 $<$<COMPILE_LANGUAGE:C>:/experimental:c11atomics>)
 else()
     target_compile_options(capture_viewer_options INTERFACE -Wall -Wextra -Werror)
 endif()

@@ -131,8 +131,8 @@ static void test_frame_pool(void)
 
     // The three slots stay distinct.
     EXPECT_TRUE(pool.capture_slot != pool.main_slot);
-    EXPECT_TRUE((SDL_GetAtomicInt(&pool.shared_slot) & CAPTURE_FRAME_POOL_INDEX_MASK) != pool.main_slot);
-    EXPECT_TRUE((SDL_GetAtomicInt(&pool.shared_slot) & CAPTURE_FRAME_POOL_INDEX_MASK) != pool.capture_slot);
+    EXPECT_TRUE((atomic_load(&pool.shared_slot) & CAPTURE_FRAME_POOL_INDEX_MASK) != pool.main_slot);
+    EXPECT_TRUE((atomic_load(&pool.shared_slot) & CAPTURE_FRAME_POOL_INDEX_MASK) != pool.capture_slot);
 
     capture_frame_pool_capture_slot(&pool)->sequence = 3;
     capture_frame_pool_publish(&pool);

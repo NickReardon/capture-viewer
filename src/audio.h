@@ -10,9 +10,9 @@
 // user's delay: a chunk is dropped when the queue runs long and silence is added when it runs dry.
 #pragma once
 
-#include <SDL3/SDL_atomic.h>
 #include <SDL3/SDL_audio.h>
 
+#include <stdatomic.h>
 #include <stdbool.h>
 
 #define AUDIO_SAMPLE_RATE 48000
@@ -28,7 +28,7 @@ typedef struct AudioContext
 {
     SDL_AudioStream* recording_stream;
     SDL_AudioStream* playback_stream;
-    SDL_AtomicInt target_queued_bytes; // Channel 3.
+    atomic_int target_queued_bytes; // Channel 3.
     int bytes_per_frame;
     SDL_AudioStream* replay_input; // Set once before the first open, owned by the replay source. May be NULL.
     bool is_replay_input_bound;
