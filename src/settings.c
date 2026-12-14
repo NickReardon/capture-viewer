@@ -298,6 +298,171 @@ static const char* overlay_find_audio_name(const AudioDeviceEntry* entries, int 
     return NULL;
 }
 
+static bool settings_frame_rates_equal(const SDL_CameraSpec* left, const SDL_CameraSpec* right)
+{
+    return (Sint64)left->framerate_numerator * right->framerate_denominator ==
+           (Sint64)right->framerate_numerator * left->framerate_denominator;
+}
+
+static int settings_find_exact_mode(const CameraEntry* camera, int width, int height, const SDL_CameraSpec* frame_rate,
+                                    SDL_PixelFormat format)
+{
+    // Modes are sorted best first, so the first match is the best one under the constraints.
+    for (int mode_index = 0; mode_index < camera->mode_count; ++mode_index)
+    {
+        const SDL_CameraSpec* mode = &camera->modes[mode_index];
+        if (mode->width != width || mode->height != height)
+        {
+            continue;
+        }
+        if (frame_rate != NULL && !settings_frame_rates_equal(mode, frame_rate))
+        {
+            continue;
+        }
+        if (format != SDL_PIXELFORMAT_UNKNOWN && mode->format != format)
+        {
+            continue;
+        }
+        return mode_index;
+    }
+    return -1;
+}
+
+int settings_find_mode(const CameraEntry* camera, int width, int height, const SDL_CameraSpec* frame_rate,
+                       SDL_PixelFormat format)
+{
+    // Keep as much of the current choice as the device allows: drop the format first, then the frame rate.
+    int mode_index = settings_find_exact_mode(camera, width, height, frame_rate, format);
+    if (mode_index < 0)
+    {
+        mode_index = settings_find_exact_mode(camera, width, height, frame_rate, SDL_PIXELFORMAT_UNKNOWN);
+    }
+    if (mode_index < 0)
+    {
+        mode_index = settings_find_exact_mode(camera, width, height, NULL, SDL_PIXELFORMAT_UNKNOWN);
+    }
+    return mode_index;
+}
+
+static void overlay_describe_frame_rate(const SDL_CameraSpec* spec, char* buffer, size_t buffer_size)
+{
+    SDL_snprintf(buffer, buffer_size, "%.2f fps", (double)capture_spec_frame_rate(spec));
+}
+
+static const char* overlay_format_name(SDL_PixelFormat format)
+{
+    switch (format)
+    {
+    case SDL_PIXELFORMAT_NV12:
+        return "NV12 (uncompressed)";
+    case SDL_PIXELFORMAT_YUY2:
+        return "YUY2 (uncompressed)";
+    case SDL_PIXELFORMAT_UYVY:
+        return "UYVY (uncompressed)";
+    case SDL_PIXELFORMAT_MJPG:
+        return "MJPEG (compressed)";
+    default:
+        return SDL_GetPixelFormatName(format);
+    }
+}
+
+// Mode picker: Resolution, then frame rate, then format, each listing only what the device offers
+// with the choices above it. Auto lives in the Resolution list and follows the ADR 0007 policy.
+static void overlay_draw_mode_controls(Settings* settings, const CameraEntry* camera)
+{
+    const bool is_automatic = settings->manual_mode.format == SDL_PIXELFORMAT_UNKNOWN;
+    const SDL_CameraSpec* automatic_mode =
+        camera->preferred_mode_index >= 0 ? &camera->modes[camera->preferred_mode_index] : NULL;
+    const SDL_CameraSpec* shown_mode = is_automatic ? automatic_mode : &settings->manual_mode;
+    if (shown_mode == NULL)
+    {
+        igTextDisabled("No supported mode on this device.");
+        return;
+    }
+
+    char preview[96];
+    if (is_automatic)
+    {
+        SDL_snprintf(preview, sizeof(preview), "Auto (%dx%d)", shown_mode->width, shown_mode->height);
+    }
+    else
+    {
+        SDL_snprintf(preview, sizeof(preview), "%dx%d", shown_mode->width, shown_mode->height);
+    }
+    if (igBeginCombo("Resolution", preview, 0))
+    {
+        if (igSelectable_Bool("Auto", is_automatic, 0, overlay_zero_size))
+        {
+            SDL_zero(settings->manual_mode);
+        }
+        for (int mode_index = 0; mode_index < camera->mode_count; ++mode_index)
+        {
+            const SDL_CameraSpec* mode = &camera->modes[mode_index];
+            if (settings_find_exact_mode(camera, mode->width, mode->height, NULL, SDL_PIXELFORMAT_UNKNOWN) != mode_index)
+            {
+                continue; // Listed at its first occurrence already.
+            }
+            char label[32];
+            SDL_snprintf(label, sizeof(label), "%dx%d", mode->width, mode->height);
+            igPushID_Int(mode_index);
+            const bool is_selected = !is_automatic && mode->width == shown_mode->width && mode->height == shown_mode->height;
+            if (igSelectable_Bool(label, is_selected, 0, overlay_zero_size))
+            {
+                const int picked = settings_find_mode(camera, mode->width, mode->height, shown_mode, shown_mode->format);
+                settings->manual_mode = camera->modes[picked];
+            }
+            igPopID();
+        }
+        igEndCombo();
+    }
+
+    // Frame rate and format follow Auto until a resolution is picked.
+    igBeginDisabled(is_automatic);
+    overlay_describe_frame_rate(shown_mode, preview, sizeof(preview));
+    if (igBeginCombo("Frame rate", preview, 0))
+    {
+        for (int mode_index = 0; mode_index < camera->mode_count; ++mode_index)
+        {
+            const SDL_CameraSpec* mode = &camera->modes[mode_index];
+            if (mode->width != shown_mode->width || mode->height != shown_mode->height ||
+                settings_find_exact_mode(camera, mode->width, mode->height, mode, SDL_PIXELFORMAT_UNKNOWN) != mode_index)
+            {
+                continue;
+            }
+            char label[32];
+            overlay_describe_frame_rate(mode, label, sizeof(label));
+            igPushID_Int(mode_index);
+            if (igSelectable_Bool(label, settings_frame_rates_equal(mode, shown_mode), 0, overlay_zero_size))
+            {
+                const int picked = settings_find_mode(camera, mode->width, mode->height, mode, shown_mode->format);
+                settings->manual_mode = camera->modes[picked];
+            }
+            igPopID();
+        }
+        igEndCombo();
+    }
+    if (igBeginCombo("Format", overlay_format_name(shown_mode->format), 0))
+    {
+        for (int mode_index = 0; mode_index < camera->mode_count; ++mode_index)
+        {
+            const SDL_CameraSpec* mode = &camera->modes[mode_index];
+            if (mode->width != shown_mode->width || mode->height != shown_mode->height ||
+                !settings_frame_rates_equal(mode, shown_mode))
+            {
+                continue;
+            }
+            igPushID_Int(mode_index);
+            if (igSelectable_Bool(overlay_format_name(mode->format), mode->format == shown_mode->format, 0, overlay_zero_size))
+            {
+                settings->manual_mode = *mode;
+            }
+            igPopID();
+        }
+        igEndCombo();
+    }
+    igEndDisabled();
+}
+
 static void overlay_draw_video_controls(Settings* settings, const DeviceCatalog* catalog)
 {
     const CameraEntry* selected_camera = device_catalog_find_camera(catalog, settings->camera_id);
@@ -329,41 +494,7 @@ static void overlay_draw_video_controls(Settings* settings, const DeviceCatalog*
     {
         return;
     }
-    char automatic_label[128];
-    if (selected_camera->preferred_mode_index >= 0)
-    {
-        char description[96];
-        capture_describe_mode(&selected_camera->modes[selected_camera->preferred_mode_index], description, sizeof(description));
-        SDL_snprintf(automatic_label, sizeof(automatic_label), "Auto (%s)", description);
-    }
-    else
-    {
-        SDL_strlcpy(automatic_label, "Auto (no supported mode)", sizeof(automatic_label));
-    }
-    const bool is_automatic = settings->manual_mode.format == SDL_PIXELFORMAT_UNKNOWN;
-    char manual_label[96];
-    capture_describe_mode(&settings->manual_mode, manual_label, sizeof(manual_label));
-    if (igBeginCombo("Mode", is_automatic ? automatic_label : manual_label, 0))
-    {
-        if (igSelectable_Bool(automatic_label, is_automatic, 0, overlay_zero_size))
-        {
-            SDL_zero(settings->manual_mode);
-        }
-        for (int mode_index = 0; mode_index < selected_camera->mode_count; ++mode_index)
-        {
-            const SDL_CameraSpec* mode = &selected_camera->modes[mode_index];
-            char description[96];
-            capture_describe_mode(mode, description, sizeof(description));
-            igPushID_Int(mode_index);
-            const bool is_selected = !is_automatic && SDL_memcmp(mode, &settings->manual_mode, sizeof(*mode)) == 0;
-            if (igSelectable_Bool(description, is_selected, 0, overlay_zero_size))
-            {
-                settings->manual_mode = *mode;
-            }
-            igPopID();
-        }
-        igEndCombo();
-    }
+    overlay_draw_mode_controls(settings, selected_camera);
 }
 
 static void overlay_draw_audio_controls(Settings* settings, const DeviceCatalog* catalog)

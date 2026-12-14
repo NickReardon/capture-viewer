@@ -256,6 +256,37 @@ static void test_audio_queue_policy(void)
     EXPECT_TRUE(audio_decide_queue_action(target - tolerance - 8, target, tolerance) == AUDIO_QUEUE_PAD_THEN_APPEND);
 }
 
+static void test_mode_picker(void)
+{
+    // Sorted best first, as the catalog stores them.
+    SDL_CameraSpec modes[] = {
+        make_spec(SDL_PIXELFORMAT_NV12, 1920, 1080, 60),
+        make_spec(SDL_PIXELFORMAT_MJPG, 1920, 1080, 60),
+        make_spec(SDL_PIXELFORMAT_NV12, 1920, 1080, 30),
+        make_spec(SDL_PIXELFORMAT_NV12, 1280, 720, 60),
+        make_spec(SDL_PIXELFORMAT_MJPG, 1280, 720, 30),
+    };
+    CameraEntry camera;
+    SDL_zero(camera);
+    camera.modes = modes;
+    camera.mode_count = (int)SDL_arraysize(modes);
+
+    // Exact match keeps everything.
+    EXPECT_TRUE(settings_find_mode(&camera, 1920, 1080, &modes[2], SDL_PIXELFORMAT_NV12) == 2);
+    // Format not offered at that rate: the best format at that rate.
+    EXPECT_TRUE(settings_find_mode(&camera, 1280, 720, &modes[4], SDL_PIXELFORMAT_NV12) == 4);
+    // Frame rate not offered at that resolution: the best mode at that resolution.
+    SDL_CameraSpec rate_120 = make_spec(SDL_PIXELFORMAT_NV12, 0, 0, 120);
+    EXPECT_TRUE(settings_find_mode(&camera, 1280, 720, &rate_120, SDL_PIXELFORMAT_NV12) == 3);
+    // 59.94 and 60 are different rates.
+    SDL_CameraSpec rate_5994 = make_spec(SDL_PIXELFORMAT_NV12, 0, 0, 60);
+    rate_5994.framerate_numerator = 60000;
+    rate_5994.framerate_denominator = 1001;
+    EXPECT_TRUE(settings_find_mode(&camera, 1920, 1080, &rate_5994, SDL_PIXELFORMAT_MJPG) == 0);
+    // Resolution not offered.
+    EXPECT_TRUE(settings_find_mode(&camera, 640, 480, NULL, SDL_PIXELFORMAT_UNKNOWN) == -1);
+}
+
 static void test_device_name_matching(void)
 {
     EXPECT_TRUE(device_names_match("Game Capture HD60 X", "Digital Audio Interface (Game Capture HD60 X)"));
@@ -274,6 +305,7 @@ int main(int argc, char* argv[])
     test_color_conversion();
     test_fit_rect();
     test_audio_queue_policy();
+    test_mode_picker();
     test_device_name_matching();
     if (failure_count > 0)
     {

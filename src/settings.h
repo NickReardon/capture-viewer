@@ -63,6 +63,10 @@ bool device_catalog_has_recording_device(const DeviceCatalog* catalog, SDL_Audio
 bool device_catalog_has_playback_device(const DeviceCatalog* catalog, SDL_AudioDeviceID device_id);
 // Recording device whose name contains the camera name or is contained in it, or 0.
 SDL_AudioDeviceID device_catalog_match_recording_device(const DeviceCatalog* catalog, const char* camera_name);
+// Best mode with this resolution, keeping frame_rate and then format when the device offers them.
+// frame_rate NULL or format SDL_PIXELFORMAT_UNKNOWN mean any. Returns -1 when the resolution is not offered.
+int settings_find_mode(const CameraEntry* camera, int width, int height, const SDL_CameraSpec* frame_rate,
+                       SDL_PixelFormat format);
 // Pure name matcher behind device_catalog_match_recording_device, exposed for tests.
 bool device_names_match(const char* camera_name, const char* audio_name);
 
