@@ -13,7 +13,7 @@ The app must choose a mode automatically, then fit the image to a window or disp
 
 **Scope.** The viewer does not control what a device can output, how it compresses, or how it scales internally. Image quality at the source is a property of the device. This decision covers only which of the modes the device advertises the viewer requests, and how the viewer scales what it receives.
 
-**Primary setup.** The source feeds only the capture device, and the viewer is the display the user plays on. Passthrough setups (the device also forwards the signal to a monitor or TV) work, but are not optimized for. In passthrough the source's output mode is negotiated with the passthrough display, not with the viewer, so the frame rate cap below may not match what the source sends.
+**Primary setup.** Windowed desktop gaming: the source feeds only the capture device, and the viewer, usually in a window on the desktop, is the display the user plays on. Passthrough setups (the device also forwards the signal to a monitor or TV) work, but are not optimized for. In passthrough the source's output mode is negotiated with the passthrough display, not with the viewer, so the frame rate cap below may not match what the source sends.
 
 **Mode selection.** The default policy favors a clean image over a large one: an uncompressed 1080p frame looks better than an MJPEG 4K frame of the same source. The mode policy in `src/capture.c` ranks the modes a device offers by these criteria, in priority order:
 
