@@ -217,6 +217,7 @@ typedef struct CommandLineOptions
     ColorMatrix matrix; // UNKNOWN = automatic.
     int audio_delay_ms; // -1 = unset.
     bool hide_overlay;
+    bool undo_range_switch; // Test: undo an automatic switch to full range 1 s after it happens.
     float run_seconds;  // 0 = until closed.
     char screenshot_path[COMMAND_LINE_PATH_CAPACITY];
     float screenshot_after_seconds;

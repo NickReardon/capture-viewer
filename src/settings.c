@@ -366,6 +366,7 @@ const char* const command_line_usage =
     "  --matrix auto|601|709|2020   Color matrix override\n"
     "  --audio-delay <ms>           Audio delay, 0-500\n"
     "  --no-overlay                 Start with the overlay hidden\n"
+    "  --undo-range-switch          Test: undo an automatic switch to full range 1 s after it happens\n"
     "  --run-seconds <s>            Run for <s> seconds after the mode opens, print a summary line, exit\n"
     "  --screenshot <file.png>      Save one frame at source resolution, then exit unless --run-seconds is longer\n"
     "  --screenshot-after <s>       Seconds after the mode opens before the screenshot (default 3)\n"
@@ -560,6 +561,10 @@ bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_
         else if (SDL_strcmp(argument, "--no-overlay") == 0)
         {
             out_options->hide_overlay = true;
+        }
+        else if (SDL_strcmp(argument, "--undo-range-switch") == 0)
+        {
+            out_options->undo_range_switch = true;
         }
         else if (SDL_strcmp(argument, "--device") == 0)
         {

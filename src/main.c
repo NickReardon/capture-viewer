@@ -67,14 +67,15 @@ typedef struct App
     ColorRange last_reported_range;
     ColorMatrix last_reported_matrix;
     int last_frame_height;
-    DeviceQuirks quirks;
     ColorRange quirk_range;   // For the open device and format. UNKNOWN = no entry sets it.
     ColorMatrix quirk_matrix;
-    CaptureRangeDetector range_detector;          // Reset each time a mode opens.
     SDL_CameraID range_switch_undone_id;          // Device whose automatic switch was undone this session.
-    bool range_switched_by_detection;             // Range override is Full because detection set it.
+    DeviceQuirks quirks;
+    CaptureRangeDetector range_detector;          // Reset each time a mode opens.
     Uint64 range_switch_hint_until_ns;            // Hidden-overlay hint shows until then.
     FrameStatistics statistics;
+    bool range_switched_by_detection;             // Range override is Full because detection set it.
+    bool range_switch_hint_logged;
     bool window_needs_redraw;
     bool camera_catalog_dirty;
     bool audio_catalog_dirty;
@@ -321,6 +322,7 @@ static void app_detect_range(App* app, const CaptureFrame* frame)
         app->settings.range_override = COLOR_RANGE_FULL;
         app->range_switched_by_detection = true;
         app->range_switch_hint_until_ns = now_ns + RANGE_SWITCH_HINT_NS;
+        app->range_switch_hint_logged = false;
         LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Range detection switched %s to full range", app->active_mode);
     }
 }
@@ -732,9 +734,14 @@ static bool app_draw(App* app)
     app_resolve_color(app, &range, &matrix);
 
     const RenderOverlay overlay = {app_overlay_prepare, app_overlay_draw};
-    // A command line that hides the overlay keeps the picture clean for scripted screenshots.
+    // Kept out of scripted screenshots so they show only the picture.
     const bool draw_range_hint = !app->settings.overlay_visible && app->range_switched_by_detection &&
-                                 SDL_GetTicksNS() < app->range_switch_hint_until_ns && !app->options->hide_overlay;
+                                 SDL_GetTicksNS() < app->range_switch_hint_until_ns && app->options->screenshot_path[0] == '\0';
+    if (draw_range_hint && !app->range_switch_hint_logged)
+    {
+        app->range_switch_hint_logged = true;
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Range switch hint shown while the overlay is hidden");
+    }
     const bool draw_overlay = app->settings.overlay_visible || draw_range_hint;
     if (draw_range_hint)
     {
@@ -1166,6 +1173,12 @@ static void app_run(App* app)
             app->last_reported_matrix = latest_frame->reported_matrix;
             app->last_frame_height = latest_frame->height;
             app_detect_range(app, latest_frame);
+        }
+        if (app->options->undo_range_switch && app->range_switched_by_detection &&
+            SDL_GetTicksNS() + RANGE_SWITCH_HINT_NS >= app->range_switch_hint_until_ns + SDL_NS_PER_SECOND)
+        {
+            // Same path as the overlay's Undo button.
+            app->settings.range_switch_undone = true;
         }
 
         settings_apply_changes(app);
