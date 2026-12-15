@@ -107,6 +107,12 @@ typedef struct CaptureRangeDetector
 {
     Uint64 first_frame_ns;    // 0 = no frame yet since the last reset.
     int evidence_frame_count; // Frames with clear full-range values.
+    // For the log line that reports the verdict.
+    int sampled_frame_count;
+    int flat_frame_count;
+    int darkest_luma;
+    int brightest_luma;
+    int peak_outside_permille; // Largest share of one frame's samples outside, in tenths of a percent.
     bool is_finished;
     bool suggests_full_range;
 } CaptureRangeDetector;

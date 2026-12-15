@@ -282,23 +282,41 @@ static bool app_has_range_suggestion(const App* app)
 static void app_detect_range(App* app, const CaptureFrame* frame)
 {
     CaptureRangeDetector* detector = &app->range_detector;
-    if (detector->is_finished || app->settings.range_override != COLOR_RANGE_UNKNOWN ||
-        app->settings.camera_id == app->range_suggestion_dismissed_id)
+    if (detector->is_finished)
     {
         return;
     }
     ColorRange range;
     ColorMatrix matrix;
     app_resolve_color(app, &range, &matrix);
-    if (range != COLOR_RANGE_LIMITED)
+    const char* skip_reason = NULL;
+    if (app->settings.range_override != COLOR_RANGE_UNKNOWN)
+    {
+        skip_reason = "Range is set by hand";
+    }
+    else if (app->settings.camera_id == app->range_suggestion_dismissed_id)
+    {
+        skip_reason = "the suggestion was dismissed for this device";
+    }
+    else if (range != COLOR_RANGE_LIMITED)
+    {
+        skip_reason = app->quirk_range != COLOR_RANGE_UNKNOWN ? "the quirks file sets the range"
+                                                              : "the device reports full range";
+    }
+    if (skip_reason != NULL)
     {
         detector->is_finished = true;
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Range detection skipped for %s: %s", app->active_mode, skip_reason);
         return;
+    }
+    if (detector->first_frame_ns == 0)
+    {
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Range detection started for %s: range resolves to limited, sampling for %d s",
+                 app->active_mode, (int)(CAPTURE_RANGE_DETECTION_NS / SDL_NS_PER_SECOND));
     }
     if (capture_range_detector_add_frame(detector, frame, SDL_GetTicksNS()))
     {
-        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Range detection: %s sends values outside 16-235, suggesting full range",
-                 app->active_mode);
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Full range suggestion shown for %s", app->active_mode);
         app->window_needs_redraw = true;
     }
 }
@@ -404,6 +422,12 @@ static void settings_apply_changes(App* app)
 
     if (settings->range_override != previous->range_override || settings->matrix_override != previous->matrix_override)
     {
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Color override: range %s, matrix %s%s", settings_range_token(settings->range_override),
+                 settings_matrix_token(settings->matrix_override),
+                 app->range_detector.suggests_full_range && settings->range_override == COLOR_RANGE_FULL &&
+                         previous->range_override == COLOR_RANGE_UNKNOWN
+                     ? " (full range suggestion accepted)"
+                     : "");
         app->window_needs_redraw = true;
     }
     if (settings->range_suggestion_dismissed)

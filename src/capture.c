@@ -331,6 +331,18 @@ CaptureSample capture_frame_sample(const CaptureFrame* frame, int x, int y)
 void capture_range_detector_reset(CaptureRangeDetector* detector)
 {
     SDL_zerop(detector);
+    detector->darkest_luma = 255;
+}
+
+static void capture_range_detector_log_verdict(const CaptureRangeDetector* detector, const char* verdict)
+{
+    LOG_INFO(LOG_CHANNEL_DIAGNOSTICS,
+             "Range detection %s: %d frames sampled (%d flat), %d of %d evidence frames needed, luma %d-%d, "
+             "peak %d.%d%% of samples at or below %d or at or above %d (evidence needs %d%%)",
+             verdict, detector->sampled_frame_count, detector->flat_frame_count, detector->evidence_frame_count,
+             RANGE_EVIDENCE_FRAMES_NEEDED, detector->sampled_frame_count > 0 ? detector->darkest_luma : 0,
+             detector->brightest_luma, detector->peak_outside_permille / 10, detector->peak_outside_permille % 10,
+             RANGE_FULL_BLACK_MAXIMUM, RANGE_FULL_WHITE_MINIMUM, RANGE_EVIDENCE_SAMPLE_PERCENT);
 }
 
 bool capture_range_detector_add_frame(CaptureRangeDetector* detector, const CaptureFrame* frame, Uint64 now_ns)
@@ -346,8 +358,7 @@ bool capture_range_detector_add_frame(CaptureRangeDetector* detector, const Capt
     if (now_ns - detector->first_frame_ns > CAPTURE_RANGE_DETECTION_NS)
     {
         detector->is_finished = true;
-        LOG_VERBOSE(LOG_CHANNEL_DIAGNOSTICS, "Range detection finished: %d evidence frames, no suggestion",
-                    detector->evidence_frame_count);
+        capture_range_detector_log_verdict(detector, "finished, no suggestion");
         return false;
     }
 
@@ -371,7 +382,16 @@ bool capture_range_detector_add_frame(CaptureRangeDetector* detector, const Capt
         }
     }
     const int sample_count = RANGE_GRID_COLUMNS * RANGE_GRID_ROWS;
-    if (brightest - darkest < RANGE_FLAT_FRAME_SPREAD || outside_count * 100 < sample_count * RANGE_EVIDENCE_SAMPLE_PERCENT)
+    ++detector->sampled_frame_count;
+    detector->darkest_luma = SDL_min(detector->darkest_luma, darkest);
+    detector->brightest_luma = SDL_max(detector->brightest_luma, brightest);
+    if (brightest - darkest < RANGE_FLAT_FRAME_SPREAD)
+    {
+        ++detector->flat_frame_count;
+        return false;
+    }
+    detector->peak_outside_permille = SDL_max(detector->peak_outside_permille, outside_count * 1000 / sample_count);
+    if (outside_count * 100 < sample_count * RANGE_EVIDENCE_SAMPLE_PERCENT)
     {
         return false;
     }
@@ -382,6 +402,7 @@ bool capture_range_detector_add_frame(CaptureRangeDetector* detector, const Capt
     }
     detector->is_finished = true;
     detector->suggests_full_range = true;
+    capture_range_detector_log_verdict(detector, "suggests full range");
     return true;
 }
 
