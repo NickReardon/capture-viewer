@@ -1379,6 +1379,135 @@ void settings_store_save_if_due(SettingsStore* store, const Settings* settings, 
     }
 }
 
+// Device quirks
+
+static bool device_quirks_read_entry(const cJSON* object, int entry_index, DeviceQuirk* out_quirk)
+{
+    SDL_zerop(out_quirk);
+    const cJSON* device = cJSON_GetObjectItemCaseSensitive(object, "device");
+    const cJSON* format = cJSON_GetObjectItemCaseSensitive(object, "format");
+    const cJSON* range = cJSON_GetObjectItemCaseSensitive(object, "range");
+    const cJSON* matrix = cJSON_GetObjectItemCaseSensitive(object, "matrix");
+    if (!cJSON_IsObject(object) || !cJSON_IsString(device) || device->valuestring[0] == '\0')
+    {
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "Quirks entry %d has no device name, ignored", entry_index);
+        return false;
+    }
+    SDL_strlcpy(out_quirk->device_name, device->valuestring, sizeof(out_quirk->device_name));
+    // "auto" is not a quirk, so only limited, full and a named matrix count as set.
+    const bool format_valid = format == NULL || (cJSON_IsString(format) && settings_parse_format(format->valuestring, &out_quirk->format));
+    const bool range_valid = range == NULL || (cJSON_IsString(range) && settings_parse_range_token(range->valuestring, &out_quirk->range) &&
+                                               out_quirk->range != COLOR_RANGE_UNKNOWN);
+    const bool matrix_valid = matrix == NULL || (cJSON_IsString(matrix) && settings_parse_matrix_token(matrix->valuestring, &out_quirk->matrix) &&
+                                                 out_quirk->matrix != COLOR_MATRIX_UNKNOWN);
+    if (!format_valid || !range_valid || !matrix_valid)
+    {
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "Quirks entry %d ('%s') has an unknown format, range or matrix, ignored", entry_index,
+                    out_quirk->device_name);
+        return false;
+    }
+    if (out_quirk->range == COLOR_RANGE_UNKNOWN && out_quirk->matrix == COLOR_MATRIX_UNKNOWN)
+    {
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "Quirks entry %d ('%s') sets nothing, ignored", entry_index, out_quirk->device_name);
+        return false;
+    }
+    return true;
+}
+
+bool device_quirks_parse(DeviceQuirks* quirks, const char* text, size_t length)
+{
+    bool parsed = false;
+    SDL_zerop(quirks);
+    cJSON* root = cJSON_ParseWithLength(text, length);
+    if (root == NULL || !cJSON_IsObject(root))
+    {
+        goto cleanup;
+    }
+    parsed = true;
+    const cJSON* devices = cJSON_GetObjectItemCaseSensitive(root, "devices");
+    if (!cJSON_IsArray(devices))
+    {
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "Quirks file has no 'devices' array");
+        goto cleanup;
+    }
+    const int entry_count = cJSON_GetArraySize(devices);
+    if (entry_count == 0)
+    {
+        goto cleanup;
+    }
+    quirks->entries = (DeviceQuirk*)SDL_calloc((size_t)entry_count, sizeof(DeviceQuirk));
+    if (quirks->entries == NULL)
+    {
+        LOG_ERROR(LOG_CHANNEL_DEVICE, "Out of memory for %d quirks entries", entry_count);
+        goto cleanup;
+    }
+    int entry_index = 0;
+    const cJSON* entry = NULL;
+    cJSON_ArrayForEach(entry, devices)
+    {
+        if (device_quirks_read_entry(entry, entry_index, &quirks->entries[quirks->count]))
+        {
+            ++quirks->count;
+        }
+        ++entry_index;
+    }
+
+cleanup:
+    cJSON_Delete(root);
+    return parsed;
+}
+
+bool device_quirks_load(DeviceQuirks* quirks, const char* path)
+{
+    SDL_zerop(quirks);
+    size_t length = 0;
+    char* text = (char*)SDL_LoadFile(path, &length);
+    if (text == NULL)
+    {
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "No quirks file at %s (%s), using reported device values", path, SDL_GetError());
+        return false;
+    }
+    const bool parsed = device_quirks_parse(quirks, text, length);
+    SDL_free(text);
+    if (!parsed)
+    {
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "Quirks file %s is not a JSON object, ignored", path);
+        return false;
+    }
+    LOG_INFO(LOG_CHANNEL_DEVICE, "Loaded %d quirks entries from %s", quirks->count, path);
+    return true;
+}
+
+void device_quirks_free(DeviceQuirks* quirks)
+{
+    SDL_free(quirks->entries);
+    SDL_zerop(quirks);
+}
+
+void device_quirks_find_color(const DeviceQuirks* quirks, const char* device_name, SDL_PixelFormat format,
+                              ColorRange* out_range, ColorMatrix* out_matrix)
+{
+    *out_range = COLOR_RANGE_UNKNOWN;
+    *out_matrix = COLOR_MATRIX_UNKNOWN;
+    for (int entry_index = 0; entry_index < quirks->count; ++entry_index)
+    {
+        const DeviceQuirk* quirk = &quirks->entries[entry_index];
+        if (!device_name_contains(device_name, quirk->device_name) ||
+            (quirk->format != SDL_PIXELFORMAT_UNKNOWN && quirk->format != format))
+        {
+            continue;
+        }
+        if (*out_range == COLOR_RANGE_UNKNOWN)
+        {
+            *out_range = quirk->range;
+        }
+        if (*out_matrix == COLOR_MATRIX_UNKNOWN)
+        {
+            *out_matrix = quirk->matrix;
+        }
+    }
+}
+
 // Overlay
 
 static const ImVec2_c overlay_zero_size = {0.0f, 0.0f};
@@ -1766,6 +1895,22 @@ static void overlay_draw_color_controls(Settings* settings)
     }
 }
 
+static void overlay_draw_range_suggestion(Settings* settings)
+{
+    const ImVec4_c suggestion_color = {0.45f, 0.8f, 1.0f, 1.0f};
+    igTextColored(suggestion_color, "This device seems to send full range video: its levels go outside 16-235.");
+    igTextColored(suggestion_color, "Full range keeps the shadow and highlight detail that limited range clips.");
+    if (igButton("Use full range", overlay_zero_size))
+    {
+        settings->range_override = COLOR_RANGE_FULL;
+    }
+    igSameLine(0.0f, -1.0f);
+    if (igButton("Dismiss", overlay_zero_size))
+    {
+        settings->range_suggestion_dismissed = true;
+    }
+}
+
 static void overlay_draw_status(const OverlayStatus* status)
 {
     igText("Capture: %s", status->capture_state);
@@ -1803,12 +1948,31 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
         igSeparatorText("Audio");
         overlay_draw_audio_controls(settings, catalog);
         igSeparatorText("Color");
+        if (status->suggests_full_range)
+        {
+            overlay_draw_range_suggestion(settings);
+        }
         overlay_draw_color_controls(settings);
         igSeparatorText("Status");
         overlay_draw_status(status);
         igSeparator();
         igTextDisabled("F1 hide this overlay   F11 or Alt+Enter fullscreen");
         igPopItemWidth();
+    }
+    igEnd();
+}
+
+void settings_draw_range_hint(void)
+{
+    const ImVec2_c position = {12.0f, 12.0f};
+    igSetNextWindowPos(position, ImGuiCond_Always, overlay_zero_size);
+    igSetNextWindowBgAlpha(0.75f);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                   ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing |
+                                   ImGuiWindowFlags_NoSavedSettings;
+    if (igBegin("Range hint", NULL, flags))
+    {
+        igText("Color range suggestion waiting. Press F1 to review it.");
     }
     igEnd();
 }

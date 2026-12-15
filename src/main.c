@@ -67,6 +67,11 @@ typedef struct App
     ColorRange last_reported_range;
     ColorMatrix last_reported_matrix;
     int last_frame_height;
+    DeviceQuirks quirks;
+    ColorRange quirk_range;   // For the open device and format. UNKNOWN = no entry sets it.
+    ColorMatrix quirk_matrix;
+    CaptureRangeDetector range_detector;          // Reset each time a mode opens.
+    SDL_CameraID range_suggestion_dismissed_id;   // Device whose suggestion was dismissed this session.
     FrameStatistics statistics;
     bool window_needs_redraw;
     bool camera_catalog_dirty;
@@ -234,9 +239,13 @@ static void app_select_default_devices(App* app)
 
 static void app_resolve_color(const App* app, ColorRange* out_range, ColorMatrix* out_matrix)
 {
-    // ADR 0008 order: user override, then reported value, then limited range and BT.709 for HD, BT.601 for SD.
-    // Ceiling: no quirks file yet. Upgrade: per-device quirks entries between override and reported value.
+    // ADR 0008 order: user override, then quirks entry, then reported value, then limited range and
+    // BT.709 for HD, BT.601 for SD.
     ColorRange range = app->settings.range_override;
+    if (range == COLOR_RANGE_UNKNOWN)
+    {
+        range = app->quirk_range;
+    }
     if (range == COLOR_RANGE_UNKNOWN)
     {
         range = app->last_reported_range;
@@ -248,6 +257,10 @@ static void app_resolve_color(const App* app, ColorRange* out_range, ColorMatrix
     ColorMatrix matrix = app->settings.matrix_override;
     if (matrix == COLOR_MATRIX_UNKNOWN)
     {
+        matrix = app->quirk_matrix;
+    }
+    if (matrix == COLOR_MATRIX_UNKNOWN)
+    {
         matrix = app->last_reported_matrix;
     }
     if (matrix == COLOR_MATRIX_UNKNOWN)
@@ -256,6 +269,51 @@ static void app_resolve_color(const App* app, ColorRange* out_range, ColorMatrix
     }
     *out_range = range;
     *out_matrix = matrix;
+}
+
+static bool app_has_range_suggestion(const App* app)
+{
+    return app->range_detector.suggests_full_range && app->settings.range_override == COLOR_RANGE_UNKNOWN &&
+           app->settings.camera_id != app->range_suggestion_dismissed_id;
+}
+
+// Automatic range detection (ADR 0008). Runs only while Range is Auto and resolves to limited, and stops
+// for a device once the user sets an override or dismisses the suggestion.
+static void app_detect_range(App* app, const CaptureFrame* frame)
+{
+    CaptureRangeDetector* detector = &app->range_detector;
+    if (detector->is_finished || app->settings.range_override != COLOR_RANGE_UNKNOWN ||
+        app->settings.camera_id == app->range_suggestion_dismissed_id)
+    {
+        return;
+    }
+    ColorRange range;
+    ColorMatrix matrix;
+    app_resolve_color(app, &range, &matrix);
+    if (range != COLOR_RANGE_LIMITED)
+    {
+        detector->is_finished = true;
+        return;
+    }
+    if (capture_range_detector_add_frame(detector, frame, SDL_GetTicksNS()))
+    {
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Range detection: %s sends values outside 16-235, suggesting full range",
+                 app->active_mode);
+        app->window_needs_redraw = true;
+    }
+}
+
+static void app_load_quirks(App* app)
+{
+    const char* folder = SDL_GetBasePath();
+    if (folder == NULL)
+    {
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "No executable folder (%s), quirks file not read", SDL_GetError());
+        return;
+    }
+    char path[SETTINGS_PATH_CAPACITY];
+    SDL_snprintf(path, sizeof(path), "%s%s", folder, DEVICE_QUIRKS_FILE_NAME);
+    device_quirks_load(&app->quirks, path);
 }
 
 // Settings diff (ADR 0005). Every side effect of a settings change happens here.
@@ -348,11 +406,36 @@ static void settings_apply_changes(App* app)
     {
         app->window_needs_redraw = true;
     }
+    if (settings->range_suggestion_dismissed)
+    {
+        settings->range_suggestion_dismissed = false;
+        app->range_suggestion_dismissed_id = settings->camera_id;
+        app->window_needs_redraw = true;
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Full range suggestion dismissed for this session");
+    }
 
     app->settings_previous = *settings;
 }
 
 // Events
+
+static void app_on_mode_opened(App* app)
+{
+    const CameraEntry* camera = device_catalog_find_camera(&app->catalog, app->settings.camera_id);
+    app->quirk_range = COLOR_RANGE_UNKNOWN;
+    app->quirk_matrix = COLOR_MATRIX_UNKNOWN;
+    if (camera != NULL)
+    {
+        device_quirks_find_color(&app->quirks, camera->name, app->requested_spec.format, &app->quirk_range,
+                                 &app->quirk_matrix);
+    }
+    if (app->quirk_range != COLOR_RANGE_UNKNOWN || app->quirk_matrix != COLOR_MATRIX_UNKNOWN)
+    {
+        LOG_INFO(LOG_CHANNEL_DEVICE, "Quirks for %s: range %s, matrix %s", app->active_mode,
+                 settings_range_token(app->quirk_range), settings_matrix_token(app->quirk_matrix));
+    }
+    capture_range_detector_reset(&app->range_detector);
+}
 
 static void app_handle_capture_event(App* app, Sint32 code)
 {
@@ -366,6 +449,7 @@ static void app_handle_capture_event(App* app, Sint32 code)
         capture_describe_mode(&app->requested_spec, app->active_mode, sizeof(app->active_mode));
         LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Mode running: %s", app->active_mode);
         app->capture_opened_ns = SDL_GetTicksNS();
+        app_on_mode_opened(app);
         break;
     case CAPTURE_EVENT_OPEN_FAILED:
         app->capture_state = "Open failed, see log";
@@ -614,8 +698,18 @@ static bool app_draw(App* app)
     app_resolve_color(app, &range, &matrix);
 
     const RenderOverlay overlay = {app_overlay_prepare, app_overlay_draw};
-    const bool draw_overlay = app->settings.overlay_visible;
-    if (draw_overlay)
+    const bool has_range_suggestion = app_has_range_suggestion(app);
+    // A command line that hides the overlay keeps the picture clean for scripted screenshots.
+    const bool draw_range_hint = !app->settings.overlay_visible && has_range_suggestion && !app->options->hide_overlay;
+    const bool draw_overlay = app->settings.overlay_visible || draw_range_hint;
+    if (draw_range_hint)
+    {
+        ui_backend_new_frame();
+        igNewFrame();
+        settings_draw_range_hint();
+        igRender();
+    }
+    else if (draw_overlay)
     {
         OverlayStatus status;
         SDL_zero(status);
@@ -633,6 +727,7 @@ static bool app_draw(App* app)
         status.audio_state = audio_is_open(&app->audio) ? "Playing" : "Off (no input selected or open failed)";
         status.effective_range = range;
         status.effective_matrix = matrix;
+        status.suggests_full_range = has_range_suggestion;
 
         ui_backend_new_frame();
         igNewFrame();
@@ -690,6 +785,7 @@ static void app_shutdown(App* app)
         settings_store_save(&app->store, &app->settings);
     }
     settings_store_free(&app->store);
+    device_quirks_free(&app->quirks);
     audio_close(&app->audio);
     capture_stop(&app->capture);
     // After audio_close and capture_stop, so neither thread still uses its audio stream.
@@ -747,6 +843,7 @@ static bool app_init(App* app)
         goto failed;
     }
 
+    app_load_quirks(app);
     settings_set_defaults(&app->settings);
     if (!app->persistence_enabled)
     {
@@ -1034,6 +1131,7 @@ static void app_run(App* app)
             app->last_reported_range = latest_frame->reported_range;
             app->last_reported_matrix = latest_frame->reported_matrix;
             app->last_frame_height = latest_frame->height;
+            app_detect_range(app, latest_frame);
         }
 
         settings_apply_changes(app);

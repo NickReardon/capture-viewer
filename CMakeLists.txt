@@ -128,6 +128,13 @@ if(WIN32)
     # MiniDumpWriteDump for the crash dump in diagnostics.c. Part of Windows, not a third-party dependency.
     target_link_libraries(capture_viewer PRIVATE dbghelp)
 endif()
+# The quirks file (ADR 0008) is read from the executable's folder. A target built after the app rather
+# than a post-build step, so an edit to the file alone is copied on the next build.
+add_custom_target(capture_viewer_quirks ALL
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/quirks.json $<TARGET_FILE_DIR:capture_viewer>
+    VERBATIM
+)
+add_dependencies(capture_viewer_quirks capture_viewer)
 # A console window in debug builds shows the log. Release builds are a plain windowed app.
 set_target_properties(capture_viewer PROPERTIES WIN32_EXECUTABLE $<CONFIG:Release,MinSizeRel>)
 
@@ -137,7 +144,8 @@ include(CTest)
 if(BUILD_TESTING)
     add_executable(capture_viewer_tests tests/test_core.c src/settings.c)
     target_link_libraries(capture_viewer_tests PRIVATE capture_viewer_core cimgui cjson capture_viewer_options)
-    target_compile_definitions(capture_viewer_tests PRIVATE CAPTURE_VIEWER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+    target_compile_definitions(capture_viewer_tests PRIVATE CAPTURE_VIEWER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data"
+        CAPTURE_VIEWER_QUIRKS_FILE="${CMAKE_CURRENT_SOURCE_DIR}/data/quirks.json")
     add_test(NAME capture_viewer_tests COMMAND capture_viewer_tests)
 
     # The whole app on a replay file: capture thread, upload, render, present and replay audio through
