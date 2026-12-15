@@ -139,16 +139,20 @@ if(BUILD_TESTING)
 
     # The whole app on a replay file: capture thread, upload, render, present and replay audio through
     # the dummy audio driver. Skipped on machines where SDL finds no GPU device.
-    # Under ThreadSanitizer the run is longer, for more thread interleavings and because the frames
-    # skipped while the GPU warms up are a fixed count that a 3 s allowance does not cover at TSan speed.
-    # Any TSan report makes the app exit non-zero, which fails the test.
+    # Sanitizer builds run longer, for more thread interleavings and because the frames skipped while
+    # the GPU warms up are a fixed count that a 3 s allowance does not cover at sanitizer speed on a
+    # software Vulkan driver. Any sanitizer report makes the app exit non-zero, which fails the test.
     set(replay_run_seconds 3)
     set(replay_run_environment SDL_AUDIO_DRIVER=dummy)
     if(NOT WIN32)
-        # Runs without a display server. SDL's offscreen driver still presents through Vulkan.
-        list(APPEND replay_run_environment SDL_VIDEO_DRIVER=offscreen)
+        # Runs without a display server. SDL's offscreen driver still presents through Vulkan. The
+        # Vulkan loader keeps the driver loaded at exit so leak reports name its module.
+        list(APPEND replay_run_environment SDL_VIDEO_DRIVER=offscreen VK_LOADER_DISABLE_DYNAMIC_LIBRARY_UNLOADING=1)
     endif()
-    if(CAPTURE_VIEWER_SANITIZER STREQUAL "thread")
+    if(CAPTURE_VIEWER_SANITIZER STREQUAL "address")
+        set(replay_run_seconds 10)
+        list(APPEND replay_run_environment "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan_suppressions.txt")
+    elseif(CAPTURE_VIEWER_SANITIZER STREQUAL "thread")
         set(replay_run_seconds 10)
         list(APPEND replay_run_environment "TSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/tsan_suppressions.txt")
     endif()
