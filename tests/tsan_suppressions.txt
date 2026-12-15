@@ -6,3 +6,9 @@
 # Ceiling: hides real races inside lavapipe too, and only matches while Mesa ships lavapipe under this
 # library name. Upgrade: run the full-app test on a GPU runner, or on a TSan-built Mesa, and drop this.
 race:libvulkan_lvp.so
+
+# llvmpipe worker threads (created by lavapipe) JIT-compile shaders through Mesa's LLVM, which is not
+# built with TSan either. Seen on CI 2026-12-15 (libLLVM.so.22.1, PR 34): two llvmpipe threads racing in
+# llvm::StringMapImpl::LookupBucketFor under MCJIT, each holding its own JIT mutex. No app frames.
+# Same ceiling and upgrade as above.
+race:libLLVM.so

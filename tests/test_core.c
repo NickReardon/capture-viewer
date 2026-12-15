@@ -920,6 +920,151 @@ static void test_replay_playback(void)
     EXPECT_TRUE(lost.last_sequence == 15 && lost.saw_device_lost);
 }
 
+static void test_frame_sample(void)
+{
+    CaptureFrame frame;
+    SDL_zero(frame);
+    // 4x2 luma with 2x1 chroma (4:2:0 of a 4x2 frame).
+    EXPECT_TRUE(capture_frame_reserve(&frame, 4, 2, 2, 1));
+    for (int index = 0; index < 8; ++index)
+    {
+        frame.luma_plane[index] = (Uint8)(10 + index);
+    }
+    const Uint8 chroma[4] = {100, 200, 101, 201};
+    SDL_memcpy(frame.chroma_plane, chroma, sizeof(chroma));
+
+    CaptureSample sample = capture_frame_sample(&frame, 3, 1);
+    EXPECT_TRUE(sample.luma == 17 && sample.blue_difference == 101 && sample.red_difference == 201);
+    sample = capture_frame_sample(&frame, 1, 0);
+    EXPECT_TRUE(sample.luma == 11 && sample.blue_difference == 100 && sample.red_difference == 200);
+    // Clamped to the frame.
+    sample = capture_frame_sample(&frame, -5, 99);
+    EXPECT_TRUE(sample.luma == 14 && sample.blue_difference == 100);
+
+    SDL_free(frame.luma_plane);
+    SDL_free(frame.chroma_plane);
+}
+
+// Fills luma with a left-to-right ramp from low to high.
+static void fill_luma_ramp(CaptureFrame* frame, int low, int high)
+{
+    for (int row = 0; row < frame->height; ++row)
+    {
+        for (int column = 0; column < frame->width; ++column)
+        {
+            frame->luma_plane[row * frame->width + column] = (Uint8)(low + (high - low) * column / (frame->width - 1));
+        }
+    }
+}
+
+static int feed_detector(CaptureRangeDetector* detector, const CaptureFrame* frame, int frame_count, Uint64* now_ns)
+{
+    int found_count = 0;
+    for (int index = 0; index < frame_count; ++index)
+    {
+        *now_ns += SDL_NS_PER_SECOND / 60;
+        found_count += capture_range_detector_add_frame(detector, frame, *now_ns) ? 1 : 0;
+    }
+    return found_count;
+}
+
+static void test_range_detection(void)
+{
+    CaptureFrame frame;
+    SDL_zero(frame);
+    EXPECT_TRUE(capture_frame_reserve(&frame, 64, 36, 32, 36));
+    SDL_memset(frame.chroma_plane, 128, (size_t)frame.chroma_width * (size_t)frame.chroma_height * 2);
+    CaptureRangeDetector detector;
+    Uint64 now_ns = SDL_NS_PER_SECOND;
+
+    // Limited range content is never full range, even at its extremes.
+    capture_range_detector_reset(&detector);
+    fill_luma_ramp(&frame, 16, 235);
+    EXPECT_TRUE(feed_detector(&detector, &frame, 400, &now_ns) == 0);
+    EXPECT_TRUE(detector.is_finished && !detector.found_full_range);
+
+    // Full range content is found once, after enough evidence frames.
+    capture_range_detector_reset(&detector);
+    fill_luma_ramp(&frame, 0, 255);
+    EXPECT_TRUE(feed_detector(&detector, &frame, 9, &now_ns) == 0);
+    EXPECT_TRUE(feed_detector(&detector, &frame, 50, &now_ns) == 1);
+    EXPECT_TRUE(detector.is_finished && detector.found_full_range);
+
+    // Mostly mid-tone content with a few true black pixels, as measured on the ShadowCast: 0.6% of
+    // samples at 0 is evidence, 0.26% is not.
+    capture_range_detector_reset(&detector);
+    fill_luma_ramp(&frame, 40, 200);
+    for (int index = 0; index < 6; ++index)
+    {
+        frame.luma_plane[(size_t)index * 101] = 0;
+    }
+    EXPECT_TRUE(feed_detector(&detector, &frame, 400, &now_ns) == 0);
+    capture_range_detector_reset(&detector);
+    for (int index = 0; index < 14; ++index)
+    {
+        frame.luma_plane[(size_t)index * 101] = 0;
+    }
+    EXPECT_TRUE(feed_detector(&detector, &frame, 50, &now_ns) == 1);
+
+    // A flat black frame, such as a no-signal screen, is not evidence.
+    capture_range_detector_reset(&detector);
+    SDL_memset(frame.luma_plane, 0, (size_t)frame.width * (size_t)frame.height);
+    EXPECT_TRUE(feed_detector(&detector, &frame, 100, &now_ns) == 0);
+    EXPECT_TRUE(!detector.found_full_range);
+
+    // Evidence after the detection window is ignored.
+    capture_range_detector_reset(&detector);
+    fill_luma_ramp(&frame, 16, 235);
+    feed_detector(&detector, &frame, 1, &now_ns);
+    now_ns += CAPTURE_RANGE_DETECTION_NS + 1;
+    fill_luma_ramp(&frame, 0, 255);
+    EXPECT_TRUE(feed_detector(&detector, &frame, 50, &now_ns) == 0);
+
+    SDL_free(frame.luma_plane);
+    SDL_free(frame.chroma_plane);
+}
+
+static void test_device_quirks(void)
+{
+    const char text[] =
+        "{\"version\": 1, \"devices\": ["
+        "{\"device\": \"ShadowCast\", \"format\": \"YUY2\", \"range\": \"full\"},"
+        "{\"device\": \"Card\", \"matrix\": \"709\"},"
+        "{\"device\": \"Card\", \"range\": \"limited\", \"matrix\": \"601\"},"
+        "{\"device\": \"\", \"range\": \"full\"},"
+        "{\"device\": \"Bad\", \"range\": \"sideways\"},"
+        "{\"device\": \"Nothing\"},"
+        "{\"device\": \"Auto\", \"range\": \"auto\"}"
+        "]}";
+    DeviceQuirks quirks;
+    EXPECT_TRUE(device_quirks_parse(&quirks, text, sizeof(text) - 1));
+    EXPECT_TRUE(quirks.count == 3);
+
+    ColorRange range;
+    ColorMatrix matrix;
+    device_quirks_find_color(&quirks, "Genki SHADOWCAST", SDL_PIXELFORMAT_YUY2, &range, &matrix);
+    EXPECT_TRUE(range == COLOR_RANGE_FULL && matrix == COLOR_MATRIX_UNKNOWN);
+    device_quirks_find_color(&quirks, "Genki ShadowCast", SDL_PIXELFORMAT_MJPG, &range, &matrix);
+    EXPECT_TRUE(range == COLOR_RANGE_UNKNOWN && matrix == COLOR_MATRIX_UNKNOWN);
+    // Range and matrix resolve separately, first entry that sets each one wins.
+    device_quirks_find_color(&quirks, "Capture Card", SDL_PIXELFORMAT_NV12, &range, &matrix);
+    EXPECT_TRUE(range == COLOR_RANGE_LIMITED && matrix == COLOR_MATRIX_BT709);
+    device_quirks_free(&quirks);
+    EXPECT_TRUE(quirks.entries == NULL && quirks.count == 0);
+
+    EXPECT_TRUE(!device_quirks_parse(&quirks, "[1, 2]", 6));
+    EXPECT_TRUE(quirks.count == 0);
+    EXPECT_TRUE(device_quirks_parse(&quirks, "{}", 2) && quirks.count == 0);
+
+    // The shipped file parses and keeps every entry.
+    EXPECT_TRUE(device_quirks_load(&quirks, CAPTURE_VIEWER_QUIRKS_FILE));
+    EXPECT_TRUE(quirks.count >= 1);
+    device_quirks_find_color(&quirks, "ShadowCast", SDL_PIXELFORMAT_YUY2, &range, &matrix);
+    EXPECT_TRUE(range == COLOR_RANGE_FULL);
+    device_quirks_free(&quirks);
+    EXPECT_TRUE(!device_quirks_load(&quirks, "does_not_exist_quirks.json"));
+}
+
 int main(int argc, char* argv[])
 {
     (void)argc;
@@ -927,6 +1072,8 @@ int main(int argc, char* argv[])
     test_mode_policy();
     test_frame_pool();
     test_pixel_conversion();
+    test_frame_sample();
+    test_range_detection();
     test_color_conversion();
     test_fit_rect();
     test_audio_queue_policy();
@@ -936,6 +1083,7 @@ int main(int argc, char* argv[])
     test_settings_round_trip();
     test_settings_corrupt_and_interrupted_files();
     test_settings_profiles();
+    test_device_quirks();
     test_replay_still();
     test_replay_timing_helpers();
     test_replay_avi_load();

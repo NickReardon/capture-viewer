@@ -40,6 +40,8 @@ typedef struct Settings
     int active_profile_index;                 // -1 = none. Index into SettingsStore.profiles.
     char profile_name[PROFILE_NAME_CAPACITY]; // Active profile's name, renamed in place.
     ProfileRequest profile_request;
+    // One-shot from the overlay: the user undid the automatic switch to full range (ADR 0008).
+    bool range_switch_undone;
 } Settings;
 
 void settings_set_defaults(Settings* settings);
@@ -155,6 +157,41 @@ int settings_store_pick_profile(const SettingsStore* store, const char* device_n
 void settings_store_apply_changes(SettingsStore* store, Settings* settings, const Settings* previous,
                                   const DeviceCatalog* catalog, bool record_device_names, Uint64 now_ns);
 
+// Device quirks (ADR 0007, ADR 0008)
+//
+// A read-only JSON file shipped beside the executable, for devices that misreport their output. Its
+// values sit between the user's override and what the device reports. Each entry matches a video
+// device name and optionally one capture format, and sets any of its values. Range and matrix are
+// resolved separately: the first matching entry that sets a value wins.
+// Ceiling: matched by device name, so two models with the same name cannot be told apart. Upgrade: USB
+// vendor and product IDs, if SDL exposes them.
+
+#define DEVICE_QUIRKS_FILE_NAME "quirks.json"
+
+typedef struct DeviceQuirk
+{
+    char device_name[DEVICE_NAME_CAPACITY]; // Case-insensitive part of the video device name.
+    SDL_PixelFormat format;                 // SDL_PIXELFORMAT_UNKNOWN = every format.
+    ColorRange range;                       // UNKNOWN = not set by this entry.
+    ColorMatrix matrix;                     // UNKNOWN = not set by this entry.
+} DeviceQuirk;
+
+typedef struct DeviceQuirks
+{
+    DeviceQuirk* entries;
+    int count;
+} DeviceQuirks;
+
+// Reads the file. A missing or invalid file logs and leaves no entries. Returns true when it was read.
+bool device_quirks_load(DeviceQuirks* quirks, const char* path);
+// Parses file contents. Invalid entries are skipped with a warning. Returns false when the text is not
+// a JSON object. Exposed for tests.
+bool device_quirks_parse(DeviceQuirks* quirks, const char* text, size_t length);
+void device_quirks_free(DeviceQuirks* quirks);
+// Leaves a value UNKNOWN when no entry for this device and format sets it.
+void device_quirks_find_color(const DeviceQuirks* quirks, const char* device_name, SDL_PixelFormat format,
+                              ColorRange* out_range, ColorMatrix* out_matrix);
+
 // Command line for scripted testing. Options preset Settings before the first frame, so they go
 // through settings_apply_changes like any overlay change (ADR 0005).
 
@@ -180,6 +217,7 @@ typedef struct CommandLineOptions
     ColorMatrix matrix; // UNKNOWN = automatic.
     int audio_delay_ms; // -1 = unset.
     bool hide_overlay;
+    bool undo_range_switch; // Test: undo an automatic switch to full range 1 s after it happens.
     float run_seconds;  // 0 = until closed.
     char screenshot_path[COMMAND_LINE_PATH_CAPACITY];
     float screenshot_after_seconds;
@@ -216,8 +254,12 @@ typedef struct OverlayStatus
     const char* audio_state;
     ColorRange effective_range;
     ColorMatrix effective_matrix;
+    bool range_switched_by_detection; // Range detection set Range to Full (ADR 0008). Offers Undo.
 } OverlayStatus;
 
 // store is NULL when persistence is off for this launch.
 void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
                            const OverlayStatus* status);
+// Shown for a few seconds after range detection switches to full range while the overlay is hidden.
+// Takes no input.
+void settings_draw_range_hint(void);
