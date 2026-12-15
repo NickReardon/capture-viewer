@@ -98,6 +98,12 @@ jobs:
       # SDL3 and FFmpeg ports may need Linux system packages (X11 and Wayland headers, nasm
       # and similar). Adding them is a governance change, raised from task 1.1 as an issue.
 
+      # The full-app replay test needs a Vulkan device and skips itself without one. lavapipe is
+      # Mesa's software Vulkan driver, so the test runs on GPU-less runners under ASan and TSan (#17).
+      - name: Install lavapipe (software Vulkan)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+
       - name: Configure
         run: cmake --preset ${{ matrix.preset }}
 
