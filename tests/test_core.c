@@ -959,13 +959,13 @@ static void fill_luma_ramp(CaptureFrame* frame, int low, int high)
 
 static int feed_detector(CaptureRangeDetector* detector, const CaptureFrame* frame, int frame_count, Uint64* now_ns)
 {
-    int suggestion_count = 0;
+    int found_count = 0;
     for (int index = 0; index < frame_count; ++index)
     {
         *now_ns += SDL_NS_PER_SECOND / 60;
-        suggestion_count += capture_range_detector_add_frame(detector, frame, *now_ns) ? 1 : 0;
+        found_count += capture_range_detector_add_frame(detector, frame, *now_ns) ? 1 : 0;
     }
-    return suggestion_count;
+    return found_count;
 }
 
 static void test_range_detection(void)
@@ -977,24 +977,24 @@ static void test_range_detection(void)
     CaptureRangeDetector detector;
     Uint64 now_ns = SDL_NS_PER_SECOND;
 
-    // Limited range content never suggests, even at its extremes.
+    // Limited range content is never full range, even at its extremes.
     capture_range_detector_reset(&detector);
     fill_luma_ramp(&frame, 16, 235);
     EXPECT_TRUE(feed_detector(&detector, &frame, 400, &now_ns) == 0);
-    EXPECT_TRUE(detector.is_finished && !detector.suggests_full_range);
+    EXPECT_TRUE(detector.is_finished && !detector.found_full_range);
 
-    // Full range content suggests once, after enough evidence frames.
+    // Full range content is found once, after enough evidence frames.
     capture_range_detector_reset(&detector);
     fill_luma_ramp(&frame, 0, 255);
     EXPECT_TRUE(feed_detector(&detector, &frame, 9, &now_ns) == 0);
     EXPECT_TRUE(feed_detector(&detector, &frame, 50, &now_ns) == 1);
-    EXPECT_TRUE(detector.is_finished && detector.suggests_full_range);
+    EXPECT_TRUE(detector.is_finished && detector.found_full_range);
 
     // A flat black frame, such as a no-signal screen, is not evidence.
     capture_range_detector_reset(&detector);
     SDL_memset(frame.luma_plane, 0, (size_t)frame.width * (size_t)frame.height);
     EXPECT_TRUE(feed_detector(&detector, &frame, 100, &now_ns) == 0);
-    EXPECT_TRUE(!detector.suggests_full_range);
+    EXPECT_TRUE(!detector.found_full_range);
 
     // Evidence after the detection window is ignored.
     capture_range_detector_reset(&detector);

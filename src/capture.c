@@ -316,7 +316,7 @@ CaptureSample capture_frame_sample(const CaptureFrame* frame, int x, int y)
 
 // A 32x18 grid is 576 reads per frame, negligible next to the frame's upload.
 // Ceiling: only the first 5 s after a mode opens are sampled, so a source that shows no deep black or
-// bright white in that window gets no suggestion. Upgrade: rerun on scene changes, or a longer window.
+// bright white in that window is not switched. Upgrade: rerun on scene changes, or a longer window.
 #define RANGE_GRID_COLUMNS 32
 #define RANGE_GRID_ROWS 18
 // Clearly outside limited range: 8 levels past 16 and 235, beyond codec noise around limited black and white.
@@ -358,7 +358,7 @@ bool capture_range_detector_add_frame(CaptureRangeDetector* detector, const Capt
     if (now_ns - detector->first_frame_ns > CAPTURE_RANGE_DETECTION_NS)
     {
         detector->is_finished = true;
-        capture_range_detector_log_verdict(detector, "finished, no suggestion");
+        capture_range_detector_log_verdict(detector, "finished, range stays limited");
         return false;
     }
 
@@ -401,8 +401,8 @@ bool capture_range_detector_add_frame(CaptureRangeDetector* detector, const Capt
         return false;
     }
     detector->is_finished = true;
-    detector->suggests_full_range = true;
-    capture_range_detector_log_verdict(detector, "suggests full range");
+    detector->found_full_range = true;
+    capture_range_detector_log_verdict(detector, "found full range");
     return true;
 }
 

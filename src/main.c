@@ -71,7 +71,9 @@ typedef struct App
     ColorRange quirk_range;   // For the open device and format. UNKNOWN = no entry sets it.
     ColorMatrix quirk_matrix;
     CaptureRangeDetector range_detector;          // Reset each time a mode opens.
-    SDL_CameraID range_suggestion_dismissed_id;   // Device whose suggestion was dismissed this session.
+    SDL_CameraID range_switch_undone_id;          // Device whose automatic switch was undone this session.
+    bool range_switched_by_detection;             // Range override is Full because detection set it.
+    Uint64 range_switch_hint_until_ns;            // Hidden-overlay hint shows until then.
     FrameStatistics statistics;
     bool window_needs_redraw;
     bool camera_catalog_dirty;
@@ -271,14 +273,12 @@ static void app_resolve_color(const App* app, ColorRange* out_range, ColorMatrix
     *out_matrix = matrix;
 }
 
-static bool app_has_range_suggestion(const App* app)
-{
-    return app->range_detector.suggests_full_range && app->settings.range_override == COLOR_RANGE_UNKNOWN &&
-           app->settings.camera_id != app->range_suggestion_dismissed_id;
-}
+// How long the hidden-overlay hint stays up after an automatic switch.
+#define RANGE_SWITCH_HINT_NS (10 * SDL_NS_PER_SECOND)
 
-// Automatic range detection (ADR 0008). Runs only while Range is Auto and resolves to limited, and stops
-// for a device once the user sets an override or dismisses the suggestion.
+// Automatic range detection (ADR 0008). Runs only while Range is Auto and resolves to limited. When it
+// finds full range values it sets the Range override to Full, which the profile keeps, so detection
+// stops for that device. Undo returns Range to Auto and stops detection for the device this session.
 static void app_detect_range(App* app, const CaptureFrame* frame)
 {
     CaptureRangeDetector* detector = &app->range_detector;
@@ -294,9 +294,9 @@ static void app_detect_range(App* app, const CaptureFrame* frame)
     {
         skip_reason = "Range is set by hand";
     }
-    else if (app->settings.camera_id == app->range_suggestion_dismissed_id)
+    else if (app->settings.camera_id == app->range_switch_undone_id)
     {
-        skip_reason = "the suggestion was dismissed for this device";
+        skip_reason = "the automatic switch was undone for this device";
     }
     else if (range != COLOR_RANGE_LIMITED)
     {
@@ -314,10 +314,14 @@ static void app_detect_range(App* app, const CaptureFrame* frame)
         LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Range detection started for %s: range resolves to limited, sampling for %d s",
                  app->active_mode, (int)(CAPTURE_RANGE_DETECTION_NS / SDL_NS_PER_SECOND));
     }
-    if (capture_range_detector_add_frame(detector, frame, SDL_GetTicksNS()))
+    const Uint64 now_ns = SDL_GetTicksNS();
+    if (capture_range_detector_add_frame(detector, frame, now_ns))
     {
-        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Full range suggestion shown for %s", app->active_mode);
-        app->window_needs_redraw = true;
+        // Goes through settings_apply_changes like an overlay edit, so the profile records it.
+        app->settings.range_override = COLOR_RANGE_FULL;
+        app->range_switched_by_detection = true;
+        app->range_switch_hint_until_ns = now_ns + RANGE_SWITCH_HINT_NS;
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Range detection switched %s to full range", app->active_mode);
     }
 }
 
@@ -340,6 +344,16 @@ static void settings_apply_changes(App* app)
 {
     Settings* settings = &app->settings;
     const Settings* previous = &app->settings_previous;
+
+    // Before the profile diff, so the profile records Range going back to Auto.
+    if (settings->range_switch_undone)
+    {
+        settings->range_switch_undone = false;
+        settings->range_override = COLOR_RANGE_UNKNOWN;
+        app->range_switched_by_detection = false;
+        app->range_switch_undone_id = settings->camera_id;
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Automatic switch to full range undone, detection off for this device this session");
+    }
 
     // Profiles first: a device switch or profile pick fills the per-device fields that the rest reads.
     if (app->store.path[0] != '\0')
@@ -422,20 +436,16 @@ static void settings_apply_changes(App* app)
 
     if (settings->range_override != previous->range_override || settings->matrix_override != previous->matrix_override)
     {
+        // Any other change to Range, or a device switch that loads a profile, ends the Undo offer.
+        if (settings->range_override != COLOR_RANGE_FULL || previous->range_override != COLOR_RANGE_UNKNOWN ||
+            settings->camera_id != previous->camera_id)
+        {
+            app->range_switched_by_detection = false;
+        }
         LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Color override: range %s, matrix %s%s", settings_range_token(settings->range_override),
                  settings_matrix_token(settings->matrix_override),
-                 app->range_detector.suggests_full_range && settings->range_override == COLOR_RANGE_FULL &&
-                         previous->range_override == COLOR_RANGE_UNKNOWN
-                     ? " (full range suggestion accepted)"
-                     : "");
+                 app->range_switched_by_detection ? " (set by range detection)" : "");
         app->window_needs_redraw = true;
-    }
-    if (settings->range_suggestion_dismissed)
-    {
-        settings->range_suggestion_dismissed = false;
-        app->range_suggestion_dismissed_id = settings->camera_id;
-        app->window_needs_redraw = true;
-        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Full range suggestion dismissed for this session");
     }
 
     app->settings_previous = *settings;
@@ -722,9 +732,9 @@ static bool app_draw(App* app)
     app_resolve_color(app, &range, &matrix);
 
     const RenderOverlay overlay = {app_overlay_prepare, app_overlay_draw};
-    const bool has_range_suggestion = app_has_range_suggestion(app);
     // A command line that hides the overlay keeps the picture clean for scripted screenshots.
-    const bool draw_range_hint = !app->settings.overlay_visible && has_range_suggestion && !app->options->hide_overlay;
+    const bool draw_range_hint = !app->settings.overlay_visible && app->range_switched_by_detection &&
+                                 SDL_GetTicksNS() < app->range_switch_hint_until_ns && !app->options->hide_overlay;
     const bool draw_overlay = app->settings.overlay_visible || draw_range_hint;
     if (draw_range_hint)
     {
@@ -751,7 +761,7 @@ static bool app_draw(App* app)
         status.audio_state = audio_is_open(&app->audio) ? "Playing" : "Off (no input selected or open failed)";
         status.effective_range = range;
         status.effective_matrix = matrix;
-        status.suggests_full_range = has_range_suggestion;
+        status.range_switched_by_detection = app->range_switched_by_detection;
 
         ui_backend_new_frame();
         igNewFrame();

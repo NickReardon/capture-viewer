@@ -101,8 +101,8 @@ typedef struct CaptureSample
 CaptureSample capture_frame_sample(const CaptureFrame* frame, int x, int y);
 
 // Automatic range detection (ADR 0008). Fed the main thread's frames for a few seconds after a mode
-// opens, it sets suggests_full_range when sampled luma clearly leaves 16-235. It never changes the
-// range itself.
+// opens, it sets found_full_range when sampled luma clearly leaves 16-235. The caller decides what to
+// do with that.
 typedef struct CaptureRangeDetector
 {
     Uint64 first_frame_ns;    // 0 = no frame yet since the last reset.
@@ -114,13 +114,13 @@ typedef struct CaptureRangeDetector
     int brightest_luma;
     int peak_outside_permille; // Largest share of one frame's samples outside, in tenths of a percent.
     bool is_finished;
-    bool suggests_full_range;
+    bool found_full_range;
 } CaptureRangeDetector;
 
 #define CAPTURE_RANGE_DETECTION_NS (5 * SDL_NS_PER_SECOND)
 
 void capture_range_detector_reset(CaptureRangeDetector* detector);
-// Returns true only on the call that first sets suggests_full_range.
+// Returns true only on the call that first sets found_full_range.
 bool capture_range_detector_add_frame(CaptureRangeDetector* detector, const CaptureFrame* frame, Uint64 now_ns);
 
 typedef enum CaptureCommand

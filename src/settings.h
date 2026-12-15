@@ -40,8 +40,8 @@ typedef struct Settings
     int active_profile_index;                 // -1 = none. Index into SettingsStore.profiles.
     char profile_name[PROFILE_NAME_CAPACITY]; // Active profile's name, renamed in place.
     ProfileRequest profile_request;
-    // One-shot from the overlay: the user dismissed the full range suggestion (ADR 0008).
-    bool range_suggestion_dismissed;
+    // One-shot from the overlay: the user undid the automatic switch to full range (ADR 0008).
+    bool range_switch_undone;
 } Settings;
 
 void settings_set_defaults(Settings* settings);
@@ -253,11 +253,12 @@ typedef struct OverlayStatus
     const char* audio_state;
     ColorRange effective_range;
     ColorMatrix effective_matrix;
-    bool suggests_full_range; // Range detection found full range values (ADR 0008).
+    bool range_switched_by_detection; // Range detection set Range to Full (ADR 0008). Offers Undo.
 } OverlayStatus;
 
 // store is NULL when persistence is off for this launch.
 void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
                            const OverlayStatus* status);
-// Shown while the overlay is hidden and a range suggestion is waiting. Takes no input.
+// Shown for a few seconds after range detection switches to full range while the overlay is hidden.
+// Takes no input.
 void settings_draw_range_hint(void);

@@ -1895,19 +1895,14 @@ static void overlay_draw_color_controls(Settings* settings)
     }
 }
 
-static void overlay_draw_range_suggestion(Settings* settings)
+static void overlay_draw_range_switch_notice(Settings* settings)
 {
-    const ImVec4_c suggestion_color = {0.45f, 0.8f, 1.0f, 1.0f};
-    igTextColored(suggestion_color, "This device seems to send full range video: its levels go outside 16-235.");
-    igTextColored(suggestion_color, "Full range keeps the shadow and highlight detail that limited range clips.");
-    if (igButton("Use full range", overlay_zero_size))
-    {
-        settings->range_override = COLOR_RANGE_FULL;
-    }
+    const ImVec4_c notice_color = {0.45f, 0.8f, 1.0f, 1.0f};
+    igTextColored(notice_color, "Switched to full range: this device's levels go outside 16-235.");
     igSameLine(0.0f, -1.0f);
-    if (igButton("Dismiss", overlay_zero_size))
+    if (igSmallButton("Undo"))
     {
-        settings->range_suggestion_dismissed = true;
+        settings->range_switch_undone = true;
     }
 }
 
@@ -1948,9 +1943,9 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
         igSeparatorText("Audio");
         overlay_draw_audio_controls(settings, catalog);
         igSeparatorText("Color");
-        if (status->suggests_full_range)
+        if (status->range_switched_by_detection)
         {
-            overlay_draw_range_suggestion(settings);
+            overlay_draw_range_switch_notice(settings);
         }
         overlay_draw_color_controls(settings);
         igSeparatorText("Status");
@@ -1972,7 +1967,7 @@ void settings_draw_range_hint(void)
                                    ImGuiWindowFlags_NoSavedSettings;
     if (igBegin("Range hint", NULL, flags))
     {
-        igText("Color range suggestion waiting. Press F1 to review it.");
+        igText("Switched to full range. Press F1 to undo.");
     }
     igEnd();
 }
