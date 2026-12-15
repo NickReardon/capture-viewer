@@ -4,7 +4,13 @@
   "dependencies": [
     {
       "name": "sdl3",
-      "default-features": false
+      "default-features": false,
+      "features": [
+        {
+          "name": "vulkan",
+          "platform": "linux"
+        }
+      ]
     },
     {
       "name": "ffmpeg",
@@ -25,6 +31,7 @@
           "features": [
             "alsa",
             "pulseaudio",
+            "vulkan",
             "x11"
           ],
           "platform": "linux"
