@@ -12,6 +12,17 @@
 
 #include <stdbool.h>
 
+#define DEVICE_NAME_CAPACITY 128
+#define PROFILE_NAME_CAPACITY 64
+
+// One-shot profile actions from the overlay. settings_store_apply_changes performs and clears them.
+typedef enum ProfileRequest
+{
+    PROFILE_REQUEST_NONE = 0,
+    PROFILE_REQUEST_SAVE_AS_NEW,
+    PROFILE_REQUEST_DELETE
+} ProfileRequest;
+
 typedef struct Settings
 {
     SDL_CameraID camera_id;             // 0 = none.
@@ -24,11 +35,14 @@ typedef struct Settings
     ColorMatrix matrix_override;        // UNKNOWN = automatic (ADR 0008).
     bool overlay_visible;
     bool fullscreen;
+    // Profiles (issue #11). manual_mode, the two overrides and audio_delay_ms above are the live copy
+    // of the active profile's values.
+    int active_profile_index;                 // -1 = none. Index into SettingsStore.profiles.
+    char profile_name[PROFILE_NAME_CAPACITY]; // Active profile's name, renamed in place.
+    ProfileRequest profile_request;
 } Settings;
 
 void settings_set_defaults(Settings* settings);
-
-#define DEVICE_NAME_CAPACITY 128
 
 typedef struct CameraEntry
 {
@@ -65,6 +79,10 @@ bool device_catalog_add_replay_audio(DeviceCatalog* catalog, const CaptureReplay
 const CameraEntry* device_catalog_find_camera(const DeviceCatalog* catalog, SDL_CameraID camera_id);
 bool device_catalog_has_recording_device(const DeviceCatalog* catalog, SDL_AudioDeviceID device_id);
 bool device_catalog_has_playback_device(const DeviceCatalog* catalog, SDL_AudioDeviceID device_id);
+// Exact name lookups, for restoring saved choices. Return NULL or 0 when absent.
+const CameraEntry* device_catalog_find_camera_by_name(const DeviceCatalog* catalog, const char* name);
+SDL_AudioDeviceID device_catalog_find_audio_id(const AudioDeviceEntry* entries, int count, const char* name);
+const char* device_catalog_find_audio_name(const AudioDeviceEntry* entries, int count, SDL_AudioDeviceID device_id);
 // Recording device whose name contains the camera name or is contained in it, or 0.
 SDL_AudioDeviceID device_catalog_match_recording_device(const DeviceCatalog* catalog, const char* camera_name);
 // Best mode with this resolution, keeping frame_rate and then format when the device offers them.
@@ -73,6 +91,69 @@ int settings_find_mode(const CameraEntry* camera, int width, int height, const S
                        SDL_PixelFormat format);
 // Pure name matcher behind device_catalog_match_recording_device, exposed for tests.
 bool device_names_match(const char* camera_name, const char* audio_name);
+
+// Persistence and profiles (issue #11)
+//
+// A profile is a saved set of per-device values. It remembers the video device it was last used with,
+// so switching to a device applies its most recently used profile without asking. Settings are keyed
+// by name because SDL exposes no stable device ID, and identical units without a USB serial cannot be
+// told apart anyway. The user picks between profiles when several fit.
+
+typedef struct DeviceProfile
+{
+    char name[PROFILE_NAME_CAPACITY];
+    char device_name[DEVICE_NAME_CAPACITY]; // Video device it was last used with.
+    Uint64 last_used;                        // SettingsStore.use_counter at last use. Larger is more recent.
+    SDL_CameraSpec manual_mode;              // format SDL_PIXELFORMAT_UNKNOWN = automatic.
+    ColorRange range_override;
+    ColorMatrix matrix_override;
+    int audio_delay_ms;
+} DeviceProfile;
+
+#define SETTINGS_PATH_CAPACITY 1024
+
+// Everything persisted that is not a live Settings field. Owned by the main thread.
+typedef struct SettingsStore
+{
+    char path[SETTINGS_PATH_CAPACITY]; // Empty = persistence off for this launch.
+    DeviceProfile* profiles;
+    int profile_count;
+    int profile_capacity;
+    Uint64 use_counter;
+    // Devices the user last chose, restored by name when present.
+    char video_device_name[DEVICE_NAME_CAPACITY];
+    char audio_input_name[DEVICE_NAME_CAPACITY];
+    char audio_output_name[DEVICE_NAME_CAPACITY]; // Empty = system default.
+    bool is_dirty;
+    Uint64 last_change_ns;
+} SettingsStore;
+
+// Changes are written this long after the last one, so dragging a slider does not write every frame.
+#define SETTINGS_SAVE_DELAY_NS ((Uint64)SDL_NS_PER_SECOND)
+
+void settings_store_init(SettingsStore* store, const char* path);
+void settings_store_free(SettingsStore* store);
+// Reads the file into store and settings. A missing file leaves defaults. A corrupt or unreadable file
+// logs a warning, is renamed to <path>.bak, and leaves defaults. Returns true when the file was read.
+bool settings_store_load(SettingsStore* store, Settings* settings);
+// Writes a temporary file in the same directory, flushes it to disk, then renames it over the
+// original, so a crash at any point leaves either the old file or the new one.
+bool settings_store_save(SettingsStore* store, const Settings* settings);
+void settings_store_mark_dirty(SettingsStore* store, Uint64 now_ns);
+// Saves when a change is pending and SETTINGS_SAVE_DELAY_NS has passed since the last one.
+void settings_store_save_if_due(SettingsStore* store, const Settings* settings, Uint64 now_ns);
+// Most recently used profile bound to this device name, or -1.
+int settings_store_pick_profile(const SettingsStore* store, const char* device_name);
+// The profile side of the settings diff (ADR 0005), called first by settings_apply_changes:
+// - Video device changed: apply the device's profile, or reset the per-device values when it has none.
+// - Profile picked: copy its values into the live fields.
+// - Per-device value edited: write it back into the active profile, creating one named after the
+//   device when none is active.
+// - Save as new, delete and rename requests.
+// record_device_names is false when the app, not the user, changed a device this frame, for example
+// falling back while the saved device is unplugged, so the saved choice survives.
+void settings_store_apply_changes(SettingsStore* store, Settings* settings, const Settings* previous,
+                                  const DeviceCatalog* catalog, bool record_device_names, Uint64 now_ns);
 
 // Command line for scripted testing. Options preset Settings before the first frame, so they go
 // through settings_apply_changes like any overlay change (ADR 0005).
@@ -137,4 +218,6 @@ typedef struct OverlayStatus
     ColorMatrix effective_matrix;
 } OverlayStatus;
 
-void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const OverlayStatus* status);
+// store is NULL when persistence is off for this launch.
+void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
+                           const OverlayStatus* status);

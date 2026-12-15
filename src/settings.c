@@ -10,6 +10,8 @@
 #include <strings.h> // SDL maps SDL_strcasecmp to strcasecmp for static analyzers.
 #endif
 
+#include <cjson/cJSON.h>
+
 #define CIMGUI_DEFINE_ENUMS_AND_STRUCTS
 #include "cimgui.h"
 
@@ -18,6 +20,7 @@ void settings_set_defaults(Settings* settings)
     SDL_zerop(settings);
     settings->audio_input_follows_camera = true;
     settings->overlay_visible = true;
+    settings->active_profile_index = -1;
 }
 
 // Device catalog
@@ -282,6 +285,42 @@ bool device_catalog_has_recording_device(const DeviceCatalog* catalog, SDL_Audio
 bool device_catalog_has_playback_device(const DeviceCatalog* catalog, SDL_AudioDeviceID device_id)
 {
     return device_catalog_has_audio_device(catalog->playback_devices, catalog->playback_device_count, device_id);
+}
+
+const CameraEntry* device_catalog_find_camera_by_name(const DeviceCatalog* catalog, const char* name)
+{
+    for (int camera_index = 0; camera_index < catalog->camera_count; ++camera_index)
+    {
+        if (SDL_strcmp(catalog->cameras[camera_index].name, name) == 0)
+        {
+            return &catalog->cameras[camera_index];
+        }
+    }
+    return NULL;
+}
+
+SDL_AudioDeviceID device_catalog_find_audio_id(const AudioDeviceEntry* entries, int count, const char* name)
+{
+    for (int device_index = 0; device_index < count; ++device_index)
+    {
+        if (SDL_strcmp(entries[device_index].name, name) == 0)
+        {
+            return entries[device_index].id;
+        }
+    }
+    return 0;
+}
+
+const char* device_catalog_find_audio_name(const AudioDeviceEntry* entries, int count, SDL_AudioDeviceID device_id)
+{
+    for (int device_index = 0; device_index < count; ++device_index)
+    {
+        if (entries[device_index].id == device_id)
+        {
+            return entries[device_index].name;
+        }
+    }
+    return NULL;
 }
 
 static bool device_name_contains(const char* haystack, const char* needle)
@@ -634,6 +673,712 @@ bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_
     return true;
 }
 
+// Persistence and profiles (issue #11)
+
+void settings_store_init(SettingsStore* store, const char* path)
+{
+    SDL_zerop(store);
+    if (path != NULL)
+    {
+        SDL_strlcpy(store->path, path, sizeof(store->path));
+    }
+}
+
+void settings_store_free(SettingsStore* store)
+{
+    SDL_free(store->profiles);
+    store->profiles = NULL;
+    store->profile_count = 0;
+    store->profile_capacity = 0;
+}
+
+void settings_store_mark_dirty(SettingsStore* store, Uint64 now_ns)
+{
+    store->is_dirty = true;
+    store->last_change_ns = now_ns;
+}
+
+int settings_store_pick_profile(const SettingsStore* store, const char* device_name)
+{
+    int picked = -1;
+    for (int profile_index = 0; profile_index < store->profile_count; ++profile_index)
+    {
+        const DeviceProfile* profile = &store->profiles[profile_index];
+        if (SDL_strcmp(profile->device_name, device_name) == 0 &&
+            (picked < 0 || profile->last_used > store->profiles[picked].last_used))
+        {
+            picked = profile_index;
+        }
+    }
+    return picked;
+}
+
+static bool settings_store_has_profile_name(const SettingsStore* store, const char* name)
+{
+    for (int profile_index = 0; profile_index < store->profile_count; ++profile_index)
+    {
+        if (SDL_strcmp(store->profiles[profile_index].name, name) == 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Appends a profile with a name not yet taken: base, then "base 2", "base 3" and so on.
+// Returns its index, or -1 when out of memory.
+static int settings_store_add_profile(SettingsStore* store, const char* base_name)
+{
+    if (store->profile_count == store->profile_capacity)
+    {
+        const int capacity = store->profile_capacity > 0 ? store->profile_capacity * 2 : 4;
+        DeviceProfile* profiles = (DeviceProfile*)SDL_realloc(store->profiles, sizeof(DeviceProfile) * (size_t)capacity);
+        if (profiles == NULL)
+        {
+            LOG_ERROR(LOG_CHANNEL_DIAGNOSTICS, "Out of memory adding a settings profile");
+            return -1;
+        }
+        store->profiles = profiles;
+        store->profile_capacity = capacity;
+    }
+    DeviceProfile* profile = &store->profiles[store->profile_count];
+    SDL_zerop(profile);
+    const char* base = base_name[0] != '\0' ? base_name : "Profile";
+    SDL_strlcpy(profile->name, base, sizeof(profile->name));
+    for (int suffix = 2; settings_store_has_profile_name(store, profile->name); ++suffix)
+    {
+        SDL_snprintf(profile->name, sizeof(profile->name), "%s %d", base, suffix);
+    }
+    return store->profile_count++;
+}
+
+static void settings_store_remove_profile(SettingsStore* store, int profile_index)
+{
+    SDL_memmove(&store->profiles[profile_index], &store->profiles[profile_index + 1],
+                sizeof(DeviceProfile) * (size_t)(store->profile_count - profile_index - 1));
+    --store->profile_count;
+}
+
+static void settings_store_copy_to_profile(DeviceProfile* profile, const Settings* settings)
+{
+    profile->manual_mode = settings->manual_mode;
+    profile->range_override = settings->range_override;
+    profile->matrix_override = settings->matrix_override;
+    profile->audio_delay_ms = settings->audio_delay_ms;
+}
+
+static void settings_store_mark_used(SettingsStore* store, DeviceProfile* profile, const char* device_name)
+{
+    profile->last_used = ++store->use_counter;
+    SDL_strlcpy(profile->device_name, device_name, sizeof(profile->device_name));
+}
+
+static void settings_reset_device_values(Settings* settings)
+{
+    SDL_zero(settings->manual_mode);
+    settings->range_override = COLOR_RANGE_UNKNOWN;
+    settings->matrix_override = COLOR_MATRIX_UNKNOWN;
+    settings->audio_delay_ms = 0;
+}
+
+static void settings_store_load_profile(SettingsStore* store, Settings* settings, const CameraEntry* camera)
+{
+    DeviceProfile* profile = &store->profiles[settings->active_profile_index];
+    settings->manual_mode = profile->manual_mode;
+    settings->range_override = profile->range_override;
+    settings->matrix_override = profile->matrix_override;
+    settings->audio_delay_ms = profile->audio_delay_ms;
+    SDL_strlcpy(settings->profile_name, profile->name, sizeof(settings->profile_name));
+    // The file does not store the colorspace SDL reports, so match on the rest and take the device's spec.
+    const SDL_CameraSpec* wanted = &profile->manual_mode;
+    bool is_mode_offered = wanted->format == SDL_PIXELFORMAT_UNKNOWN;
+    for (int mode_index = 0; mode_index < camera->mode_count && !is_mode_offered; ++mode_index)
+    {
+        const SDL_CameraSpec* mode = &camera->modes[mode_index];
+        if (mode->format == wanted->format && mode->width == wanted->width && mode->height == wanted->height &&
+            mode->framerate_numerator == wanted->framerate_numerator &&
+            mode->framerate_denominator == wanted->framerate_denominator)
+        {
+            settings->manual_mode = *mode;
+            is_mode_offered = true;
+        }
+    }
+    if (!is_mode_offered)
+    {
+        // The profile keeps its mode until the next edit, in case the device offers it again later.
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "Profile '%s' mode %dx%d is not offered by '%s', using Auto", profile->name,
+                    settings->manual_mode.width, settings->manual_mode.height, camera->name);
+        SDL_zero(settings->manual_mode);
+    }
+    settings_store_mark_used(store, profile, camera->name);
+    LOG_INFO(LOG_CHANNEL_DEVICE, "Profile '%s' applied to '%s'", profile->name, camera->name);
+}
+
+static bool settings_device_values_differ(const Settings* left, const Settings* right)
+{
+    return SDL_memcmp(&left->manual_mode, &right->manual_mode, sizeof(SDL_CameraSpec)) != 0 ||
+           left->range_override != right->range_override || left->matrix_override != right->matrix_override ||
+           left->audio_delay_ms != right->audio_delay_ms;
+}
+
+// Empty for none, system default or a device no longer present.
+static const char* settings_audio_device_name(const AudioDeviceEntry* entries, int count, SDL_AudioDeviceID device_id)
+{
+    const char* name = device_catalog_find_audio_name(entries, count, device_id);
+    return name != NULL ? name : "";
+}
+
+static void settings_store_record_device_names(SettingsStore* store, const Settings* settings, const Settings* previous,
+                                               const DeviceCatalog* catalog, const CameraEntry* camera, Uint64 now_ns)
+{
+    if (settings->camera_id != previous->camera_id && camera != NULL &&
+        SDL_strcmp(store->video_device_name, camera->name) != 0)
+    {
+        SDL_strlcpy(store->video_device_name, camera->name, sizeof(store->video_device_name));
+        settings_store_mark_dirty(store, now_ns);
+    }
+    if (!settings->audio_input_follows_camera &&
+        (settings->audio_input_id != previous->audio_input_id || previous->audio_input_follows_camera))
+    {
+        SDL_strlcpy(store->audio_input_name,
+                    settings_audio_device_name(catalog->recording_devices, catalog->recording_device_count,
+                                               settings->audio_input_id),
+                    sizeof(store->audio_input_name));
+        settings_store_mark_dirty(store, now_ns);
+    }
+    if (settings->audio_output_id != previous->audio_output_id)
+    {
+        SDL_strlcpy(store->audio_output_name,
+                    settings_audio_device_name(catalog->playback_devices, catalog->playback_device_count,
+                                               settings->audio_output_id),
+                    sizeof(store->audio_output_name));
+        settings_store_mark_dirty(store, now_ns);
+    }
+}
+
+void settings_store_apply_changes(SettingsStore* store, Settings* settings, const Settings* previous,
+                                  const DeviceCatalog* catalog, bool record_device_names, Uint64 now_ns)
+{
+    const CameraEntry* camera = device_catalog_find_camera(catalog, settings->camera_id);
+    if (record_device_names)
+    {
+        settings_store_record_device_names(store, settings, previous, catalog, camera, now_ns);
+    }
+    if (settings->audio_input_follows_camera != previous->audio_input_follows_camera ||
+        settings->overlay_visible != previous->overlay_visible)
+    {
+        settings_store_mark_dirty(store, now_ns);
+    }
+
+    const ProfileRequest request = settings->profile_request;
+    settings->profile_request = PROFILE_REQUEST_NONE;
+
+    if (settings->camera_id != previous->camera_id)
+    {
+        // Whatever the overlay edited for the old device this frame is dropped with the switch.
+        settings->active_profile_index = camera != NULL ? settings_store_pick_profile(store, camera->name) : -1;
+        if (settings->active_profile_index >= 0)
+        {
+            settings_store_load_profile(store, settings, camera);
+            settings_store_mark_dirty(store, now_ns);
+        }
+        else
+        {
+            settings_reset_device_values(settings);
+            settings->profile_name[0] = '\0';
+        }
+        return;
+    }
+    if (camera == NULL)
+    {
+        return;
+    }
+
+    if (request == PROFILE_REQUEST_DELETE && settings->active_profile_index >= 0)
+    {
+        LOG_INFO(LOG_CHANNEL_DEVICE, "Profile '%s' deleted", store->profiles[settings->active_profile_index].name);
+        settings_store_remove_profile(store, settings->active_profile_index);
+        settings->active_profile_index = -1;
+        settings->profile_name[0] = '\0';
+        settings_store_mark_dirty(store, now_ns);
+        return;
+    }
+    if (request == PROFILE_REQUEST_SAVE_AS_NEW)
+    {
+        const int profile_index =
+            settings_store_add_profile(store, settings->profile_name[0] != '\0' ? settings->profile_name : camera->name);
+        if (profile_index >= 0)
+        {
+            DeviceProfile* profile = &store->profiles[profile_index];
+            settings_store_copy_to_profile(profile, settings);
+            settings_store_mark_used(store, profile, camera->name);
+            settings->active_profile_index = profile_index;
+            SDL_strlcpy(settings->profile_name, profile->name, sizeof(settings->profile_name));
+            settings_store_mark_dirty(store, now_ns);
+            LOG_INFO(LOG_CHANNEL_DEVICE, "Profile '%s' saved", profile->name);
+        }
+        return;
+    }
+    if (settings->active_profile_index != previous->active_profile_index)
+    {
+        if (settings->active_profile_index >= 0)
+        {
+            settings_store_load_profile(store, settings, camera);
+        }
+        else
+        {
+            settings->profile_name[0] = '\0';
+        }
+        settings_store_mark_dirty(store, now_ns);
+        return;
+    }
+
+    const bool values_changed = settings_device_values_differ(settings, previous);
+    if (values_changed && settings->active_profile_index < 0)
+    {
+        // The first edit on a device with no profile creates one, so nothing set is lost at exit.
+        const int profile_index = settings_store_add_profile(store, camera->name);
+        if (profile_index < 0)
+        {
+            return;
+        }
+        settings_store_mark_used(store, &store->profiles[profile_index], camera->name);
+        settings->active_profile_index = profile_index;
+        SDL_strlcpy(settings->profile_name, store->profiles[profile_index].name, sizeof(settings->profile_name));
+        LOG_INFO(LOG_CHANNEL_DEVICE, "Profile '%s' created for '%s'", settings->profile_name, camera->name);
+    }
+    DeviceProfile* profile = settings->active_profile_index >= 0 ? &store->profiles[settings->active_profile_index] : NULL;
+    if (profile == NULL)
+    {
+        return;
+    }
+    if (values_changed)
+    {
+        settings_store_copy_to_profile(profile, settings);
+        settings_store_mark_dirty(store, now_ns);
+    }
+    if (SDL_strcmp(settings->profile_name, profile->name) != 0)
+    {
+        SDL_strlcpy(profile->name, settings->profile_name, sizeof(profile->name));
+        settings_store_mark_dirty(store, now_ns);
+    }
+}
+
+// JSON
+
+#define SETTINGS_FILE_VERSION 1
+
+static const char* settings_format_token(SDL_PixelFormat format)
+{
+    switch (format)
+    {
+    case SDL_PIXELFORMAT_NV12:
+        return "NV12";
+    case SDL_PIXELFORMAT_YUY2:
+        return "YUY2";
+    case SDL_PIXELFORMAT_UYVY:
+        return "UYVY";
+    case SDL_PIXELFORMAT_MJPG:
+        return "MJPEG";
+    default:
+        return NULL;
+    }
+}
+
+static bool settings_parse_range_token(const char* text, ColorRange* out_range)
+{
+    const ColorRange ranges[] = {COLOR_RANGE_UNKNOWN, COLOR_RANGE_LIMITED, COLOR_RANGE_FULL};
+    for (size_t range_index = 0; range_index < SDL_arraysize(ranges); ++range_index)
+    {
+        if (SDL_strcmp(text, settings_range_token(ranges[range_index])) == 0)
+        {
+            *out_range = ranges[range_index];
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool settings_parse_matrix_token(const char* text, ColorMatrix* out_matrix)
+{
+    const ColorMatrix matrices[] = {COLOR_MATRIX_UNKNOWN, COLOR_MATRIX_BT601, COLOR_MATRIX_BT709, COLOR_MATRIX_BT2020};
+    for (size_t matrix_index = 0; matrix_index < SDL_arraysize(matrices); ++matrix_index)
+    {
+        if (SDL_strcmp(text, settings_matrix_token(matrices[matrix_index])) == 0)
+        {
+            *out_matrix = matrices[matrix_index];
+            return true;
+        }
+    }
+    return false;
+}
+
+static cJSON* settings_profile_to_json(const DeviceProfile* profile)
+{
+    cJSON* object = cJSON_CreateObject();
+    if (object == NULL)
+    {
+        return NULL;
+    }
+    bool built = cJSON_AddStringToObject(object, "name", profile->name) != NULL &&
+                 cJSON_AddStringToObject(object, "device", profile->device_name) != NULL &&
+                 cJSON_AddNumberToObject(object, "last_used", (double)profile->last_used) != NULL &&
+                 cJSON_AddStringToObject(object, "range", settings_range_token(profile->range_override)) != NULL &&
+                 cJSON_AddStringToObject(object, "matrix", settings_matrix_token(profile->matrix_override)) != NULL &&
+                 cJSON_AddNumberToObject(object, "audio_delay_ms", profile->audio_delay_ms) != NULL;
+    const char* format = settings_format_token(profile->manual_mode.format);
+    if (built && format == NULL)
+    {
+        built = cJSON_AddNullToObject(object, "mode") != NULL; // Auto.
+    }
+    else if (built)
+    {
+        cJSON* mode = cJSON_AddObjectToObject(object, "mode");
+        built = mode != NULL && cJSON_AddNumberToObject(mode, "width", profile->manual_mode.width) != NULL &&
+                cJSON_AddNumberToObject(mode, "height", profile->manual_mode.height) != NULL &&
+                cJSON_AddNumberToObject(mode, "frame_rate_numerator", profile->manual_mode.framerate_numerator) != NULL &&
+                cJSON_AddNumberToObject(mode, "frame_rate_denominator", profile->manual_mode.framerate_denominator) != NULL &&
+                cJSON_AddStringToObject(mode, "format", format) != NULL;
+    }
+    if (!built)
+    {
+        cJSON_Delete(object);
+        return NULL;
+    }
+    return object;
+}
+
+// Returns a string from cJSON_Print, freed with cJSON_free, or NULL when out of memory.
+static char* settings_store_to_json(const SettingsStore* store, const Settings* settings)
+{
+    char* text = NULL;
+    cJSON* root = cJSON_CreateObject();
+    if (root == NULL)
+    {
+        goto cleanup;
+    }
+    const bool built =
+        cJSON_AddNumberToObject(root, "version", SETTINGS_FILE_VERSION) != NULL &&
+        cJSON_AddStringToObject(root, "video_device", store->video_device_name) != NULL &&
+        cJSON_AddBoolToObject(root, "audio_input_follows_video", settings->audio_input_follows_camera) != NULL &&
+        cJSON_AddStringToObject(root, "audio_input", store->audio_input_name) != NULL &&
+        cJSON_AddStringToObject(root, "audio_output", store->audio_output_name) != NULL &&
+        cJSON_AddBoolToObject(root, "overlay_visible", settings->overlay_visible) != NULL &&
+        cJSON_AddNumberToObject(root, "profile_use_counter", (double)store->use_counter) != NULL;
+    cJSON* profiles = built ? cJSON_AddArrayToObject(root, "profiles") : NULL;
+    if (profiles == NULL)
+    {
+        goto cleanup;
+    }
+    for (int profile_index = 0; profile_index < store->profile_count; ++profile_index)
+    {
+        cJSON* profile = settings_profile_to_json(&store->profiles[profile_index]);
+        if (profile == NULL || !cJSON_AddItemToArray(profiles, profile))
+        {
+            cJSON_Delete(profile);
+            goto cleanup;
+        }
+    }
+    text = cJSON_Print(root);
+
+cleanup:
+    cJSON_Delete(root);
+    return text;
+}
+
+// Field readers keep the default and log a warning when a field is present with the wrong type or value.
+// A missing field is not an error, so files from older versions load.
+
+static void settings_json_read_string(const cJSON* object, const char* key, char* buffer, size_t buffer_size)
+{
+    const cJSON* item = cJSON_GetObjectItemCaseSensitive(object, key);
+    if (item == NULL)
+    {
+        return;
+    }
+    if (!cJSON_IsString(item))
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings field '%s' is not a string, ignored", key);
+        return;
+    }
+    SDL_strlcpy(buffer, item->valuestring, buffer_size);
+}
+
+static void settings_json_read_bool(const cJSON* object, const char* key, bool* out_value)
+{
+    const cJSON* item = cJSON_GetObjectItemCaseSensitive(object, key);
+    if (item == NULL)
+    {
+        return;
+    }
+    if (!cJSON_IsBool(item))
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings field '%s' is not true or false, ignored", key);
+        return;
+    }
+    *out_value = cJSON_IsTrue(item);
+}
+
+static bool settings_json_read_number(const cJSON* object, const char* key, double minimum, double maximum,
+                                      double* out_value)
+{
+    const cJSON* item = cJSON_GetObjectItemCaseSensitive(object, key);
+    if (item == NULL)
+    {
+        return false;
+    }
+    if (!cJSON_IsNumber(item) || item->valuedouble < minimum || item->valuedouble > maximum)
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings field '%s' is not a number from %g to %g, ignored", key, minimum,
+                    maximum);
+        return false;
+    }
+    *out_value = item->valuedouble;
+    return true;
+}
+
+static void settings_json_read_mode(const cJSON* object, const char* profile_name, SDL_CameraSpec* out_mode)
+{
+    const cJSON* mode = cJSON_GetObjectItemCaseSensitive(object, "mode");
+    if (mode == NULL || cJSON_IsNull(mode))
+    {
+        return;
+    }
+    double width = 0.0;
+    double height = 0.0;
+    double numerator = 0.0;
+    double denominator = 0.0;
+    const cJSON* format_item = cJSON_GetObjectItemCaseSensitive(mode, "format");
+    SDL_PixelFormat format = SDL_PIXELFORMAT_UNKNOWN;
+    if (!cJSON_IsObject(mode) || !settings_json_read_number(mode, "width", 1.0, 16384.0, &width) ||
+        !settings_json_read_number(mode, "height", 1.0, 16384.0, &height) ||
+        !settings_json_read_number(mode, "frame_rate_numerator", 1.0, 1000000.0, &numerator) ||
+        !settings_json_read_number(mode, "frame_rate_denominator", 1.0, 1000000.0, &denominator) ||
+        !cJSON_IsString(format_item) || !settings_parse_format(format_item->valuestring, &format))
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Profile '%s' has an invalid mode, using Auto", profile_name);
+        return;
+    }
+    SDL_zerop(out_mode);
+    out_mode->format = format;
+    out_mode->width = (int)width;
+    out_mode->height = (int)height;
+    out_mode->framerate_numerator = (int)numerator;
+    out_mode->framerate_denominator = (int)denominator;
+}
+
+static void settings_json_read_profile(SettingsStore* store, const cJSON* object)
+{
+    if (!cJSON_IsObject(object))
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings profile entry is not an object, skipped");
+        return;
+    }
+    char name[PROFILE_NAME_CAPACITY] = "";
+    settings_json_read_string(object, "name", name, sizeof(name));
+    const int profile_index = settings_store_add_profile(store, name);
+    if (profile_index < 0)
+    {
+        return;
+    }
+    DeviceProfile* profile = &store->profiles[profile_index];
+    settings_json_read_string(object, "device", profile->device_name, sizeof(profile->device_name));
+    double number = 0.0;
+    if (settings_json_read_number(object, "last_used", 0.0, 9007199254740992.0, &number))
+    {
+        profile->last_used = (Uint64)number;
+    }
+    if (settings_json_read_number(object, "audio_delay_ms", 0.0, AUDIO_MAX_DELAY_MS, &number))
+    {
+        profile->audio_delay_ms = (int)number;
+    }
+    char token[16] = "";
+    settings_json_read_string(object, "range", token, sizeof(token));
+    if (token[0] != '\0' && !settings_parse_range_token(token, &profile->range_override))
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Profile '%s' range '%s' is unknown, using Auto", profile->name, token);
+    }
+    token[0] = '\0';
+    settings_json_read_string(object, "matrix", token, sizeof(token));
+    if (token[0] != '\0' && !settings_parse_matrix_token(token, &profile->matrix_override))
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Profile '%s' matrix '%s' is unknown, using Auto", profile->name, token);
+    }
+    settings_json_read_mode(object, profile->name, &profile->manual_mode);
+    if (profile->last_used > store->use_counter)
+    {
+        store->use_counter = profile->last_used;
+    }
+}
+
+// Returns false when the text is not a JSON object, which the caller treats as a corrupt file.
+static bool settings_store_from_json(SettingsStore* store, Settings* settings, const char* text, size_t length)
+{
+    cJSON* root = cJSON_ParseWithLength(text, length);
+    if (root == NULL || !cJSON_IsObject(root))
+    {
+        cJSON_Delete(root);
+        return false;
+    }
+    double version = 0.0;
+    if (settings_json_read_number(root, "version", 0.0, 1000000.0, &version) && version > SETTINGS_FILE_VERSION)
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings file version %g is newer than this build (%d), reading what it knows",
+                    version, SETTINGS_FILE_VERSION);
+    }
+    settings_json_read_string(root, "video_device", store->video_device_name, sizeof(store->video_device_name));
+    settings_json_read_bool(root, "audio_input_follows_video", &settings->audio_input_follows_camera);
+    settings_json_read_string(root, "audio_input", store->audio_input_name, sizeof(store->audio_input_name));
+    settings_json_read_string(root, "audio_output", store->audio_output_name, sizeof(store->audio_output_name));
+    settings_json_read_bool(root, "overlay_visible", &settings->overlay_visible);
+    double counter = 0.0;
+    if (settings_json_read_number(root, "profile_use_counter", 0.0, 9007199254740992.0, &counter))
+    {
+        store->use_counter = (Uint64)counter;
+    }
+    const cJSON* profiles = cJSON_GetObjectItemCaseSensitive(root, "profiles");
+    if (cJSON_IsArray(profiles))
+    {
+        const cJSON* profile = NULL;
+        cJSON_ArrayForEach(profile, profiles)
+        {
+            settings_json_read_profile(store, profile);
+        }
+    }
+    else if (profiles != NULL)
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings field 'profiles' is not an array, ignored");
+    }
+    cJSON_Delete(root);
+    return true;
+}
+
+// File
+
+bool settings_store_load(SettingsStore* store, Settings* settings)
+{
+    if (store->path[0] == '\0')
+    {
+        return false;
+    }
+    SDL_PathInfo info;
+    if (!SDL_GetPathInfo(store->path, &info))
+    {
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "No settings file at %s, using defaults", store->path);
+        return false;
+    }
+
+    size_t length = 0;
+    char* text = (char*)SDL_LoadFile(store->path, &length);
+    if (text != NULL && settings_store_from_json(store, settings, text, length))
+    {
+        SDL_free(text);
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Settings loaded from %s, %d profiles", store->path, store->profile_count);
+        return true;
+    }
+    if (text == NULL)
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings file %s is unreadable: %s", store->path, SDL_GetError());
+    }
+    else
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings file %s is not valid JSON", store->path);
+    }
+    SDL_free(text);
+
+    // Keep the bad file for inspection and start from defaults. A partly read file may have filled
+    // some fields, so reset everything.
+    char backup_path[SETTINGS_PATH_CAPACITY + 8];
+    SDL_snprintf(backup_path, sizeof(backup_path), "%s.bak", store->path);
+    if (SDL_RenamePath(store->path, backup_path))
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Kept it as %s, starting with defaults", backup_path);
+    }
+    else
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Keeping it as %s failed (%s), starting with defaults", backup_path,
+                    SDL_GetError());
+    }
+    char path[SETTINGS_PATH_CAPACITY];
+    SDL_strlcpy(path, store->path, sizeof(path));
+    settings_store_free(store);
+    settings_store_init(store, path);
+    settings_set_defaults(settings);
+    return false;
+}
+
+bool settings_store_save(SettingsStore* store, const Settings* settings)
+{
+    bool saved = false;
+    bool temporary_created = false;
+    SDL_IOStream* stream = NULL;
+    char temporary_path[SETTINGS_PATH_CAPACITY + 8];
+    SDL_snprintf(temporary_path, sizeof(temporary_path), "%s.tmp", store->path);
+    char* text = settings_store_to_json(store, settings);
+    if (text == NULL)
+    {
+        LOG_ERROR(LOG_CHANNEL_DIAGNOSTICS, "Out of memory writing settings");
+        goto cleanup;
+    }
+
+    stream = SDL_IOFromFile(temporary_path, "wb");
+    if (stream == NULL)
+    {
+        LOG_ERROR(LOG_CHANNEL_DIAGNOSTICS, "Opening %s failed: %s", temporary_path, SDL_GetError());
+        goto cleanup;
+    }
+    temporary_created = true;
+    const size_t length = SDL_strlen(text);
+    // SDL_FlushIO calls fdatasync on POSIX and FlushFileBuffers on Windows (verified in SDL 3.4.20),
+    // so the data is on disk before the rename makes it the settings file.
+    if (SDL_WriteIO(stream, text, length) != length || !SDL_FlushIO(stream))
+    {
+        LOG_ERROR(LOG_CHANNEL_DIAGNOSTICS, "Writing %s failed: %s", temporary_path, SDL_GetError());
+        goto cleanup;
+    }
+    const bool closed = SDL_CloseIO(stream);
+    stream = NULL;
+    if (!closed)
+    {
+        LOG_ERROR(LOG_CHANNEL_DIAGNOSTICS, "Closing %s failed: %s", temporary_path, SDL_GetError());
+        goto cleanup;
+    }
+    // SDL_RenamePath is rename() on POSIX and MoveFileExW(MOVEFILE_REPLACE_EXISTING) on Windows, both
+    // atomic replacements on the same volume.
+    // Ceiling: no directory fsync and no MOVEFILE_WRITE_THROUGH, so after a power loss the rename itself
+    // may be lost and the previous file remains. Upgrade: fsync the directory, or MoveFileExW with
+    // MOVEFILE_WRITE_THROUGH behind a platform check, if losing the last change ever matters.
+    if (!SDL_RenamePath(temporary_path, store->path))
+    {
+        LOG_ERROR(LOG_CHANNEL_DIAGNOSTICS, "Replacing %s failed: %s", store->path, SDL_GetError());
+        goto cleanup;
+    }
+    saved = true;
+    LOG_VERBOSE(LOG_CHANNEL_DIAGNOSTICS, "Settings saved to %s", store->path);
+
+cleanup:
+    if (stream != NULL)
+    {
+        SDL_CloseIO(stream);
+    }
+    if (!saved && temporary_created)
+    {
+        SDL_RemovePath(temporary_path);
+    }
+    cJSON_free(text);
+    // A failed save is not retried until the next change, so a read-only folder logs once per change.
+    store->is_dirty = false;
+    return saved;
+}
+
+void settings_store_save_if_due(SettingsStore* store, const Settings* settings, Uint64 now_ns)
+{
+    if (store->path[0] != '\0' && store->is_dirty && now_ns - store->last_change_ns >= SETTINGS_SAVE_DELAY_NS)
+    {
+        settings_store_save(store, settings);
+    }
+}
+
 // Overlay
 
 static const ImVec2_c overlay_zero_size = {0.0f, 0.0f};
@@ -664,18 +1409,6 @@ static const char* overlay_matrix_name(ColorMatrix matrix)
     default:
         return "Auto";
     }
-}
-
-static const char* overlay_find_audio_name(const AudioDeviceEntry* entries, int count, SDL_AudioDeviceID device_id)
-{
-    for (int device_index = 0; device_index < count; ++device_index)
-    {
-        if (entries[device_index].id == device_id)
-        {
-            return entries[device_index].name;
-        }
-    }
-    return NULL;
 }
 
 static bool settings_frame_rates_equal(const SDL_CameraSpec* left, const SDL_CameraSpec* right)
@@ -843,7 +1576,67 @@ static void overlay_draw_mode_controls(Settings* settings, const CameraEntry* ca
     igEndDisabled();
 }
 
-static void overlay_draw_video_controls(Settings* settings, const DeviceCatalog* catalog)
+// Profiles bound to this device are shown in green, profiles from a similarly named device in yellow.
+static void overlay_draw_profile_controls(Settings* settings, const CameraEntry* camera, const SettingsStore* store)
+{
+    if (store == NULL)
+    {
+        igTextDisabled("Profiles are off for launches with command line options.");
+        return;
+    }
+    const bool has_profile = settings->active_profile_index >= 0;
+    const char* preview = !has_profile                         ? "None yet, the first change creates one"
+                          : settings->profile_name[0] != '\0' ? settings->profile_name
+                                                              : "(unnamed)";
+    if (igBeginCombo("Profile", preview, 0))
+    {
+        const ImVec4_c bound_color = {0.45f, 0.9f, 0.45f, 1.0f};
+        const ImVec4_c similar_color = {1.0f, 0.8f, 0.3f, 1.0f};
+        for (int profile_index = 0; profile_index < store->profile_count; ++profile_index)
+        {
+            const DeviceProfile* profile = &store->profiles[profile_index];
+            const bool is_bound = SDL_strcmp(profile->device_name, camera->name) == 0;
+            const bool is_similar = !is_bound && profile->device_name[0] != '\0' &&
+                                    device_names_match(camera->name, profile->device_name);
+            char label[PROFILE_NAME_CAPACITY + DEVICE_NAME_CAPACITY + 32];
+            SDL_snprintf(label, sizeof(label), "%s  (%s)", profile->name[0] != '\0' ? profile->name : "(unnamed)",
+                         is_bound ? "this device" : profile->device_name[0] != '\0' ? profile->device_name : "no device");
+            if (is_bound || is_similar)
+            {
+                igPushStyleColor_Vec4(ImGuiCol_Text, is_bound ? bound_color : similar_color);
+            }
+            igPushID_Int(profile_index);
+            if (igSelectable_Bool(label, profile_index == settings->active_profile_index, 0, overlay_zero_size))
+            {
+                settings->active_profile_index = profile_index;
+            }
+            igPopID();
+            if (is_bound || is_similar)
+            {
+                igPopStyleColor(1);
+            }
+        }
+        igEndCombo();
+    }
+    igSetItemTooltip("Mode, color and audio delay. Switching to a device applies the profile last used with it.");
+
+    igBeginDisabled(!has_profile);
+    igInputText("Profile name", settings->profile_name, sizeof(settings->profile_name), 0, NULL, NULL);
+    igEndDisabled();
+    if (igButton("Save as new profile", overlay_zero_size))
+    {
+        settings->profile_request = PROFILE_REQUEST_SAVE_AS_NEW;
+    }
+    igSameLine(0.0f, -1.0f);
+    igBeginDisabled(!has_profile);
+    if (igButton("Delete profile", overlay_zero_size))
+    {
+        settings->profile_request = PROFILE_REQUEST_DELETE;
+    }
+    igEndDisabled();
+}
+
+static void overlay_draw_video_controls(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store)
 {
     const CameraEntry* selected_camera = device_catalog_find_camera(catalog, settings->camera_id);
     if (igBeginCombo("Video device", selected_camera != NULL ? selected_camera->name : "None", 0))
@@ -874,12 +1667,13 @@ static void overlay_draw_video_controls(Settings* settings, const DeviceCatalog*
     {
         return;
     }
+    overlay_draw_profile_controls(settings, selected_camera, store);
     overlay_draw_mode_controls(settings, selected_camera);
 }
 
 static void overlay_draw_audio_controls(Settings* settings, const DeviceCatalog* catalog)
 {
-    const char* input_name = overlay_find_audio_name(catalog->recording_devices, catalog->recording_device_count,
+    const char* input_name = device_catalog_find_audio_name(catalog->recording_devices, catalog->recording_device_count,
                                                      settings->audio_input_id);
     char input_preview[DEVICE_NAME_CAPACITY + 32];
     if (settings->audio_input_follows_camera)
@@ -917,7 +1711,7 @@ static void overlay_draw_audio_controls(Settings* settings, const DeviceCatalog*
         igEndCombo();
     }
 
-    const char* output_name = overlay_find_audio_name(catalog->playback_devices, catalog->playback_device_count,
+    const char* output_name = device_catalog_find_audio_name(catalog->playback_devices, catalog->playback_device_count,
                                                       settings->audio_output_id);
     if (igBeginCombo("Audio output", output_name != NULL ? output_name : "System default", 0))
     {
@@ -995,7 +1789,8 @@ static void overlay_draw_status(const OverlayStatus* status)
     igText("Audio: %s", status->audio_state);
 }
 
-void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const OverlayStatus* status)
+void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
+                           const OverlayStatus* status)
 {
     const ImVec2_c position = {12.0f, 12.0f};
     igSetNextWindowPos(position, ImGuiCond_FirstUseEver, overlay_zero_size);
@@ -1004,7 +1799,7 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
     {
         igPushItemWidth(360.0f);
         igSeparatorText("Video");
-        overlay_draw_video_controls(settings, catalog);
+        overlay_draw_video_controls(settings, catalog, store);
         igSeparatorText("Audio");
         overlay_draw_audio_controls(settings, catalog);
         igSeparatorText("Color");

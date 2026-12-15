@@ -39,6 +39,9 @@ else()
 endif()
 message(STATUS "Capture Viewer: FFmpeg MJPEG decode ${CAPTURE_VIEWER_HAS_FFMPEG}")
 
+# Settings file (ADR 0005).
+find_package(cJSON CONFIG REQUIRED)
+
 # cimgui and the Dear ImGui revision it was generated against (its imgui submodule).
 include(FetchContent)
 FetchContent_Declare(cimgui
@@ -120,7 +123,7 @@ add_executable(capture_viewer
     src/ui_backend.cpp
     src/ui_backend.h
 )
-target_link_libraries(capture_viewer PRIVATE capture_viewer_core cimgui capture_viewer_options)
+target_link_libraries(capture_viewer PRIVATE capture_viewer_core cimgui cjson capture_viewer_options)
 if(WIN32)
     # MiniDumpWriteDump for the crash dump in diagnostics.c. Part of Windows, not a third-party dependency.
     target_link_libraries(capture_viewer PRIVATE dbghelp)
@@ -133,7 +136,7 @@ set_target_properties(capture_viewer PROPERTIES WIN32_EXECUTABLE $<CONFIG:Releas
 include(CTest)
 if(BUILD_TESTING)
     add_executable(capture_viewer_tests tests/test_core.c src/settings.c)
-    target_link_libraries(capture_viewer_tests PRIVATE capture_viewer_core cimgui capture_viewer_options)
+    target_link_libraries(capture_viewer_tests PRIVATE capture_viewer_core cimgui cjson capture_viewer_options)
     target_compile_definitions(capture_viewer_tests PRIVATE CAPTURE_VIEWER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     add_test(NAME capture_viewer_tests COMMAND capture_viewer_tests)
 

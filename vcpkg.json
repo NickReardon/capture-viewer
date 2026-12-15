@@ -2,6 +2,7 @@
   "name": "capture-viewer",
   "version-string": "0.1.0",
   "dependencies": [
+    "cjson",
     {
       "name": "sdl3",
       "default-features": false,
