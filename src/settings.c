@@ -122,7 +122,9 @@ void device_catalog_update_auto_mode(CameraEntry* camera, const SettingsStore* s
         {
             for (int mode_index = 0; mode_index < camera->mode_count; ++mode_index)
             {
-                excluded[mode_index] = settings_store_find_slow_mode(store, camera->name, &camera->modes[mode_index]) != NULL;
+                const SDL_CameraSpec* mode = &camera->modes[mode_index];
+                excluded[mode_index] = settings_store_find_slow_mode(store, camera->name, mode) != NULL ||
+                                       settings_store_predicts_slow(store, camera->name, mode);
             }
         }
     }
@@ -839,6 +841,24 @@ bool settings_store_mark_slow_mode(SettingsStore* store, const CameraEntry* came
         }
     }
     return marked;
+}
+
+bool settings_store_predicts_slow(const SettingsStore* store, const char* device_name, const SDL_CameraSpec* mode)
+{
+    // Ceiling: assumes a card's limit for one format is a pixel rate. A card that limits by resolution or
+    // frame rate instead can have a good mode skipped. Upgrade: per-device quirks entries (ADR 0007).
+    double ceiling = -1.0;
+    for (int slow_index = 0; slow_index < store->slow_mode_count; ++slow_index)
+    {
+        const SlowMode* slow_mode = &store->slow_modes[slow_index];
+        if (slow_mode->mode.format == mode->format && SDL_strcmp(slow_mode->device_name, device_name) == 0)
+        {
+            const double delivered = (double)slow_mode->mode.width * slow_mode->mode.height * slow_mode->delivered_frame_rate;
+            ceiling = SDL_max(ceiling, delivered);
+        }
+    }
+    const double needed = (double)mode->width * mode->height * capture_spec_frame_rate(mode) * CAPTURE_UNDER_DELIVERY_RATIO;
+    return ceiling >= 0.0 && ceiling < needed;
 }
 
 bool settings_store_forget_slow_modes(SettingsStore* store, const char* device_name)

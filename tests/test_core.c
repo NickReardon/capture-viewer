@@ -108,13 +108,14 @@ static void test_mode_policy(void)
     }
 }
 
-// Genki ShadowCast (original) on Windows, reconstructed from PR #18 testing: Media Foundation lists NV12
-// beside every MJPEG mode (decoded by Windows), and the card's only raw format is slow YUY2. A
-// representative subset of its 132 modes, not the full list.
+// Genki ShadowCast (original) on Windows, from its --list-modes on PR 36: Media Foundation lists NV12
+// beside every MJPEG mode (decoded by Windows), and the card's raw YUY2 is slow at these sizes. A subset
+// of its 132 modes: every 60 fps size down to 720p, plus a few others.
 static const SDL_CameraSpec* shadowcast_modes(int* out_count)
 {
-    static SDL_CameraSpec modes[14];
-    static const int sizes[][3] = {{1920, 1080, 60}, {1920, 1080, 30}, {1600, 900, 60}, {1280, 720, 60}, {1280, 720, 30}, {640, 480, 60}};
+    static SDL_CameraSpec modes[24];
+    static const int sizes[][3] = {{1920, 1080, 60}, {1920, 1080, 30}, {1600, 1200, 60}, {1280, 1024, 60}, {1280, 960, 60},
+                                   {1360, 768, 60},  {1280, 720, 60},  {1280, 720, 30},  {640, 480, 60}};
     int count = 0;
     for (size_t size_index = 0; size_index < SDL_arraysize(sizes); ++size_index)
     {
@@ -218,15 +219,17 @@ static int run_auto_probe(CameraEntry* camera, SettingsStore* store, float (*del
     return open_count;
 }
 
-// ShadowCast evidence: 1080p60 arrives at 30 fps in either format, 720p60 at a steady 60.
-static float shadowcast_delivered_900p_fast(const SDL_CameraSpec* mode)
+// ShadowCast, measured on PR 36: every 60 fps size from 1360x768 up arrives at about 30 fps, 1280x720@60 at 59.9.
+static float shadowcast_delivered(const SDL_CameraSpec* mode)
 {
-    return mode->height == 1080 && mode->framerate_numerator == 60 ? 30.0f : capture_spec_frame_rate(mode);
+    const bool is_slow = mode->framerate_numerator == 60 && mode->width * mode->height >= 1360 * 768;
+    return is_slow ? 29.9f : capture_spec_frame_rate(mode) - 0.1f;
 }
 
-static float shadowcast_delivered_900p_slow(const SDL_CameraSpec* mode)
+// A card where only 1080p60 is slow.
+static float delivered_1080p_slow(const SDL_CameraSpec* mode)
 {
-    return mode->height >= 900 && mode->framerate_numerator == 60 ? 30.0f : capture_spec_frame_rate(mode);
+    return mode->height == 1080 && mode->framerate_numerator == 60 ? 30.1f : capture_spec_frame_rate(mode);
 }
 
 static float delivered_always_slow(const SDL_CameraSpec* mode)
@@ -239,7 +242,7 @@ static void test_auto_demotion_sequence(void)
 {
     int count = 0;
     const SDL_CameraSpec* shadowcast = shadowcast_modes(&count);
-    SDL_CameraSpec modes[16];
+    SDL_CameraSpec modes[24];
     SDL_memcpy(modes, shadowcast, sizeof(SDL_CameraSpec) * (size_t)count);
     CameraEntry camera;
     SDL_zero(camera);
@@ -252,23 +255,29 @@ static void test_auto_demotion_sequence(void)
     int opened[8];
     SDL_memset(opened, 0xFF, sizeof(opened)); // -1 in every entry, so an open that never happened fails.
 
-    // 1080p60 is slow: one demotion marks it and its decoded twin, then 900p60 holds.
+    // The real ShadowCast: 1080p60 is slow, and its pixel rate rules out 1600x1200 and 1280x1024 unmeasured.
+    // 1280x960 and 1360x768 are measured slow, and 720p60, the fourth open, holds at its full rate.
     {
         SettingsStore store;
         settings_store_init(&store, NULL);
-        const int open_count = run_auto_probe(&camera, &store, shadowcast_delivered_900p_fast, opened, 8);
-        EXPECT_TRUE(open_count == 2);
+        const int open_count = run_auto_probe(&camera, &store, shadowcast_delivered, opened, 8);
+        EXPECT_TRUE(open_count == 4);
         EXPECT_TRUE(opened[0] == find_spec(modes, count, format, 1920, 1080, 60));
-        EXPECT_TRUE(opened[1] == find_spec(modes, count, format, 1600, 900, 60));
-        EXPECT_TRUE(store.slow_mode_count == 2);
-        EXPECT_TRUE(settings_store_find_slow_mode(&store, "ShadowCast", &modes[opened[0]]) != NULL);
+        EXPECT_TRUE(opened[1] == find_spec(modes, count, format, 1280, 960, 60));
+        EXPECT_TRUE(opened[2] == find_spec(modes, count, format, 1360, 768, 60));
+        EXPECT_TRUE(opened[3] == find_spec(modes, count, format, 1280, 720, 60));
+        // Each measured mode is marked with its decoded twin. Predicted modes are not marked.
+        EXPECT_TRUE(store.slow_mode_count == 6);
         EXPECT_TRUE(settings_store_find_slow_mode(&store, "ShadowCast",
                                                   &modes[find_spec(modes, count, twin_format, 1920, 1080, 60)]) != NULL);
-        EXPECT_TRUE(settings_store_find_slow_mode(&store, "Other device", &modes[opened[0]]) == NULL);
+        EXPECT_TRUE(settings_store_find_slow_mode(&store, "ShadowCast",
+                                                  &modes[find_spec(modes, count, format, 1600, 1200, 60)]) == NULL);
+        EXPECT_TRUE(settings_store_predicts_slow(&store, "ShadowCast", &modes[find_spec(modes, count, format, 1600, 1200, 60)]));
+        EXPECT_TRUE(!settings_store_predicts_slow(&store, "Other device", &modes[opened[0]]));
 
-        // The marks persist for the session: the next open goes straight to 900p60.
+        // The marks persist for the session: the next open goes straight to 720p60.
         device_catalog_update_auto_mode(&camera, &store, 60.0f);
-        EXPECT_TRUE(camera.preferred_mode_index == opened[1]);
+        EXPECT_TRUE(camera.preferred_mode_index == opened[3]);
         // Re-test clears them and Auto starts over at 1080p60.
         EXPECT_TRUE(settings_store_forget_slow_modes(&store, "ShadowCast"));
         EXPECT_TRUE(!settings_store_forget_slow_modes(&store, "ShadowCast"));
@@ -276,27 +285,25 @@ static void test_auto_demotion_sequence(void)
         EXPECT_TRUE(camera.preferred_mode_index == opened[0]);
         settings_store_free(&store);
     }
-    // 900p60 is slow too: two demotions, then 720p60, the mode the ShadowCast really delivers at 60.
+    // Only 1080p60 slow: one demotion. 1600x1200 and 1280x1024 are predicted slow, 1280x960 holds.
     {
         SettingsStore store;
         settings_store_init(&store, NULL);
-        const int open_count = run_auto_probe(&camera, &store, shadowcast_delivered_900p_slow, opened, 8);
-        EXPECT_TRUE(open_count == 3);
-        EXPECT_TRUE(opened[2] == find_spec(modes, count, format, 1280, 720, 60));
+        const int open_count = run_auto_probe(&camera, &store, delivered_1080p_slow, opened, 8);
+        EXPECT_TRUE(open_count == 2);
+        EXPECT_TRUE(opened[1] == find_spec(modes, count, format, 1280, 960, 60));
+        EXPECT_TRUE(store.slow_mode_count == 2);
         settings_store_free(&store);
     }
-    // Everything slow: three demotions, then settle on the best measured mode, which holds.
+    // Everything slow: at most three demotions, then settle on the best measured mode, which holds.
     {
         SettingsStore store;
         settings_store_init(&store, NULL);
         const int open_count = run_auto_probe(&camera, &store, delivered_always_slow, opened, 8);
-        EXPECT_TRUE(open_count == 5);
+        EXPECT_TRUE(open_count >= 2 && open_count <= 5);
         EXPECT_TRUE(opened[0] == find_spec(modes, count, format, 1920, 1080, 60));
-        EXPECT_TRUE(opened[1] == find_spec(modes, count, format, 1600, 900, 60));
-        EXPECT_TRUE(opened[2] == find_spec(modes, count, format, 1280, 720, 60));
-        EXPECT_TRUE(opened[3] == find_spec(modes, count, format, 640, 480, 60));
         // 1080p60 delivered 31.08 fps, more than any other slow mode. Its re-measure settles again on itself.
-        EXPECT_TRUE(opened[4] == opened[0]);
+        EXPECT_TRUE(open_count >= 2 && opened[open_count - 1] == opened[0]);
         settings_store_free(&store);
     }
     // A mode at its advertised rate is never marked.

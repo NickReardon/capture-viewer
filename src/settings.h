@@ -174,6 +174,9 @@ bool settings_store_mark_slow_mode(SettingsStore* store, const CameraEntry* came
                                    float delivered_frame_rate);
 const SlowMode* settings_store_find_slow_mode(const SettingsStore* store, const char* device_name,
                                               const SDL_CameraSpec* mode);
+// True when a slow mark of the same format on this device delivered fewer pixels per second than mode
+// needs to reach CAPTURE_UNDER_DELIVERY_RATIO of its rate. Auto skips such modes without measuring them.
+bool settings_store_predicts_slow(const SettingsStore* store, const char* device_name, const SDL_CameraSpec* mode);
 // Removes every mark for the device. Returns true when there were any.
 bool settings_store_forget_slow_modes(SettingsStore* store, const char* device_name);
 // Auto demotions per open before Auto settles on the best measured mode (ADR 0007).
