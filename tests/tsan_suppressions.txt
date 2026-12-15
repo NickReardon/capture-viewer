@@ -1,0 +1,8 @@
+# ThreadSanitizer suppressions for the full-app replay test. Third-party code only, never our own.
+#
+# lavapipe (Mesa's software Vulkan driver, used where CI has no GPU) is not built with TSan. It syncs its
+# worker threads with futexes TSan cannot see, so TSan reports races on its own fence mutexes and
+# condition variables. Every reported stack is inside libvulkan_lvp.so.
+# Ceiling: hides real races inside lavapipe too, and only matches while Mesa ships lavapipe under this
+# library name. Upgrade: run the full-app test on a GPU runner, or on a TSan-built Mesa, and drop this.
+race:libvulkan_lvp.so
