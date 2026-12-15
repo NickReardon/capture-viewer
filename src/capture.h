@@ -110,6 +110,7 @@ typedef struct CaptureRangeDetector
     // For the log line that reports the verdict.
     int sampled_frame_count;
     int flat_frame_count;
+    int outside_frame_count;   // Non-flat frames with at least one sample outside.
     int darkest_luma;
     int brightest_luma;
     int peak_outside_permille; // Largest share of one frame's samples outside, in tenths of a percent.

@@ -314,17 +314,21 @@ CaptureSample capture_frame_sample(const CaptureFrame* frame, int x, int y)
     return sample;
 }
 
-// A 32x18 grid is 576 reads per frame, negligible next to the frame's upload.
+// A 64x36 grid is 2304 reads per frame for 5 s, negligible next to the frame's upload. Dense enough that
+// a small share of extreme pixels, such as a HUD's black outlines, still lands on several samples.
 // Ceiling: only the first 5 s after a mode opens are sampled, so a source that shows no deep black or
 // bright white in that window is not switched. Upgrade: rerun on scene changes, or a longer window.
-#define RANGE_GRID_COLUMNS 32
-#define RANGE_GRID_ROWS 18
+#define RANGE_GRID_COLUMNS 64
+#define RANGE_GRID_ROWS 36
 // Clearly outside limited range: 8 levels past 16 and 235, beyond codec noise around limited black and white.
 #define RANGE_FULL_BLACK_MAXIMUM 7
 #define RANGE_FULL_WHITE_MINIMUM 248
-// A frame is evidence when at least 1% of its samples are outside. A flat frame, such as a black
-// no-signal screen, is never evidence: its level says nothing about how the device encodes black.
-#define RANGE_EVIDENCE_SAMPLE_PERCENT 1
+// A frame is evidence when at least 0.3% of its samples (7 of 2304) are outside. Limited range video
+// has no values that far out, so a few samples are enough. Measured on the ShadowCast (YUY2, Windows):
+// full range game content reached 0-255 with only 0.6-1.0% of samples outside, below an earlier 1% bar.
+// A flat frame, such as a black no-signal screen, is never evidence: its level says nothing about how the
+// device encodes black.
+#define RANGE_EVIDENCE_SAMPLE_PERMILLE 3
 #define RANGE_FLAT_FRAME_SPREAD 16
 #define RANGE_EVIDENCE_FRAMES_NEEDED 10
 
@@ -338,11 +342,13 @@ static void capture_range_detector_log_verdict(const CaptureRangeDetector* detec
 {
     LOG_INFO(LOG_CHANNEL_DIAGNOSTICS,
              "Range detection %s: %d frames sampled (%d flat), %d of %d evidence frames needed, luma %d-%d, "
-             "peak %d.%d%% of samples at or below %d or at or above %d (evidence needs %d%%)",
+             "%d frames with any sample outside, peak %d.%d%% of samples at or below %d or at or above %d "
+             "(evidence needs %d.%d%%)",
              verdict, detector->sampled_frame_count, detector->flat_frame_count, detector->evidence_frame_count,
              RANGE_EVIDENCE_FRAMES_NEEDED, detector->sampled_frame_count > 0 ? detector->darkest_luma : 0,
-             detector->brightest_luma, detector->peak_outside_permille / 10, detector->peak_outside_permille % 10,
-             RANGE_FULL_BLACK_MAXIMUM, RANGE_FULL_WHITE_MINIMUM, RANGE_EVIDENCE_SAMPLE_PERCENT);
+             detector->brightest_luma, detector->outside_frame_count, detector->peak_outside_permille / 10,
+             detector->peak_outside_permille % 10, RANGE_FULL_BLACK_MAXIMUM, RANGE_FULL_WHITE_MINIMUM,
+             RANGE_EVIDENCE_SAMPLE_PERMILLE / 10, RANGE_EVIDENCE_SAMPLE_PERMILLE % 10);
 }
 
 bool capture_range_detector_add_frame(CaptureRangeDetector* detector, const CaptureFrame* frame, Uint64 now_ns)
@@ -391,7 +397,11 @@ bool capture_range_detector_add_frame(CaptureRangeDetector* detector, const Capt
         return false;
     }
     detector->peak_outside_permille = SDL_max(detector->peak_outside_permille, outside_count * 1000 / sample_count);
-    if (outside_count * 100 < sample_count * RANGE_EVIDENCE_SAMPLE_PERCENT)
+    if (outside_count > 0)
+    {
+        ++detector->outside_frame_count;
+    }
+    if (outside_count * 1000 < sample_count * RANGE_EVIDENCE_SAMPLE_PERMILLE)
     {
         return false;
     }

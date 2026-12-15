@@ -990,6 +990,22 @@ static void test_range_detection(void)
     EXPECT_TRUE(feed_detector(&detector, &frame, 50, &now_ns) == 1);
     EXPECT_TRUE(detector.is_finished && detector.found_full_range);
 
+    // Mostly mid-tone content with a few true black pixels, as measured on the ShadowCast: 0.6% of
+    // samples at 0 is evidence, 0.26% is not.
+    capture_range_detector_reset(&detector);
+    fill_luma_ramp(&frame, 40, 200);
+    for (int index = 0; index < 6; ++index)
+    {
+        frame.luma_plane[(size_t)index * 101] = 0;
+    }
+    EXPECT_TRUE(feed_detector(&detector, &frame, 400, &now_ns) == 0);
+    capture_range_detector_reset(&detector);
+    for (int index = 0; index < 14; ++index)
+    {
+        frame.luma_plane[(size_t)index * 101] = 0;
+    }
+    EXPECT_TRUE(feed_detector(&detector, &frame, 50, &now_ns) == 1);
+
     // A flat black frame, such as a no-signal screen, is not evidence.
     capture_range_detector_reset(&detector);
     SDL_memset(frame.luma_plane, 0, (size_t)frame.width * (size_t)frame.height);
