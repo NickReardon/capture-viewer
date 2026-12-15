@@ -23,6 +23,44 @@ void settings_set_defaults(Settings* settings)
     settings->active_profile_index = -1;
 }
 
+bool settings_default_screenshot_folder(char* out_folder, size_t out_folder_size)
+{
+    // Resolved once: the overlay asks every frame and SDL_GetPrefPath creates its folder on each call.
+    static char default_folder[SCREENSHOT_FOLDER_CAPACITY];
+    static bool is_resolved = false;
+    if (!is_resolved)
+    {
+        is_resolved = true;
+        const char* pictures = SDL_GetUserFolder(SDL_FOLDER_PICTURES);
+        char* preferences = pictures == NULL ? SDL_GetPrefPath(NULL, "capture-viewer") : NULL;
+        // SDL ends both folders with a separator.
+        const int length = pictures != NULL      ? SDL_snprintf(default_folder, sizeof(default_folder), "%sCapture Viewer", pictures)
+                           : preferences != NULL ? SDL_snprintf(default_folder, sizeof(default_folder), "%sscreenshots", preferences)
+                                                 : -1;
+        SDL_free(preferences);
+        if (length <= 0 || (size_t)length >= sizeof(default_folder))
+        {
+            default_folder[0] = '\0';
+        }
+    }
+    return SDL_strlcpy(out_folder, default_folder, out_folder_size) < out_folder_size && default_folder[0] != '\0';
+}
+
+bool settings_screenshot_file_path(const char* folder, const SDL_DateTime* time, char* out_path, size_t out_path_size)
+{
+    const size_t folder_length = SDL_strlen(folder);
+    const bool has_separator = folder_length > 0 && (folder[folder_length - 1] == '/' || folder[folder_length - 1] == '\\');
+#ifdef SDL_PLATFORM_WINDOWS
+    const char* separator = has_separator ? "" : "\\";
+#else
+    const char* separator = has_separator ? "" : "/";
+#endif
+    const int length = SDL_snprintf(out_path, out_path_size, "%s%scapture-viewer_%04d-%02d-%02d_%02d-%02d-%02d-%03d.png",
+                                    folder, separator, time->year, time->month, time->day, time->hour, time->minute,
+                                    time->second, time->nanosecond / 1000000);
+    return length > 0 && (size_t)length < out_path_size;
+}
+
 // Device catalog
 
 static void device_catalog_free_cameras(DeviceCatalog* catalog)
@@ -369,7 +407,9 @@ const char* const command_line_usage =
     "  --undo-range-switch          Test: undo an automatic switch to full range 1 s after it happens\n"
     "  --run-seconds <s>            Run for <s> seconds after the mode opens, print a summary line, exit\n"
     "  --screenshot <file.png>      Save one frame at source resolution, then exit unless --run-seconds is longer\n"
-    "  --screenshot-after <s>       Seconds after the mode opens before the screenshot (default 3)\n"
+    "  --screenshot-window <file.png> Save what the window shows, video and overlay, at window size, then exit\n"
+    "                               unless --run-seconds is longer\n"
+    "  --screenshot-after <s>       Seconds after the mode opens before either screenshot (default 3)\n"
     "  --dump-yuv <prefix>          With --screenshot, also write the raw luma and CbCr planes\n"
     "  --help                       Show this text\n"
     "Exit codes: 0 ok, 1 startup failure, 2 bad arguments or no matching device or mode,\n"
@@ -518,7 +558,7 @@ static bool settings_option_takes_value(const char* argument)
 {
     static const char* const options_with_values[] = {
         "--device", "--mode", "--range", "--matrix", "--audio-delay", "--run-seconds",
-        "--screenshot", "--screenshot-after", "--dump-yuv", "--input-frame", "--replay", "--replay-end",
+        "--screenshot", "--screenshot-window", "--screenshot-after", "--dump-yuv", "--input-frame", "--replay", "--replay-end",
     };
     for (size_t option_index = 0; option_index < SDL_arraysize(options_with_values); ++option_index)
     {
@@ -623,6 +663,11 @@ bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_
         {
             is_valid = SDL_strlcpy(out_options->screenshot_path, value, sizeof(out_options->screenshot_path)) <
                        sizeof(out_options->screenshot_path);
+        }
+        else if (SDL_strcmp(argument, "--screenshot-window") == 0)
+        {
+            is_valid = SDL_strlcpy(out_options->window_screenshot_path, value, sizeof(out_options->window_screenshot_path)) <
+                       sizeof(out_options->window_screenshot_path);
         }
         else if (SDL_strcmp(argument, "--screenshot-after") == 0)
         {
@@ -870,7 +915,8 @@ void settings_store_apply_changes(SettingsStore* store, Settings* settings, cons
         settings_store_record_device_names(store, settings, previous, catalog, camera, now_ns);
     }
     if (settings->audio_input_follows_camera != previous->audio_input_follows_camera ||
-        settings->overlay_visible != previous->overlay_visible)
+        settings->overlay_visible != previous->overlay_visible ||
+        SDL_strcmp(settings->screenshot_folder, previous->screenshot_folder) != 0)
     {
         settings_store_mark_dirty(store, now_ns);
     }
@@ -1069,6 +1115,7 @@ static char* settings_store_to_json(const SettingsStore* store, const Settings* 
         cJSON_AddStringToObject(root, "audio_input", store->audio_input_name) != NULL &&
         cJSON_AddStringToObject(root, "audio_output", store->audio_output_name) != NULL &&
         cJSON_AddBoolToObject(root, "overlay_visible", settings->overlay_visible) != NULL &&
+        cJSON_AddStringToObject(root, "screenshot_folder", settings->screenshot_folder) != NULL &&
         cJSON_AddNumberToObject(root, "profile_use_counter", (double)store->use_counter) != NULL;
     cJSON* profiles = built ? cJSON_AddArrayToObject(root, "profiles") : NULL;
     if (profiles == NULL)
@@ -1236,6 +1283,7 @@ static bool settings_store_from_json(SettingsStore* store, Settings* settings, c
     settings_json_read_string(root, "audio_input", store->audio_input_name, sizeof(store->audio_input_name));
     settings_json_read_string(root, "audio_output", store->audio_output_name, sizeof(store->audio_output_name));
     settings_json_read_bool(root, "overlay_visible", &settings->overlay_visible);
+    settings_json_read_string(root, "screenshot_folder", settings->screenshot_folder, sizeof(settings->screenshot_folder));
     double counter = 0.0;
     if (settings_json_read_number(root, "profile_use_counter", 0.0, 9007199254740992.0, &counter))
     {
@@ -1934,6 +1982,18 @@ static void overlay_draw_status(const OverlayStatus* status)
     igText("Audio: %s", status->audio_state);
 }
 
+static void overlay_draw_screenshot_controls(Settings* settings)
+{
+    char default_folder[SCREENSHOT_FOLDER_CAPACITY];
+    if (!settings_default_screenshot_folder(default_folder, sizeof(default_folder)))
+    {
+        default_folder[0] = '\0';
+    }
+    igInputTextWithHint("Folder", default_folder, settings->screenshot_folder, sizeof(settings->screenshot_folder), 0, NULL,
+                        NULL);
+    igTextDisabled("F12 saves what the window shows, this overlay included. Empty uses the default folder.");
+}
+
 void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
                            const OverlayStatus* status)
 {
@@ -1953,10 +2013,12 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
             overlay_draw_range_switch_notice(settings);
         }
         overlay_draw_color_controls(settings);
+        igSeparatorText("Screenshots");
+        overlay_draw_screenshot_controls(settings);
         igSeparatorText("Status");
         overlay_draw_status(status);
         igSeparator();
-        igTextDisabled("F1 hide this overlay   F11 or Alt+Enter fullscreen");
+        igTextDisabled("F1 hide this overlay   F11 or Alt+Enter fullscreen   F12 screenshot");
         igPopItemWidth();
     }
     igEnd();
@@ -1973,6 +2035,23 @@ void settings_draw_range_hint(void)
     if (igBegin("Range hint", NULL, flags))
     {
         igText("Switched to full range. Press F1, then Undo, to go back.");
+    }
+    igEnd();
+}
+
+void settings_draw_screenshot_notice(const char* text)
+{
+    const ImGuiIO* io = igGetIO_Nil();
+    const ImVec2_c position = {io->DisplaySize.x - 12.0f, io->DisplaySize.y - 12.0f};
+    const ImVec2_c pivot = {1.0f, 1.0f};
+    igSetNextWindowPos(position, ImGuiCond_Always, pivot);
+    igSetNextWindowBgAlpha(0.75f);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                   ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing |
+                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav;
+    if (igBegin("Screenshot notice", NULL, flags))
+    {
+        igTextUnformatted(text, NULL);
     }
     igEnd();
 }

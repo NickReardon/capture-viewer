@@ -175,4 +175,14 @@ if(BUILD_TESTING)
         ENVIRONMENT "${replay_run_environment}"
         SKIP_REGULAR_EXPRESSION "No GPU device on this machine"
     )
+    # Full-window screenshot with the overlay shown (issue #14): second draw, download, save thread.
+    add_test(NAME capture_viewer_window_screenshot
+        COMMAND ${CMAKE_COMMAND} -DAPP=$<TARGET_FILE:capture_viewer>
+            -DREPLAY_FILE=${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replay_nv12_64x36_30fps_tone.avi
+            -DSECONDS=2 -DWINDOW_SCREENSHOT=${CMAKE_CURRENT_BINARY_DIR}/window_screenshot.png
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_replay.cmake)
+    set_tests_properties(capture_viewer_window_screenshot PROPERTIES
+        ENVIRONMENT "${replay_run_environment}"
+        SKIP_REGULAR_EXPRESSION "No GPU device on this machine"
+    )
 endif()

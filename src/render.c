@@ -5,6 +5,8 @@
 
 #include <SDL3/SDL.h>
 
+#include <stdatomic.h>
+
 // D3D12 copies texture rows at 256-byte pitch and 512-byte placement alignment. Staging the upload in
 // that layout keeps SDL on its direct copy path instead of realigning through a temporary buffer.
 #define RENDER_UPLOAD_ROW_ALIGNMENT 256u
@@ -14,6 +16,34 @@ static Uint32 render_align(Uint32 value, Uint32 alignment)
 {
     return (value + alignment - 1u) & ~(alignment - 1u);
 }
+
+#define RENDER_SCREENSHOT_PATH_CAPACITY 1024
+
+typedef enum RenderWindowScreenshotPhase
+{
+    RENDER_WINDOW_SCREENSHOT_REQUESTED,   // Waiting for the next presented frame.
+    RENDER_WINDOW_SCREENSHOT_DOWNLOADING, // Submitted, fence not yet signaled.
+    RENDER_WINDOW_SCREENSHOT_SAVING,      // Worker thread encodes and writes the PNG.
+    RENDER_WINDOW_SCREENSHOT_FAILED
+} RenderWindowScreenshotPhase;
+
+struct RenderWindowScreenshot
+{
+    RenderWindowScreenshotPhase phase;
+    char path[RENDER_SCREENSHOT_PATH_CAPACITY];
+    SDL_GPUFence* fence;
+    Uint32 width;
+    Uint32 height;
+    Uint32 row_pitch;
+    SDL_PixelFormat surface_format;
+    // Owned by the worker thread from its creation until is_done is set.
+    SDL_Surface* surface;
+    bool succeeded;
+    SDL_Thread* save_thread;
+    atomic_bool is_done;
+};
+
+static void render_window_screenshot_free(RenderContext* context, RenderWindowScreenshot* screenshot);
 
 // Pure helpers
 
@@ -285,6 +315,23 @@ cleanup:
     return succeeded;
 }
 
+// Releasing a color target that has been drawn to trips a lock-order inversion inside SDL's Vulkan
+// backend (SDL 3.4.8). Destroying the texture, which SDL defers to its next cleanup, takes the dispose
+// lock and then the framebuffer cache lock to drop the texture's framebuffers. Releasing the window's
+// swapchain takes them in the other order. Both run on the calling thread, and every GPU call here is on
+// the main thread, so it cannot deadlock, but ThreadSanitizer reports it. SDL is not instrumented, so a
+// report names only our frames above the function that calls SDL: tests/tsan_suppressions.txt matches
+// render_shutdown, which is why the SDL calls that run that cleanup sit one level below it. Runtime
+// releases (render_ensure_window_capture growing, render_save_screenshot) are not covered, and CI runs
+// neither under ThreadSanitizer.
+// Ceiling: relies on Debug builds keeping this function out of line. Upgrade: drop it and the
+// suppression once SDL orders those locks consistently.
+static void render_destroy_device(RenderContext* context)
+{
+    SDL_ReleaseWindowFromGPUDevice(context->device, context->window);
+    SDL_DestroyGPUDevice(context->device);
+}
+
 bool render_init(RenderContext* context, SDL_Window* window)
 {
     SDL_zerop(context);
@@ -361,6 +408,18 @@ void render_shutdown(RenderContext* context)
         return;
     }
     SDL_WaitForGPUIdle(context->device);
+    if (context->window_screenshot != NULL)
+    {
+        render_window_screenshot_free(context, context->window_screenshot);
+    }
+    if (context->window_capture_buffer != NULL)
+    {
+        SDL_ReleaseGPUTransferBuffer(context->device, context->window_capture_buffer);
+    }
+    if (context->window_capture_texture != NULL)
+    {
+        SDL_ReleaseGPUTexture(context->device, context->window_capture_texture);
+    }
     if (context->upload_buffer != NULL)
     {
         SDL_ReleaseGPUTransferBuffer(context->device, context->upload_buffer);
@@ -381,8 +440,7 @@ void render_shutdown(RenderContext* context)
     {
         SDL_ReleaseGPUGraphicsPipeline(context->device, context->video_pipeline);
     }
-    SDL_ReleaseWindowFromGPUDevice(context->device, context->window);
-    SDL_DestroyGPUDevice(context->device);
+    render_destroy_device(context);
     SDL_zerop(context);
 }
 
@@ -520,6 +578,158 @@ static bool render_upload_frame(RenderContext* context, SDL_GPUCommandBuffer* co
 
 // Frame
 
+// Draws the latest uploaded frame fitted into the target, then the overlay over the whole target.
+static void render_draw_scene(RenderContext* context, SDL_GPUCommandBuffer* command_buffer, SDL_GPURenderPass* render_pass,
+                              Uint32 target_width, Uint32 target_height, const RenderColorConversion* color,
+                              const RenderOverlay* overlay)
+{
+    if (context->has_video)
+    {
+        const SDL_FRect fit_rect = render_compute_fit_rect(context->luma_texture_width, context->luma_texture_height,
+                                                           (int)target_width, (int)target_height);
+        const SDL_GPUViewport viewport = {fit_rect.x, fit_rect.y, fit_rect.w, fit_rect.h, 0.0f, 1.0f};
+        const SDL_GPUTextureSamplerBinding sampler_bindings[2] = {
+            {context->luma_texture, context->bilinear_sampler},
+            {context->chroma_texture, context->bilinear_sampler},
+        };
+        SDL_BindGPUGraphicsPipeline(render_pass, context->video_pipeline);
+        SDL_SetGPUViewport(render_pass, &viewport);
+        SDL_BindGPUFragmentSamplers(render_pass, 0, sampler_bindings, 2);
+        SDL_PushGPUFragmentUniformData(command_buffer, 0, color, sizeof(*color));
+        SDL_DrawGPUPrimitives(render_pass, 3, 1, 0, 0);
+
+        // Restore the full viewport for the overlay.
+        const SDL_GPUViewport full_viewport = {0.0f, 0.0f, (float)target_width, (float)target_height, 0.0f, 1.0f};
+        SDL_SetGPUViewport(render_pass, &full_viewport);
+    }
+    if (overlay != NULL && overlay->draw != NULL)
+    {
+        overlay->draw(command_buffer, render_pass);
+    }
+}
+
+static SDL_GPURenderPass* render_begin_cleared_pass(SDL_GPUCommandBuffer* command_buffer, SDL_GPUTexture* target)
+{
+    SDL_GPUColorTargetInfo color_target;
+    SDL_zero(color_target);
+    color_target.texture = target;
+    color_target.clear_color.a = 1.0f;
+    color_target.load_op = SDL_GPU_LOADOP_CLEAR;
+    color_target.store_op = SDL_GPU_STOREOP_STORE;
+    return SDL_BeginGPURenderPass(command_buffer, &color_target, 1, NULL);
+}
+
+static SDL_PixelFormat render_surface_format_for(SDL_GPUTextureFormat texture_format);
+
+// Grows the offscreen texture and download buffer to cover width x height, and never shrinks them, so
+// they are released only when the window grows between screenshots and at shutdown.
+// Ceiling: a release at runtime trips SDL's lock-order inversion under ThreadSanitizer (see
+// render_destroy_device). Upgrade: create both at the display size on the first request.
+static bool render_ensure_window_capture(RenderContext* context, Uint32 width, Uint32 height)
+{
+    if (context->window_capture_texture == NULL || context->window_capture_texture_width < width ||
+        context->window_capture_texture_height < height)
+    {
+        const Uint32 texture_width = SDL_max(width, context->window_capture_texture_width);
+        const Uint32 texture_height = SDL_max(height, context->window_capture_texture_height);
+        if (context->window_capture_texture != NULL)
+        {
+            SDL_ReleaseGPUTexture(context->device, context->window_capture_texture);
+            context->window_capture_texture = NULL;
+        }
+        SDL_GPUTextureCreateInfo texture_info;
+        SDL_zero(texture_info);
+        texture_info.type = SDL_GPU_TEXTURETYPE_2D;
+        // Both pipelines target the swapchain format, so the copy of the window uses it too.
+        texture_info.format = render_swapchain_format(context);
+        texture_info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+        texture_info.width = texture_width;
+        texture_info.height = texture_height;
+        texture_info.layer_count_or_depth = 1;
+        texture_info.num_levels = 1;
+        context->window_capture_texture = SDL_CreateGPUTexture(context->device, &texture_info);
+        if (context->window_capture_texture == NULL)
+        {
+            LOG_ERROR(LOG_CHANNEL_RENDER, "Window screenshot texture %ux%u failed: %s", (unsigned)texture_width,
+                      (unsigned)texture_height, SDL_GetError());
+            context->window_capture_texture_width = 0;
+            context->window_capture_texture_height = 0;
+            return false;
+        }
+        context->window_capture_texture_width = texture_width;
+        context->window_capture_texture_height = texture_height;
+        LOG_INFO(LOG_CHANNEL_RENDER, "Window screenshot texture %ux%u", (unsigned)texture_width, (unsigned)texture_height);
+    }
+    const Uint32 buffer_size = render_align(width * 4u, RENDER_UPLOAD_ROW_ALIGNMENT) * height;
+    if (context->window_capture_buffer == NULL || context->window_capture_buffer_size < buffer_size)
+    {
+        if (context->window_capture_buffer != NULL)
+        {
+            SDL_ReleaseGPUTransferBuffer(context->device, context->window_capture_buffer);
+            context->window_capture_buffer = NULL;
+        }
+        SDL_GPUTransferBufferCreateInfo buffer_info;
+        SDL_zero(buffer_info);
+        buffer_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+        buffer_info.size = buffer_size;
+        context->window_capture_buffer = SDL_CreateGPUTransferBuffer(context->device, &buffer_info);
+        if (context->window_capture_buffer == NULL)
+        {
+            LOG_ERROR(LOG_CHANNEL_RENDER, "Window screenshot download buffer failed: %s", SDL_GetError());
+            context->window_capture_buffer_size = 0;
+            return false;
+        }
+        context->window_capture_buffer_size = buffer_size;
+    }
+    return true;
+}
+
+// Records the second draw of this frame into the offscreen texture and its download. Returns false,
+// recording nothing, when the resources are missing.
+static bool render_record_window_capture(RenderContext* context, SDL_GPUCommandBuffer* command_buffer, Uint32 width,
+                                         Uint32 height, const RenderColorConversion* color, const RenderOverlay* overlay)
+{
+    RenderWindowScreenshot* screenshot = context->window_screenshot;
+    screenshot->surface_format = render_surface_format_for(render_swapchain_format(context));
+    if (screenshot->surface_format == SDL_PIXELFORMAT_UNKNOWN)
+    {
+        LOG_ERROR(LOG_CHANNEL_RENDER, "Window screenshot unsupported for swapchain format %d",
+                  (int)render_swapchain_format(context));
+        return false;
+    }
+    if (!render_ensure_window_capture(context, width, height))
+    {
+        return false;
+    }
+    screenshot->width = width;
+    screenshot->height = height;
+    screenshot->row_pitch = render_align(width * 4u, RENDER_UPLOAD_ROW_ALIGNMENT);
+
+    // The texture may be larger than the window after it shrank. The clear covers all of it, the scene
+    // and the download only the window's part.
+    SDL_GPURenderPass* render_pass = render_begin_cleared_pass(command_buffer, context->window_capture_texture);
+    const SDL_GPUViewport viewport = {0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f};
+    SDL_SetGPUViewport(render_pass, &viewport);
+    render_draw_scene(context, command_buffer, render_pass, width, height, color, overlay);
+    SDL_EndGPURenderPass(render_pass);
+
+    SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(command_buffer);
+    SDL_GPUTextureRegion source;
+    SDL_zero(source);
+    source.texture = context->window_capture_texture;
+    source.w = width;
+    source.h = height;
+    source.d = 1;
+    SDL_GPUTextureTransferInfo destination;
+    SDL_zero(destination);
+    destination.transfer_buffer = context->window_capture_buffer;
+    destination.pixels_per_row = screenshot->row_pitch / 4u;
+    destination.rows_per_layer = height;
+    SDL_DownloadFromGPUTexture(copy_pass, &source, &destination);
+    SDL_EndGPUCopyPass(copy_pass);
+    return true;
+}
+
 RenderResult render_frame(RenderContext* context, const CaptureFrame* new_frame, const RenderColorConversion* color,
                           const RenderOverlay* overlay)
 {
@@ -556,39 +766,31 @@ RenderResult render_frame(RenderContext* context, const CaptureFrame* new_frame,
         overlay->prepare(command_buffer);
     }
 
-    SDL_GPUColorTargetInfo color_target;
-    SDL_zero(color_target);
-    color_target.texture = swapchain_texture;
-    color_target.clear_color.a = 1.0f;
-    color_target.load_op = SDL_GPU_LOADOP_CLEAR;
-    color_target.store_op = SDL_GPU_STOREOP_STORE;
-    SDL_GPURenderPass* render_pass = SDL_BeginGPURenderPass(command_buffer, &color_target, 1, NULL);
-
-    if (context->has_video)
-    {
-        const SDL_FRect fit_rect = render_compute_fit_rect(context->luma_texture_width, context->luma_texture_height,
-                                                           (int)swapchain_width, (int)swapchain_height);
-        const SDL_GPUViewport viewport = {fit_rect.x, fit_rect.y, fit_rect.w, fit_rect.h, 0.0f, 1.0f};
-        const SDL_GPUTextureSamplerBinding sampler_bindings[2] = {
-            {context->luma_texture, context->bilinear_sampler},
-            {context->chroma_texture, context->bilinear_sampler},
-        };
-        SDL_BindGPUGraphicsPipeline(render_pass, context->video_pipeline);
-        SDL_SetGPUViewport(render_pass, &viewport);
-        SDL_BindGPUFragmentSamplers(render_pass, 0, sampler_bindings, 2);
-        SDL_PushGPUFragmentUniformData(command_buffer, 0, color, sizeof(*color));
-        SDL_DrawGPUPrimitives(render_pass, 3, 1, 0, 0);
-
-        // Restore the full viewport for the overlay.
-        const SDL_GPUViewport full_viewport = {0.0f, 0.0f, (float)swapchain_width, (float)swapchain_height, 0.0f, 1.0f};
-        SDL_SetGPUViewport(render_pass, &full_viewport);
-    }
-    if (overlay != NULL && overlay->draw != NULL)
-    {
-        overlay->draw(command_buffer, render_pass);
-    }
+    SDL_GPURenderPass* render_pass = render_begin_cleared_pass(command_buffer, swapchain_texture);
+    render_draw_scene(context, command_buffer, render_pass, swapchain_width, swapchain_height, color, overlay);
     SDL_EndGPURenderPass(render_pass);
 
+    // A requested screenshot draws the same scene a second time. Only that frame pays for it.
+    RenderWindowScreenshot* screenshot = context->window_screenshot;
+    const bool is_capturing = screenshot != NULL && screenshot->phase == RENDER_WINDOW_SCREENSHOT_REQUESTED;
+    if (is_capturing &&
+        !render_record_window_capture(context, command_buffer, swapchain_width, swapchain_height, color, overlay))
+    {
+        screenshot->phase = RENDER_WINDOW_SCREENSHOT_FAILED;
+    }
+
+    if (is_capturing && screenshot->phase == RENDER_WINDOW_SCREENSHOT_REQUESTED)
+    {
+        screenshot->fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command_buffer);
+        if (screenshot->fence == NULL)
+        {
+            LOG_ERROR(LOG_CHANNEL_RENDER, "SDL_SubmitGPUCommandBufferAndAcquireFence failed: %s", SDL_GetError());
+            screenshot->phase = RENDER_WINDOW_SCREENSHOT_FAILED;
+            return RENDER_RESULT_FAILED;
+        }
+        screenshot->phase = RENDER_WINDOW_SCREENSHOT_DOWNLOADING;
+        return RENDER_RESULT_PRESENTED;
+    }
     if (!SDL_SubmitGPUCommandBuffer(command_buffer))
     {
         LOG_ERROR(LOG_CHANNEL_RENDER, "SDL_SubmitGPUCommandBuffer failed: %s", SDL_GetError());
@@ -665,23 +867,9 @@ bool render_save_screenshot(RenderContext* context, const RenderColorConversion*
         LOG_ERROR(LOG_CHANNEL_RENDER, "SDL_AcquireGPUCommandBuffer failed: %s", SDL_GetError());
         goto cleanup;
     }
-    SDL_GPUColorTargetInfo color_target;
-    SDL_zero(color_target);
-    color_target.texture = target;
-    color_target.clear_color.a = 1.0f;
-    color_target.load_op = SDL_GPU_LOADOP_CLEAR;
-    color_target.store_op = SDL_GPU_STOREOP_STORE;
-    SDL_GPURenderPass* render_pass = SDL_BeginGPURenderPass(command_buffer, &color_target, 1, NULL);
-    const SDL_GPUViewport viewport = {0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f};
-    const SDL_GPUTextureSamplerBinding sampler_bindings[2] = {
-        {context->luma_texture, context->bilinear_sampler},
-        {context->chroma_texture, context->bilinear_sampler},
-    };
-    SDL_BindGPUGraphicsPipeline(render_pass, context->video_pipeline);
-    SDL_SetGPUViewport(render_pass, &viewport);
-    SDL_BindGPUFragmentSamplers(render_pass, 0, sampler_bindings, 2);
-    SDL_PushGPUFragmentUniformData(command_buffer, 0, color, sizeof(*color));
-    SDL_DrawGPUPrimitives(render_pass, 3, 1, 0, 0);
+    // At source size the fit rectangle is the whole target.
+    SDL_GPURenderPass* render_pass = render_begin_cleared_pass(command_buffer, target);
+    render_draw_scene(context, command_buffer, render_pass, width, height, color, NULL);
     SDL_EndGPURenderPass(render_pass);
 
     SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(command_buffer);
@@ -745,4 +933,141 @@ cleanup:
         SDL_ReleaseGPUTexture(context->device, target);
     }
     return succeeded;
+}
+
+// Full-window screenshot
+
+static void render_window_screenshot_free(RenderContext* context, RenderWindowScreenshot* screenshot)
+{
+    if (screenshot->save_thread != NULL)
+    {
+        SDL_WaitThread(screenshot->save_thread, NULL);
+    }
+    if (screenshot->fence != NULL)
+    {
+        SDL_ReleaseGPUFence(context->device, screenshot->fence);
+    }
+    SDL_DestroySurface(screenshot->surface);
+    SDL_free(screenshot);
+}
+
+// Worker thread: PNG encoding of a large window takes tens of milliseconds, too long for the main thread.
+static int SDLCALL render_window_screenshot_save(void* user_data)
+{
+    RenderWindowScreenshot* screenshot = (RenderWindowScreenshot*)user_data;
+    // The window is opaque, so drop the alpha channel instead of storing a constant one.
+    SDL_Surface* opaque = SDL_ConvertSurface(screenshot->surface, SDL_PIXELFORMAT_RGB24);
+    screenshot->succeeded = opaque != NULL && SDL_SavePNG(opaque, screenshot->path);
+    if (!screenshot->succeeded)
+    {
+        LOG_ERROR(LOG_CHANNEL_RENDER, "Saving window screenshot %s failed: %s", screenshot->path, SDL_GetError());
+    }
+    SDL_DestroySurface(opaque);
+    atomic_store(&screenshot->is_done, true);
+    return 0;
+}
+
+bool render_request_window_screenshot(RenderContext* context, const char* path)
+{
+    if (context->window_screenshot != NULL)
+    {
+        LOG_WARNING(LOG_CHANNEL_RENDER, "Window screenshot ignored, the previous one is still in progress");
+        return false;
+    }
+    RenderWindowScreenshot* screenshot = (RenderWindowScreenshot*)SDL_calloc(1, sizeof(RenderWindowScreenshot));
+    if (screenshot == NULL)
+    {
+        return false;
+    }
+    if (SDL_strlcpy(screenshot->path, path, sizeof(screenshot->path)) >= sizeof(screenshot->path))
+    {
+        LOG_ERROR(LOG_CHANNEL_RENDER, "Window screenshot path too long: %s", path);
+        SDL_free(screenshot);
+        return false;
+    }
+    screenshot->phase = RENDER_WINDOW_SCREENSHOT_REQUESTED;
+    atomic_init(&screenshot->is_done, false);
+    context->window_screenshot = screenshot;
+    return true;
+}
+
+// Copies the downloaded rows into a surface and hands it to the worker thread. Returns false on failure.
+static bool render_window_screenshot_start_save(RenderContext* context, RenderWindowScreenshot* screenshot)
+{
+    const Uint8* mapped = (const Uint8*)SDL_MapGPUTransferBuffer(context->device, context->window_capture_buffer, false);
+    if (mapped == NULL)
+    {
+        LOG_ERROR(LOG_CHANNEL_RENDER, "SDL_MapGPUTransferBuffer failed: %s", SDL_GetError());
+        return false;
+    }
+    // Ceiling: one CPU copy on the main thread, ~1-3 ms for a 1440p window. Upgrade: map in the worker
+    // thread, which needs a download buffer per screenshot so the next one cannot reuse it meanwhile.
+    screenshot->surface = SDL_CreateSurface((int)screenshot->width, (int)screenshot->height, screenshot->surface_format);
+    if (screenshot->surface != NULL)
+    {
+        for (Uint32 row = 0; row < screenshot->height; ++row)
+        {
+            SDL_memcpy((Uint8*)screenshot->surface->pixels + (size_t)row * (size_t)screenshot->surface->pitch,
+                       mapped + (size_t)row * screenshot->row_pitch, (size_t)screenshot->width * 4u);
+        }
+    }
+    SDL_UnmapGPUTransferBuffer(context->device, context->window_capture_buffer);
+    if (screenshot->surface == NULL)
+    {
+        LOG_ERROR(LOG_CHANNEL_RENDER, "Window screenshot surface failed: %s", SDL_GetError());
+        return false;
+    }
+    screenshot->save_thread = SDL_CreateThread(render_window_screenshot_save, "ScreenshotSave", screenshot);
+    if (screenshot->save_thread == NULL)
+    {
+        LOG_ERROR(LOG_CHANNEL_RENDER, "Window screenshot thread failed: %s", SDL_GetError());
+        return false;
+    }
+    return true;
+}
+
+RenderScreenshotStatus render_poll_window_screenshot(RenderContext* context, char* out_path, size_t out_path_size)
+{
+    RenderWindowScreenshot* screenshot = context->window_screenshot;
+    if (screenshot == NULL)
+    {
+        return RENDER_SCREENSHOT_IDLE;
+    }
+    if (screenshot->phase == RENDER_WINDOW_SCREENSHOT_DOWNLOADING)
+    {
+        // A query, never a wait, so the present path keeps its pace (ADR 0003).
+        if (!SDL_QueryGPUFence(context->device, screenshot->fence))
+        {
+            return RENDER_SCREENSHOT_IN_PROGRESS;
+        }
+        SDL_ReleaseGPUFence(context->device, screenshot->fence);
+        screenshot->fence = NULL;
+        screenshot->phase = render_window_screenshot_start_save(context, screenshot) ? RENDER_WINDOW_SCREENSHOT_SAVING
+                                                                                     : RENDER_WINDOW_SCREENSHOT_FAILED;
+    }
+    if (screenshot->phase == RENDER_WINDOW_SCREENSHOT_SAVING && !atomic_load(&screenshot->is_done))
+    {
+        return RENDER_SCREENSHOT_IN_PROGRESS;
+    }
+    if (screenshot->phase == RENDER_WINDOW_SCREENSHOT_REQUESTED)
+    {
+        return RENDER_SCREENSHOT_IN_PROGRESS;
+    }
+
+    // Saved or failed. The join only reaps a thread that has already finished.
+    if (screenshot->save_thread != NULL)
+    {
+        SDL_WaitThread(screenshot->save_thread, NULL);
+        screenshot->save_thread = NULL;
+    }
+    const bool succeeded = screenshot->phase == RENDER_WINDOW_SCREENSHOT_SAVING && screenshot->succeeded;
+    if (succeeded)
+    {
+        LOG_INFO(LOG_CHANNEL_RENDER, "Window screenshot saved: %s (%ux%u)", screenshot->path, (unsigned)screenshot->width,
+                 (unsigned)screenshot->height);
+    }
+    SDL_strlcpy(out_path, screenshot->path, out_path_size);
+    render_window_screenshot_free(context, screenshot);
+    context->window_screenshot = NULL;
+    return succeeded ? RENDER_SCREENSHOT_SAVED : RENDER_SCREENSHOT_FAILED;
 }
