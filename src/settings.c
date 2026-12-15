@@ -1972,7 +1972,7 @@ void settings_draw_range_hint(void)
                                    ImGuiWindowFlags_NoSavedSettings;
     if (igBegin("Range hint", NULL, flags))
     {
-        igText("Switched to full range. Press F1 to undo.");
+        igText("Switched to full range. Press F1, then Undo, to go back.");
     }
     igEnd();
 }
