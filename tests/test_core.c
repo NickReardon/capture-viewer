@@ -368,6 +368,312 @@ static void test_device_name_matching(void)
     EXPECT_TRUE(!device_names_match("", "Anything"));
 }
 
+// Settings persistence and profiles (issue #11)
+
+static bool write_text_file(const char* path, const char* text)
+{
+    return SDL_SaveFile(path, text, SDL_strlen(text));
+}
+
+static bool path_exists(const char* path)
+{
+    return SDL_GetPathInfo(path, NULL);
+}
+
+// A fresh folder under the test binary's folder, so runs never touch the user's settings.
+static void settings_test_paths(const char* name, char* folder, size_t folder_size, char* path, size_t path_size)
+{
+    const char* base = SDL_GetBasePath();
+    SDL_snprintf(folder, folder_size, "%ssettings_test_%s/", base != NULL ? base : "./", name);
+    SDL_RemovePath(folder); // Fails when not empty, the files below are removed one by one first.
+    SDL_CreateDirectory(folder);
+    SDL_snprintf(path, path_size, "%ssettings.json", folder);
+    char extra[600];
+    SDL_RemovePath(path);
+    SDL_snprintf(extra, sizeof(extra), "%s.tmp", path);
+    SDL_RemovePath(extra);
+    SDL_snprintf(extra, sizeof(extra), "%s.bak", path);
+    SDL_RemovePath(extra);
+}
+
+static void test_settings_round_trip(void)
+{
+    char folder[512];
+    char path[600];
+    settings_test_paths("round_trip", folder, sizeof(folder), path, sizeof(path));
+
+    SettingsStore store;
+    Settings settings;
+    settings_store_init(&store, path);
+    settings_set_defaults(&settings);
+    // Missing file: defaults, not an error.
+    EXPECT_TRUE(!settings_store_load(&store, &settings));
+    EXPECT_TRUE(settings.overlay_visible && store.profile_count == 0);
+
+    SDL_strlcpy(store.video_device_name, "Cam Link 4K", sizeof(store.video_device_name));
+    SDL_strlcpy(store.audio_output_name, "Speakers", sizeof(store.audio_output_name));
+    settings.audio_input_follows_camera = false;
+    settings.overlay_visible = false;
+    settings.profile_request = PROFILE_REQUEST_NONE;
+    // Two profiles through the public path: a device switch, an edit (creates one), save as new.
+    SDL_CameraSpec modes[] = {make_spec(SDL_PIXELFORMAT_NV12, 1920, 1080, 60), make_spec(SDL_PIXELFORMAT_MJPG, 3840, 2160, 30)};
+    modes[1].colorspace = SDL_COLORSPACE_BT709_LIMITED; // Reported by SDL, not saved in the file.
+    CameraEntry camera;
+    SDL_zero(camera);
+    camera.id = 7;
+    SDL_strlcpy(camera.name, "Cam Link 4K", sizeof(camera.name));
+    camera.modes = modes;
+    camera.mode_count = (int)SDL_arraysize(modes);
+    DeviceCatalog catalog;
+    SDL_zero(catalog);
+    catalog.cameras = &camera;
+    catalog.camera_count = 1;
+
+    Settings previous = settings;
+    settings.camera_id = 7;
+    settings_store_apply_changes(&store, &settings, &previous, &catalog, false, 0);
+    previous = settings;
+    settings.manual_mode = modes[1];
+    settings.range_override = COLOR_RANGE_FULL;
+    settings.matrix_override = COLOR_MATRIX_BT601;
+    settings.audio_delay_ms = 120;
+    settings_store_apply_changes(&store, &settings, &previous, &catalog, false, 0);
+    previous = settings;
+    settings.profile_request = PROFILE_REQUEST_SAVE_AS_NEW;
+    settings_store_apply_changes(&store, &settings, &previous, &catalog, false, 0);
+    EXPECT_TRUE(store.profile_count == 2);
+    EXPECT_TRUE(settings_store_save(&store, &settings));
+    EXPECT_TRUE(!store.is_dirty);
+    const Uint64 saved_counter = store.use_counter;
+    settings_store_free(&store);
+
+    SettingsStore loaded_store;
+    Settings loaded;
+    settings_store_init(&loaded_store, path);
+    settings_set_defaults(&loaded);
+    EXPECT_TRUE(settings_store_load(&loaded_store, &loaded));
+    EXPECT_TRUE(SDL_strcmp(loaded_store.video_device_name, "Cam Link 4K") == 0);
+    EXPECT_TRUE(SDL_strcmp(loaded_store.audio_output_name, "Speakers") == 0);
+    EXPECT_TRUE(!loaded.audio_input_follows_camera && !loaded.overlay_visible);
+    EXPECT_TRUE(loaded_store.use_counter == saved_counter);
+    EXPECT_TRUE(loaded_store.profile_count == 2);
+    if (loaded_store.profile_count == 2)
+    {
+        const DeviceProfile* first = &loaded_store.profiles[0];
+        const DeviceProfile* second = &loaded_store.profiles[1];
+        EXPECT_TRUE(SDL_strcmp(first->name, "Cam Link 4K") == 0 && SDL_strcmp(second->name, "Cam Link 4K 2") == 0);
+        EXPECT_TRUE(SDL_strcmp(first->device_name, "Cam Link 4K") == 0);
+        EXPECT_TRUE(first->manual_mode.format == SDL_PIXELFORMAT_MJPG && first->manual_mode.width == 3840 &&
+                    first->manual_mode.height == 2160 && first->manual_mode.framerate_numerator == 30 &&
+                    first->manual_mode.framerate_denominator == 1);
+        EXPECT_TRUE(first->range_override == COLOR_RANGE_FULL && first->matrix_override == COLOR_MATRIX_BT601);
+        EXPECT_TRUE(first->audio_delay_ms == 120 && second->audio_delay_ms == 120);
+        EXPECT_TRUE(second->last_used > first->last_used);
+    }
+    // Applying a loaded profile takes the device's own spec, so the mode matches what the catalog offers.
+    Settings applied;
+    settings_set_defaults(&applied);
+    const Settings applied_previous = applied;
+    applied.camera_id = 7;
+    settings_store_apply_changes(&loaded_store, &applied, &applied_previous, &catalog, true, 0);
+    EXPECT_TRUE(applied.active_profile_index == 1);
+    EXPECT_TRUE(SDL_memcmp(&applied.manual_mode, &modes[1], sizeof(SDL_CameraSpec)) == 0);
+    settings_store_free(&loaded_store);
+}
+
+static void test_settings_corrupt_and_interrupted_files(void)
+{
+    char folder[512];
+    char path[600];
+    char backup_path[620];
+    char temporary_path[620];
+    settings_test_paths("corrupt", folder, sizeof(folder), path, sizeof(path));
+    SDL_snprintf(backup_path, sizeof(backup_path), "%s.bak", path);
+    SDL_snprintf(temporary_path, sizeof(temporary_path), "%s.tmp", path);
+
+    // Truncated JSON, as a write without the temporary file could leave: kept as .bak, defaults used.
+    EXPECT_TRUE(write_text_file(path, "{\"version\": 1, \"profiles\": [{\"name\": \"Half"));
+    SettingsStore store;
+    Settings settings;
+    settings_store_init(&store, path);
+    settings_set_defaults(&settings);
+    EXPECT_TRUE(!settings_store_load(&store, &settings));
+    EXPECT_TRUE(path_exists(backup_path) && !path_exists(path));
+    EXPECT_TRUE(store.profile_count == 0 && settings.overlay_visible && SDL_strcmp(store.path, path) == 0);
+    settings_store_free(&store);
+
+    // A crash between writing the temporary file and the rename leaves the old file whole. Its
+    // leftover is ignored on load and replaced by the next save.
+    EXPECT_TRUE(write_text_file(path, "{\"version\": 1, \"video_device\": \"Old\", \"overlay_visible\": false}"));
+    EXPECT_TRUE(write_text_file(temporary_path, "{\"version\": 1, \"video_dev"));
+    settings_store_init(&store, path);
+    settings_set_defaults(&settings);
+    EXPECT_TRUE(settings_store_load(&store, &settings));
+    EXPECT_TRUE(SDL_strcmp(store.video_device_name, "Old") == 0 && !settings.overlay_visible);
+    SDL_strlcpy(store.video_device_name, "New", sizeof(store.video_device_name));
+    EXPECT_TRUE(settings_store_save(&store, &settings));
+    EXPECT_TRUE(!path_exists(temporary_path));
+    settings_store_free(&store);
+    settings_store_init(&store, path);
+    settings_set_defaults(&settings);
+    EXPECT_TRUE(settings_store_load(&store, &settings));
+    EXPECT_TRUE(SDL_strcmp(store.video_device_name, "New") == 0);
+    settings_store_free(&store);
+
+    // Valid JSON with bad fields: those fields keep defaults, the rest loads, the file is not moved.
+    EXPECT_TRUE(write_text_file(path, "{\"video_device\": 5, \"overlay_visible\": false, \"profiles\": ["
+                                      "{\"name\": \"A\", \"device\": \"Dev\", \"range\": \"sideways\", \"matrix\": \"709\","
+                                      " \"audio_delay_ms\": 9000, \"mode\": {\"width\": 1920}},"
+                                      " 42]}"));
+    SDL_RemovePath(backup_path);
+    settings_store_init(&store, path);
+    settings_set_defaults(&settings);
+    EXPECT_TRUE(settings_store_load(&store, &settings));
+    EXPECT_TRUE(!path_exists(backup_path));
+    EXPECT_TRUE(store.video_device_name[0] == '\0' && !settings.overlay_visible);
+    EXPECT_TRUE(store.profile_count == 1);
+    if (store.profile_count == 1)
+    {
+        const DeviceProfile* profile = &store.profiles[0];
+        EXPECT_TRUE(profile->range_override == COLOR_RANGE_UNKNOWN && profile->matrix_override == COLOR_MATRIX_BT709);
+        EXPECT_TRUE(profile->audio_delay_ms == 0 && profile->manual_mode.format == SDL_PIXELFORMAT_UNKNOWN);
+    }
+    settings_store_free(&store);
+
+    // Not an object at all is corrupt too.
+    EXPECT_TRUE(write_text_file(path, "[1, 2, 3]"));
+    settings_store_init(&store, path);
+    EXPECT_TRUE(!settings_store_load(&store, &settings));
+    EXPECT_TRUE(path_exists(backup_path));
+    settings_store_free(&store);
+}
+
+static void test_settings_profiles(void)
+{
+    SDL_CameraSpec card_modes[] = {make_spec(SDL_PIXELFORMAT_NV12, 1920, 1080, 60), make_spec(SDL_PIXELFORMAT_NV12, 1280, 720, 60)};
+    card_modes[1].colorspace = SDL_COLORSPACE_BT709_LIMITED; // Not saved in the file, must still match.
+    SDL_CameraSpec webcam_modes[] = {make_spec(SDL_PIXELFORMAT_MJPG, 1280, 720, 30)};
+    CameraEntry cameras[3];
+    SDL_zeroa(cameras);
+    cameras[0].id = 1;
+    SDL_strlcpy(cameras[0].name, "Game Capture 4K X", sizeof(cameras[0].name));
+    cameras[0].modes = card_modes;
+    cameras[0].mode_count = 2;
+    cameras[1].id = 2;
+    SDL_strlcpy(cameras[1].name, "Webcam", sizeof(cameras[1].name));
+    cameras[1].modes = webcam_modes;
+    cameras[1].mode_count = 1;
+    cameras[2] = cameras[0]; // A second identical card.
+    cameras[2].id = 3;
+    AudioDeviceEntry outputs[] = {{10, "Speakers"}, {11, "Headphones"}};
+    DeviceCatalog catalog;
+    SDL_zero(catalog);
+    catalog.cameras = cameras;
+    catalog.camera_count = 3;
+    catalog.playback_devices = outputs;
+    catalog.playback_device_count = 2;
+
+    SettingsStore store;
+    settings_store_init(&store, "unused");
+    Settings settings;
+    settings_set_defaults(&settings);
+    Settings previous = settings;
+#define APPLY(record_device_names)                                                                          \
+    do                                                                                                       \
+    {                                                                                                        \
+        settings_store_apply_changes(&store, &settings, &previous, &catalog, record_device_names, 1000); \
+        previous = settings;                                                                                 \
+    } while (0)
+
+    // A device with no profile: per-device values reset, nothing created until an edit.
+    settings.audio_delay_ms = 55;
+    settings.camera_id = 1;
+    APPLY(true);
+    EXPECT_TRUE(settings.active_profile_index == -1 && settings.audio_delay_ms == 0 && store.profile_count == 0);
+    EXPECT_TRUE(SDL_strcmp(store.video_device_name, "Game Capture 4K X") == 0);
+
+    // The first edit creates a profile named after the device and bound to it.
+    settings.audio_delay_ms = 80;
+    APPLY(true);
+    EXPECT_TRUE(store.profile_count == 1 && settings.active_profile_index == 0);
+    EXPECT_TRUE(SDL_strcmp(store.profiles[0].device_name, "Game Capture 4K X") == 0 && store.profiles[0].audio_delay_ms == 80);
+    EXPECT_TRUE(store.is_dirty);
+
+    // Later edits write back, rename renames.
+    settings.manual_mode = card_modes[1];
+    SDL_strlcpy(settings.profile_name, "Console", sizeof(settings.profile_name));
+    APPLY(true);
+    EXPECT_TRUE(SDL_memcmp(&store.profiles[0].manual_mode, &card_modes[1], sizeof(SDL_CameraSpec)) == 0);
+    EXPECT_TRUE(SDL_strcmp(store.profiles[0].name, "Console") == 0);
+
+    // Save as new: a copy with a free name, now active and most recent.
+    settings.profile_request = PROFILE_REQUEST_SAVE_AS_NEW;
+    APPLY(true);
+    EXPECT_TRUE(store.profile_count == 2 && settings.active_profile_index == 1);
+    EXPECT_TRUE(SDL_strcmp(store.profiles[1].name, "Console 2") == 0 && settings.profile_request == PROFILE_REQUEST_NONE);
+    settings.audio_delay_ms = 140;
+    APPLY(true);
+    EXPECT_TRUE(store.profiles[1].audio_delay_ms == 140 && store.profiles[0].audio_delay_ms == 80);
+
+    // Switching away and back applies the most recently used profile for that device.
+    settings.camera_id = 2;
+    APPLY(true);
+    EXPECT_TRUE(settings.active_profile_index == -1 && settings.audio_delay_ms == 0 && settings.manual_mode.format == 0);
+    settings.camera_id = 1;
+    APPLY(true);
+    EXPECT_TRUE(settings.active_profile_index == 1 && settings.audio_delay_ms == 140);
+    EXPECT_TRUE(SDL_strcmp(settings.profile_name, "Console 2") == 0);
+
+    // Picking the other profile loads it and makes it the most recent for this device.
+    settings.active_profile_index = 0;
+    APPLY(true);
+    EXPECT_TRUE(settings.audio_delay_ms == 80 && SDL_memcmp(&settings.manual_mode, &card_modes[1], sizeof(SDL_CameraSpec)) == 0);
+    EXPECT_TRUE(settings_store_pick_profile(&store, "Game Capture 4K X") == 0);
+
+    // The identical second card gets the same profile, and using a profile on it rebinds that profile.
+    settings.camera_id = 3;
+    APPLY(true);
+    EXPECT_TRUE(settings.active_profile_index == 0 && settings.audio_delay_ms == 80);
+
+    // A profile mode the device does not offer falls back to Auto, the profile keeps it.
+    settings.camera_id = 2;
+    APPLY(true);
+    settings.active_profile_index = 0;
+    APPLY(true);
+    EXPECT_TRUE(settings.manual_mode.format == SDL_PIXELFORMAT_UNKNOWN && settings.audio_delay_ms == 80);
+    EXPECT_TRUE(store.profiles[0].manual_mode.format == SDL_PIXELFORMAT_NV12);
+    EXPECT_TRUE(SDL_strcmp(store.profiles[0].device_name, "Webcam") == 0);
+
+    // Delete removes the active profile and keeps the live values.
+    settings.profile_request = PROFILE_REQUEST_DELETE;
+    APPLY(true);
+    EXPECT_TRUE(store.profile_count == 1 && settings.active_profile_index == -1 && settings.audio_delay_ms == 80);
+    EXPECT_TRUE(SDL_strcmp(store.profiles[0].name, "Console 2") == 0);
+
+    // Device names: the user's change is recorded, the app's fallback is not.
+    settings.audio_output_id = 11;
+    APPLY(true);
+    EXPECT_TRUE(SDL_strcmp(store.audio_output_name, "Headphones") == 0);
+    settings.audio_output_id = 0;
+    settings.camera_id = 1;
+    APPLY(false);
+    EXPECT_TRUE(SDL_strcmp(store.audio_output_name, "Headphones") == 0 && SDL_strcmp(store.video_device_name, "Webcam") == 0);
+    // Choosing system default on purpose is recorded as an empty name.
+    settings.audio_output_id = 11;
+    APPLY(true);
+    settings.audio_output_id = 0;
+    APPLY(true);
+    EXPECT_TRUE(store.audio_output_name[0] == '\0');
+#undef APPLY
+
+    // Debounced save: not before the delay. The path is invalid, so the failed save clears the flag.
+    store.is_dirty = false;
+    settings_store_mark_dirty(&store, 1000);
+    settings_store_save_if_due(&store, &settings, 1000 + SETTINGS_SAVE_DELAY_NS - 1);
+    EXPECT_TRUE(store.is_dirty);
+    settings_store_free(&store);
+}
+
 static void test_replay_still(void)
 {
     CaptureReplaySource source;
@@ -627,6 +933,9 @@ int main(int argc, char* argv[])
     test_mode_picker();
     test_command_line();
     test_device_name_matching();
+    test_settings_round_trip();
+    test_settings_corrupt_and_interrupted_files();
+    test_settings_profiles();
     test_replay_still();
     test_replay_timing_helpers();
     test_replay_avi_load();

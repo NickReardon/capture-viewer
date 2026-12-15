@@ -54,6 +54,9 @@ typedef struct App
     DeviceCatalog catalog;
     Settings settings;
     Settings settings_previous;
+    SettingsStore store;          // store.path is empty when persistence is off for this launch.
+    bool persistence_enabled;
+    bool device_changed_by_app;   // Set when app_select_default_devices changed a device this frame.
     bool capture_reconfigure_pending;
     bool audio_reconfigure_pending;
     const char* capture_state;
@@ -162,26 +165,70 @@ static bool app_resolve_capture_spec(const App* app, SDL_CameraSpec* out_spec)
     return true;
 }
 
+// The device to use after a catalog refresh: the current one while it is present and is the one the
+// user saved, otherwise the saved one when present, otherwise the fallback. A change made in the overlay
+// that the settings diff has not recorded yet (current differs from previous) is kept.
+static SDL_AudioDeviceID app_restore_audio_device(const AudioDeviceEntry* entries, int count, SDL_AudioDeviceID current,
+                                                  SDL_AudioDeviceID previous, const char* saved_name)
+{
+    const char* current_name = device_catalog_find_audio_name(entries, count, current);
+    const SDL_AudioDeviceID saved = saved_name[0] != '\0' ? device_catalog_find_audio_id(entries, count, saved_name) : 0;
+    if (current != 0 && current_name == NULL)
+    {
+        return saved;
+    }
+    if (saved != 0 && current != previous)
+    {
+        return current;
+    }
+    if (saved != 0 && (current_name == NULL || SDL_strcmp(current_name, saved_name) != 0))
+    {
+        return saved;
+    }
+    return current;
+}
+
 static void app_select_default_devices(App* app)
 {
     Settings* settings = &app->settings;
-    if (device_catalog_find_camera(&app->catalog, settings->camera_id) == NULL)
+    const Settings* previous = &app->settings_previous;
+    const SettingsStore* store = &app->store;
+    const Settings before = *settings;
+
+    // Names, not IDs, because two identical units share a name and the user may have picked the second.
+    const CameraEntry* current_camera = device_catalog_find_camera(&app->catalog, settings->camera_id);
+    const CameraEntry* saved_camera = device_catalog_find_camera_by_name(&app->catalog, store->video_device_name);
+    const bool is_saved_camera = current_camera != NULL && SDL_strcmp(current_camera->name, store->video_device_name) == 0;
+    if (current_camera == NULL ||
+        (saved_camera != NULL && !is_saved_camera && settings->camera_id == previous->camera_id))
     {
-        settings->camera_id = app->catalog.camera_count > 0 ? app->catalog.cameras[0].id : 0;
-        SDL_zero(settings->manual_mode);
+        const SDL_CameraID fallback_id = app->catalog.camera_count > 0 ? app->catalog.cameras[0].id : 0;
+        const SDL_CameraID camera_id = saved_camera != NULL ? saved_camera->id : fallback_id;
+        if (camera_id != settings->camera_id)
+        {
+            settings->camera_id = camera_id;
+            SDL_zero(settings->manual_mode);
+        }
     }
     if (settings->audio_input_follows_camera)
     {
         const CameraEntry* camera = device_catalog_find_camera(&app->catalog, settings->camera_id);
         settings->audio_input_id = camera != NULL ? device_catalog_match_recording_device(&app->catalog, camera->name) : 0;
     }
-    else if (!device_catalog_has_recording_device(&app->catalog, settings->audio_input_id))
+    else
     {
-        settings->audio_input_id = 0;
+        settings->audio_input_id =
+            app_restore_audio_device(app->catalog.recording_devices, app->catalog.recording_device_count,
+                                     settings->audio_input_id, previous->audio_input_id, store->audio_input_name);
     }
-    if (!device_catalog_has_playback_device(&app->catalog, settings->audio_output_id))
+    settings->audio_output_id =
+        app_restore_audio_device(app->catalog.playback_devices, app->catalog.playback_device_count,
+                                 settings->audio_output_id, previous->audio_output_id, store->audio_output_name);
+
+    if (settings->camera_id != before.camera_id || settings->audio_input_id != before.audio_input_id ||
+        settings->audio_output_id != before.audio_output_id)
     {
-        settings->audio_output_id = 0;
+        app->device_changed_by_app = true;
     }
 }
 
@@ -217,6 +264,14 @@ static void settings_apply_changes(App* app)
 {
     Settings* settings = &app->settings;
     const Settings* previous = &app->settings_previous;
+
+    // Profiles first: a device switch or profile pick fills the per-device fields that the rest reads.
+    if (app->store.path[0] != '\0')
+    {
+        settings_store_apply_changes(&app->store, settings, previous, &app->catalog, !app->device_changed_by_app,
+                                     SDL_GetTicksNS());
+    }
+    app->device_changed_by_app = false;
 
     if (settings->audio_input_follows_camera &&
         (settings->camera_id != previous->camera_id || !previous->audio_input_follows_camera))
@@ -581,7 +636,7 @@ static bool app_draw(App* app)
 
         ui_backend_new_frame();
         igNewFrame();
-        settings_draw_overlay(&app->settings, &app->catalog, &status);
+        settings_draw_overlay(&app->settings, &app->catalog, app->store.path[0] != '\0' ? &app->store : NULL, &status);
         igRender();
     }
 
@@ -630,6 +685,11 @@ static bool app_init_imgui(App* app)
 static void app_shutdown(App* app)
 {
     LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Shutting down");
+    if (app->store.path[0] != '\0' && app->store.is_dirty)
+    {
+        settings_store_save(&app->store, &app->settings);
+    }
+    settings_store_free(&app->store);
     audio_close(&app->audio);
     capture_stop(&app->capture);
     // After audio_close and capture_stop, so neither thread still uses its audio stream.
@@ -688,6 +748,26 @@ static bool app_init(App* app)
     }
 
     settings_set_defaults(&app->settings);
+    if (!app->persistence_enabled)
+    {
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Command line options given, saved settings are not read or written");
+    }
+    else
+    {
+        char* folder = SDL_GetPrefPath(NULL, "capture-viewer");
+        if (folder == NULL)
+        {
+            LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "No settings folder (%s), settings will not be saved", SDL_GetError());
+        }
+        else
+        {
+            char path[SETTINGS_PATH_CAPACITY];
+            SDL_snprintf(path, sizeof(path), "%ssettings.json", folder);
+            SDL_free(folder);
+            settings_store_init(&app->store, path);
+            settings_store_load(&app->store, &app->settings);
+        }
+    }
     app->settings_previous = app->settings;
     app->capture_state = "No device";
     // The first loop iteration loads both catalogs, after SDL's startup burst of device-added events.
@@ -957,6 +1037,7 @@ static void app_run(App* app)
         }
 
         settings_apply_changes(app);
+        settings_store_save_if_due(&app->store, &app->settings, SDL_GetTicksNS());
 
         if (is_minimized)
         {
@@ -1011,6 +1092,10 @@ int main(int argc, char* argv[])
     App app;
     SDL_zero(app);
     app.options = &options;
+    // A launch with options is scripted or a test, and must neither depend on nor change what the user saved.
+    // Ceiling: any option turns persistence off, including future ones that should not. Upgrade: a list of
+    // options that preset Settings, checked here.
+    app.persistence_enabled = argc <= 1;
     app.is_test_run = options.run_seconds > 0.0f || options.screenshot_path[0] != '\0';
     if (options.replay_path[0] != '\0')
     {
