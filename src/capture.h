@@ -79,9 +79,27 @@ CaptureFrame* capture_frame_pool_take_latest(CaptureFramePool* pool);
 bool capture_is_format_supported(SDL_PixelFormat format);
 bool capture_is_format_uncompressed(SDL_PixelFormat format);
 float capture_spec_frame_rate(const SDL_CameraSpec* spec);
-// Returns the index of the preferred mode, or -1 when no mode is supported. display_refresh_hz <= 0
-// means unknown and is treated as 60.
-int capture_select_preferred_mode(const SDL_CameraSpec* const* specs, int spec_count, float display_refresh_hz);
+// Exact rational comparison, so 59.94 and 60 differ.
+bool capture_frame_rates_equal(const SDL_CameraSpec* left, const SDL_CameraSpec* right);
+// Tolerance so 59.94 counts as 60 and a 59.95 Hz display accepts a 60 fps mode.
+#define CAPTURE_FRAME_RATE_TOLERANCE 0.5f
+// Platforms whose camera API lists OS-decoded NV12 beside the device's MJPEG (Windows Media Foundation).
+#ifdef _WIN32
+#define CAPTURE_OS_MAY_DECODE_MJPEG true
+#else
+#define CAPTURE_OS_MAY_DECODE_MJPEG false
+#endif
+// Delivered below this share of the advertised rate counts as under-delivering (ADR 0007).
+#define CAPTURE_UNDER_DELIVERY_RATIO 0.8f
+// True when specs[spec_index] is NV12 and the device offers MJPEG at the same resolution and frame rate,
+// with no YUY2 or UYVY mode reaching that rate at that resolution (ADR 0007 "Likely decoded formats").
+bool capture_is_mode_likely_decoded(const SDL_CameraSpec* specs, int spec_count, int spec_index);
+// Returns the index of the preferred mode, or -1 when no mode is supported and not excluded.
+// display_refresh_hz <= 0 means unknown and is treated as 60. os_may_decode_mjpeg ranks likely decoded
+// NV12 as compressed, below MJPEG. excluded, when not NULL, holds spec_count flags: modes to skip, such as
+// under-delivering ones. Skipping the preferred mode yields the next one in ADR 0007 order.
+int capture_select_preferred_mode(const SDL_CameraSpec* specs, int spec_count, float display_refresh_hz,
+                                  bool os_may_decode_mjpeg, const bool* excluded);
 void capture_describe_mode(const SDL_CameraSpec* spec, char* buffer, size_t buffer_size);
 
 // Pixel conversion into the pool's semi-planar layout. Exposed for tests.
