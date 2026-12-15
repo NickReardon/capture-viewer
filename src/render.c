@@ -195,37 +195,27 @@ static SDL_GPUTexture* render_create_plane_texture(SDL_GPUDevice* device, SDL_GP
     return texture;
 }
 
-// Draws the video pipeline once into a small offscreen target and waits on its fence. Some drivers
+// Draws the video pipeline once into the first swapchain image and waits on its fence. Some drivers
 // (lavapipe for one) compile shader variants on first draw, not at pipeline creation, which stalled
 // the first presented frame by 0.15-1.5 s and skipped every frame captured meanwhile. Paying that
 // cost here keeps it out of the present path (ADR 0003). The planes use the real plane formats,
-// since drivers key variants on them, and their contents do not matter.
+// since drivers key variants on them. Their contents do not matter: an all-zero color conversion
+// draws black. Drawing into the swapchain, not an offscreen target, avoids releasing a color target,
+// which trips a lock-order inversion inside SDL's Vulkan backend under ThreadSanitizer.
 // Ceiling: warms only the video pipeline. The UI overlay pipeline still compiles on its first draw.
 // Upgrade: warm the overlay pipeline the same way if its first frame shows a stall.
 static bool render_warm_up(RenderContext* context)
 {
     bool succeeded = false;
-    SDL_GPUTexture* target = NULL;
     SDL_GPUTexture* luma = NULL;
     SDL_GPUTexture* chroma = NULL;
     SDL_GPUFence* fence = NULL;
     const Uint64 start_ns = SDL_GetTicksNS();
 
-    SDL_GPUTextureCreateInfo target_info;
-    SDL_zero(target_info);
-    target_info.type = SDL_GPU_TEXTURETYPE_2D;
-    target_info.format = render_swapchain_format(context);
-    target_info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
-    target_info.width = 16;
-    target_info.height = 16;
-    target_info.layer_count_or_depth = 1;
-    target_info.num_levels = 1;
-    target = SDL_CreateGPUTexture(context->device, &target_info);
     luma = render_create_plane_texture(context->device, SDL_GPU_TEXTUREFORMAT_R8_UNORM, 2, 2);
     chroma = render_create_plane_texture(context->device, SDL_GPU_TEXTUREFORMAT_R8G8_UNORM, 1, 1);
-    if (target == NULL || luma == NULL || chroma == NULL)
+    if (luma == NULL || chroma == NULL)
     {
-        LOG_ERROR(LOG_CHANNEL_RENDER, "Warm-up resources failed: %s", SDL_GetError());
         goto cleanup;
     }
 
@@ -235,11 +225,28 @@ static bool render_warm_up(RenderContext* context)
         LOG_ERROR(LOG_CHANNEL_RENDER, "SDL_AcquireGPUCommandBuffer failed: %s", SDL_GetError());
         goto cleanup;
     }
+    SDL_GPUTexture* swapchain_texture = NULL;
+    if (!SDL_WaitAndAcquireGPUSwapchainTexture(command_buffer, context->window, &swapchain_texture, NULL, NULL))
+    {
+        LOG_ERROR(LOG_CHANNEL_RENDER, "SDL_WaitAndAcquireGPUSwapchainTexture failed: %s", SDL_GetError());
+        SDL_CancelGPUCommandBuffer(command_buffer);
+        goto cleanup;
+    }
+    if (swapchain_texture == NULL)
+    {
+        // Minimized at startup. The first presented frame pays the compile instead.
+        LOG_WARNING(LOG_CHANNEL_RENDER, "No swapchain image at startup, video pipeline not warmed up");
+        SDL_CancelGPUCommandBuffer(command_buffer);
+        succeeded = true;
+        goto cleanup;
+    }
+
     SDL_GPUColorTargetInfo color_target;
     SDL_zero(color_target);
-    color_target.texture = target;
+    color_target.texture = swapchain_texture;
+    color_target.clear_color.a = 1.0f;
     color_target.load_op = SDL_GPU_LOADOP_CLEAR;
-    color_target.store_op = SDL_GPU_STOREOP_DONT_CARE;
+    color_target.store_op = SDL_GPU_STOREOP_STORE;
     SDL_GPURenderPass* render_pass = SDL_BeginGPURenderPass(command_buffer, &color_target, 1, NULL);
     const SDL_GPUTextureSamplerBinding sampler_bindings[2] = {
         {luma, context->bilinear_sampler},
@@ -274,10 +281,6 @@ cleanup:
     if (luma != NULL)
     {
         SDL_ReleaseGPUTexture(context->device, luma);
-    }
-    if (target != NULL)
-    {
-        SDL_ReleaseGPUTexture(context->device, target);
     }
     return succeeded;
 }

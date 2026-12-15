@@ -6,11 +6,3 @@
 # Ceiling: hides real races inside lavapipe too, and only matches while Mesa ships lavapipe under this
 # library name. Upgrade: run the full-app test on a GPU runner, or on a TSan-built Mesa, and drop this.
 race:libvulkan_lvp.so
-
-# SDL's Vulkan backend takes its framebuffer lock and dispose lock in opposite orders when a color
-# target texture is released (VULKAN_INTERNAL_RemoveFramebuffersContainingView) and when the device is
-# destroyed (VULKAN_INTERNAL_FramebufferHashDestroy). Device destruction runs with no other GPU calls
-# in flight, so the cycle cannot deadlock. The render warm-up and screenshot both release a color target.
-# Ceiling: also hides an inversion involving this function that could deadlock. Upgrade: drop it once
-# SDL makes the lock order consistent.
-deadlock:VULKAN_INTERNAL_FramebufferHashDestroy
