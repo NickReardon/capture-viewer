@@ -2105,6 +2105,24 @@ static void overlay_draw_status(const OverlayStatus* status)
     igText("Audio: %s", status->audio_state);
 }
 
+void settings_draw_mode_notice(const char* text)
+{
+    // Top right, so it never covers the settings overlay at the top left.
+    const ImGuiIO* io = igGetIO_Nil();
+    const ImVec2_c position = {io->DisplaySize.x - 12.0f, 12.0f};
+    const ImVec2_c pivot = {1.0f, 0.0f};
+    igSetNextWindowPos(position, ImGuiCond_Always, pivot);
+    igSetNextWindowBgAlpha(0.75f);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                   ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing |
+                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav;
+    if (igBegin("Mode notice", NULL, flags))
+    {
+        igTextUnformatted(text, NULL);
+    }
+    igEnd();
+}
+
 void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
                            const OverlayStatus* status)
 {

@@ -265,6 +265,10 @@ typedef struct OverlayStatus
     ColorMatrix effective_matrix;
 } OverlayStatus;
 
+// A small window in the top right corner with one line of text and no inputs. The caller decides how long
+// it shows and calls it between igNewFrame and igRender.
+void settings_draw_mode_notice(const char* text);
+
 // store is NULL when persistence is off for this launch.
 void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
                            const OverlayStatus* status);

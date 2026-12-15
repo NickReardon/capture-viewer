@@ -53,6 +53,9 @@ typedef struct AutoModeProbe
     int demotion_count;    // Demotions since the last open the user caused.
 } AutoModeProbe;
 
+// Long enough to read, short enough not to sit over the game.
+#define MODE_NOTICE_NS (4 * SDL_NS_PER_SECOND)
+
 // Long enough to average out a slow start, short enough that a bad pick is replaced quickly.
 #define AUTO_MODE_PROBE_SECONDS 3u
 
@@ -82,6 +85,9 @@ typedef struct App
     int last_frame_height;
     FrameStatistics statistics;
     AutoModeProbe auto_probe;
+    // Corner notice after every mode open: resolution, frame rate and format.
+    char mode_notice[112];
+    Uint64 mode_notice_until_ns; // 0 = not shown.
     bool window_needs_redraw;
     bool camera_catalog_dirty;
     bool audio_catalog_dirty;
@@ -470,6 +476,17 @@ static void app_probe_auto_mode(App* app, const CaptureFrame* frame)
     }
 }
 
+// Shown on every open: startup, a manual pick, an Auto demotion or a reopen. --screenshot renders the
+// video alone, so the notice never appears in saved images.
+static void app_show_mode_notice(App* app)
+{
+    SDL_snprintf(app->mode_notice, sizeof(app->mode_notice), "%s%s", app->active_mode,
+                 app_is_automatic_mode(app) ? "  (Auto)" : "");
+    app->mode_notice_until_ns = SDL_GetTicksNS() + MODE_NOTICE_NS;
+    app->window_needs_redraw = true;
+    LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Mode notice shown: %s", app->mode_notice);
+}
+
 static void app_handle_capture_event(App* app, Sint32 code)
 {
     switch (code)
@@ -483,6 +500,7 @@ static void app_handle_capture_event(App* app, Sint32 code)
         LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Mode running: %s", app->active_mode);
         app->capture_opened_ns = SDL_GetTicksNS();
         app_start_auto_probe(app);
+        app_show_mode_notice(app);
         break;
     case CAPTURE_EVENT_OPEN_FAILED:
         app->capture_state = "Open failed, see log";
@@ -729,8 +747,14 @@ static bool app_draw(App* app)
     app_resolve_color(app, &range, &matrix);
 
     const RenderOverlay overlay = {app_overlay_prepare, app_overlay_draw};
-    const bool draw_overlay = app->settings.overlay_visible;
+    const bool draw_mode_notice = app->mode_notice_until_ns != 0 && SDL_GetTicksNS() < app->mode_notice_until_ns;
+    const bool draw_overlay = app->settings.overlay_visible || draw_mode_notice;
     if (draw_overlay)
+    {
+        ui_backend_new_frame();
+        igNewFrame();
+    }
+    if (app->settings.overlay_visible)
     {
         OverlayStatus status;
         SDL_zero(status);
@@ -754,10 +778,14 @@ static bool app_draw(App* app)
         status.audio_state = audio_is_open(&app->audio) ? "Playing" : "Off (no input selected or open failed)";
         status.effective_range = range;
         status.effective_matrix = matrix;
-
-        ui_backend_new_frame();
-        igNewFrame();
         settings_draw_overlay(&app->settings, &app->catalog, app->store.path[0] != '\0' ? &app->store : NULL, &status);
+    }
+    if (draw_mode_notice)
+    {
+        settings_draw_mode_notice(app->mode_notice);
+    }
+    if (draw_overlay)
+    {
         igRender();
     }
 
@@ -1161,6 +1189,12 @@ static void app_run(App* app)
 
         settings_apply_changes(app);
         settings_store_save_if_due(&app->store, &app->settings, SDL_GetTicksNS());
+        if (app->mode_notice_until_ns != 0 && SDL_GetTicksNS() >= app->mode_notice_until_ns)
+        {
+            // One more draw takes the notice off, even when no frames arrive.
+            app->mode_notice_until_ns = 0;
+            app->window_needs_redraw = true;
+        }
 
         if (is_minimized)
         {
