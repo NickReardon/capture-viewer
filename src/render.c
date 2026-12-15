@@ -176,6 +176,115 @@ cleanup:
     return succeeded;
 }
 
+static SDL_GPUTexture* render_create_plane_texture(SDL_GPUDevice* device, SDL_GPUTextureFormat format, int width, int height)
+{
+    SDL_GPUTextureCreateInfo texture_info;
+    SDL_zero(texture_info);
+    texture_info.type = SDL_GPU_TEXTURETYPE_2D;
+    texture_info.format = format;
+    texture_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    texture_info.width = (Uint32)width;
+    texture_info.height = (Uint32)height;
+    texture_info.layer_count_or_depth = 1;
+    texture_info.num_levels = 1;
+    SDL_GPUTexture* texture = SDL_CreateGPUTexture(device, &texture_info);
+    if (texture == NULL)
+    {
+        LOG_ERROR(LOG_CHANNEL_RENDER, "SDL_CreateGPUTexture %dx%d failed: %s", width, height, SDL_GetError());
+    }
+    return texture;
+}
+
+// Draws the video pipeline once into the first swapchain image and waits on its fence. Some drivers
+// (lavapipe for one) compile shader variants on first draw, not at pipeline creation, which stalled
+// the first presented frame by 0.15-1.5 s and skipped every frame captured meanwhile. Paying that
+// cost here keeps it out of the present path (ADR 0003). The planes use the real plane formats,
+// since drivers key variants on them. Their contents do not matter: an all-zero color conversion
+// draws black. Drawing into the swapchain, not an offscreen target, avoids releasing a color target,
+// which trips a lock-order inversion inside SDL's Vulkan backend under ThreadSanitizer.
+// Ceiling: warms only the video pipeline. The UI overlay pipeline still compiles on its first draw.
+// Upgrade: warm the overlay pipeline the same way if its first frame shows a stall.
+static bool render_warm_up(RenderContext* context)
+{
+    bool succeeded = false;
+    SDL_GPUTexture* luma = NULL;
+    SDL_GPUTexture* chroma = NULL;
+    SDL_GPUFence* fence = NULL;
+    const Uint64 start_ns = SDL_GetTicksNS();
+
+    luma = render_create_plane_texture(context->device, SDL_GPU_TEXTUREFORMAT_R8_UNORM, 2, 2);
+    chroma = render_create_plane_texture(context->device, SDL_GPU_TEXTUREFORMAT_R8G8_UNORM, 1, 1);
+    if (luma == NULL || chroma == NULL)
+    {
+        goto cleanup;
+    }
+
+    SDL_GPUCommandBuffer* command_buffer = SDL_AcquireGPUCommandBuffer(context->device);
+    if (command_buffer == NULL)
+    {
+        LOG_ERROR(LOG_CHANNEL_RENDER, "SDL_AcquireGPUCommandBuffer failed: %s", SDL_GetError());
+        goto cleanup;
+    }
+    SDL_GPUTexture* swapchain_texture = NULL;
+    if (!SDL_WaitAndAcquireGPUSwapchainTexture(command_buffer, context->window, &swapchain_texture, NULL, NULL))
+    {
+        LOG_ERROR(LOG_CHANNEL_RENDER, "SDL_WaitAndAcquireGPUSwapchainTexture failed: %s", SDL_GetError());
+        SDL_CancelGPUCommandBuffer(command_buffer);
+        goto cleanup;
+    }
+    if (swapchain_texture == NULL)
+    {
+        // Minimized at startup. The first presented frame pays the compile instead.
+        LOG_WARNING(LOG_CHANNEL_RENDER, "No swapchain image at startup, video pipeline not warmed up");
+        SDL_CancelGPUCommandBuffer(command_buffer);
+        succeeded = true;
+        goto cleanup;
+    }
+
+    SDL_GPUColorTargetInfo color_target;
+    SDL_zero(color_target);
+    color_target.texture = swapchain_texture;
+    color_target.clear_color.a = 1.0f;
+    color_target.load_op = SDL_GPU_LOADOP_CLEAR;
+    color_target.store_op = SDL_GPU_STOREOP_STORE;
+    SDL_GPURenderPass* render_pass = SDL_BeginGPURenderPass(command_buffer, &color_target, 1, NULL);
+    const SDL_GPUTextureSamplerBinding sampler_bindings[2] = {
+        {luma, context->bilinear_sampler},
+        {chroma, context->bilinear_sampler},
+    };
+    RenderColorConversion color;
+    SDL_zero(color);
+    SDL_BindGPUGraphicsPipeline(render_pass, context->video_pipeline);
+    SDL_BindGPUFragmentSamplers(render_pass, 0, sampler_bindings, 2);
+    SDL_PushGPUFragmentUniformData(command_buffer, 0, &color, sizeof(color));
+    SDL_DrawGPUPrimitives(render_pass, 3, 1, 0, 0);
+    SDL_EndGPURenderPass(render_pass);
+
+    fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command_buffer);
+    if (fence == NULL || !SDL_WaitForGPUFences(context->device, true, &fence, 1))
+    {
+        LOG_ERROR(LOG_CHANNEL_RENDER, "Warm-up submit or wait failed: %s", SDL_GetError());
+        goto cleanup;
+    }
+    LOG_INFO(LOG_CHANNEL_RENDER, "Video pipeline warmed up in %.1f ms", (double)(SDL_GetTicksNS() - start_ns) / 1.0e6);
+    succeeded = true;
+
+cleanup:
+    if (fence != NULL)
+    {
+        SDL_ReleaseGPUFence(context->device, fence);
+    }
+    if (chroma != NULL)
+    {
+        SDL_ReleaseGPUTexture(context->device, chroma);
+    }
+    if (luma != NULL)
+    {
+        SDL_ReleaseGPUTexture(context->device, luma);
+    }
+    return succeeded;
+}
+
 bool render_init(RenderContext* context, SDL_Window* window)
 {
     SDL_zerop(context);
@@ -234,6 +343,10 @@ bool render_init(RenderContext* context, SDL_Window* window)
         LOG_ERROR(LOG_CHANNEL_RENDER, "SDL_CreateGPUSampler failed: %s", SDL_GetError());
         goto failed;
     }
+    if (!render_warm_up(context))
+    {
+        goto failed;
+    }
     return true;
 
 failed:
@@ -284,25 +397,6 @@ void render_clear_video(RenderContext* context)
 }
 
 // Upload
-
-static SDL_GPUTexture* render_create_plane_texture(SDL_GPUDevice* device, SDL_GPUTextureFormat format, int width, int height)
-{
-    SDL_GPUTextureCreateInfo texture_info;
-    SDL_zero(texture_info);
-    texture_info.type = SDL_GPU_TEXTURETYPE_2D;
-    texture_info.format = format;
-    texture_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
-    texture_info.width = (Uint32)width;
-    texture_info.height = (Uint32)height;
-    texture_info.layer_count_or_depth = 1;
-    texture_info.num_levels = 1;
-    SDL_GPUTexture* texture = SDL_CreateGPUTexture(device, &texture_info);
-    if (texture == NULL)
-    {
-        LOG_ERROR(LOG_CHANNEL_RENDER, "SDL_CreateGPUTexture %dx%d failed: %s", width, height, SDL_GetError());
-    }
-    return texture;
-}
 
 static bool render_ensure_textures(RenderContext* context, const CaptureFrame* frame)
 {
