@@ -100,11 +100,89 @@ static int SDLCALL device_catalog_compare_modes(const void* left_pointer, const 
     return (int)left->format - (int)right->format;
 }
 
-static bool device_catalog_load_camera(CameraEntry* entry, SDL_CameraID camera_id, float display_refresh_hz)
+bool camera_mode_is_likely_decoded(const CameraEntry* camera, int mode_index)
+{
+    return camera->os_may_decode_mjpeg && capture_is_mode_likely_decoded(camera->modes, camera->mode_count, mode_index);
+}
+
+// The slow mode that delivered the most, or -1 when none is marked. Twins share one measurement, so ties
+// go to the mode Auto ranks higher.
+static int device_catalog_best_measured_mode(const CameraEntry* camera, const SettingsStore* store,
+                                             float display_refresh_hz)
+{
+    float best_rate = -1.0f;
+    for (int mode_index = 0; mode_index < camera->mode_count; ++mode_index)
+    {
+        const SlowMode* slow_mode = settings_store_find_slow_mode(store, camera->name, &camera->modes[mode_index]);
+        if (slow_mode != NULL && capture_is_format_supported(camera->modes[mode_index].format) &&
+            slow_mode->delivered_frame_rate > best_rate)
+        {
+            best_rate = slow_mode->delivered_frame_rate;
+        }
+    }
+    if (best_rate < 0.0f)
+    {
+        return -1;
+    }
+    bool* excluded = (bool*)SDL_calloc((size_t)camera->mode_count, sizeof(bool));
+    if (excluded == NULL)
+    {
+        LOG_ERROR(LOG_CHANNEL_DEVICE, "Out of memory ranking modes for '%s'", camera->name);
+        return -1;
+    }
+    for (int mode_index = 0; mode_index < camera->mode_count; ++mode_index)
+    {
+        const SlowMode* slow_mode = settings_store_find_slow_mode(store, camera->name, &camera->modes[mode_index]);
+        excluded[mode_index] = slow_mode == NULL || slow_mode->delivered_frame_rate < best_rate;
+    }
+    const int best_index = capture_select_preferred_mode(camera->modes, camera->mode_count, display_refresh_hz,
+                                                         camera->os_may_decode_mjpeg, excluded);
+    SDL_free(excluded);
+    return best_index;
+}
+
+void device_catalog_update_auto_mode(CameraEntry* camera, const SettingsStore* store, float display_refresh_hz)
+{
+    camera->preferred_mode_index = -1;
+    if (camera->mode_count <= 0)
+    {
+        return;
+    }
+    bool* excluded = NULL;
+    if (store != NULL && store->slow_mode_count > 0)
+    {
+        excluded = (bool*)SDL_calloc((size_t)camera->mode_count, sizeof(bool));
+        if (excluded == NULL)
+        {
+            LOG_ERROR(LOG_CHANNEL_DEVICE, "Out of memory ranking modes for '%s', ignoring slow marks", camera->name);
+        }
+        else
+        {
+            for (int mode_index = 0; mode_index < camera->mode_count; ++mode_index)
+            {
+                const SDL_CameraSpec* mode = &camera->modes[mode_index];
+                excluded[mode_index] = settings_store_find_slow_mode(store, camera->name, mode) != NULL ||
+                                       settings_store_predicts_slow(store, camera->name, mode);
+            }
+        }
+    }
+    camera->preferred_mode_index = capture_select_preferred_mode(camera->modes, camera->mode_count, display_refresh_hz,
+                                                                 camera->os_may_decode_mjpeg, excluded);
+    SDL_free(excluded);
+    if (camera->preferred_mode_index < 0 && store != NULL)
+    {
+        // Every supported mode is slow: settle on the one that delivered the most.
+        camera->preferred_mode_index = device_catalog_best_measured_mode(camera, store, display_refresh_hz);
+    }
+}
+
+static bool device_catalog_load_camera(CameraEntry* entry, SDL_CameraID camera_id, float display_refresh_hz,
+                                       const SettingsStore* store)
 {
     SDL_zerop(entry);
     entry->id = camera_id;
     entry->preferred_mode_index = -1;
+    entry->os_may_decode_mjpeg = CAPTURE_OS_MAY_DECODE_MJPEG;
     const char* name = SDL_GetCameraName(camera_id);
     SDL_strlcpy(entry->name, name != NULL ? name : "Unnamed device", sizeof(entry->name));
 
@@ -135,26 +213,19 @@ static bool device_catalog_load_camera(CameraEntry* entry, SDL_CameraID camera_i
     SDL_free((void*)specs);
 
     SDL_qsort(entry->modes, (size_t)entry->mode_count, sizeof(SDL_CameraSpec), device_catalog_compare_modes);
-
-    const SDL_CameraSpec** mode_pointers =
-        (const SDL_CameraSpec**)SDL_calloc((size_t)(entry->mode_count > 0 ? entry->mode_count : 1), sizeof(SDL_CameraSpec*));
-    if (mode_pointers == NULL)
-    {
-        return false;
-    }
-    for (int mode_index = 0; mode_index < entry->mode_count; ++mode_index)
-    {
-        mode_pointers[mode_index] = &entry->modes[mode_index];
-    }
-    entry->preferred_mode_index = capture_select_preferred_mode(mode_pointers, entry->mode_count, display_refresh_hz);
-    SDL_free((void*)mode_pointers);
+    device_catalog_update_auto_mode(entry, store, display_refresh_hz);
 
     if (entry->preferred_mode_index >= 0)
     {
+        int decoded_count = 0;
+        for (int mode_index = 0; mode_index < entry->mode_count; ++mode_index)
+        {
+            decoded_count += camera_mode_is_likely_decoded(entry, mode_index) ? 1 : 0;
+        }
         char description[96];
         capture_describe_mode(&entry->modes[entry->preferred_mode_index], description, sizeof(description));
-        LOG_INFO(LOG_CHANNEL_DEVICE, "Camera '%s': %d supported modes, preferred %s", entry->name, entry->mode_count,
-                 description);
+        LOG_INFO(LOG_CHANNEL_DEVICE, "Camera '%s': %d supported modes (%d NV12 likely decoded by the OS), preferred %s",
+                 entry->name, entry->mode_count, decoded_count, description);
     }
     else
     {
@@ -163,7 +234,7 @@ static bool device_catalog_load_camera(CameraEntry* entry, SDL_CameraID camera_i
     return true;
 }
 
-void device_catalog_refresh_cameras(DeviceCatalog* catalog, float display_refresh_hz)
+void device_catalog_refresh_cameras(DeviceCatalog* catalog, float display_refresh_hz, const SettingsStore* store)
 {
     device_catalog_free_cameras(catalog);
     int camera_count = 0;
@@ -181,7 +252,7 @@ void device_catalog_refresh_cameras(DeviceCatalog* catalog, float display_refres
             for (int camera_index = 0; camera_index < camera_count; ++camera_index)
             {
                 if (device_catalog_load_camera(&catalog->cameras[catalog->camera_count], camera_ids[camera_index],
-                                               display_refresh_hz))
+                                               display_refresh_hz, store))
                 {
                     ++catalog->camera_count;
                 }
@@ -740,12 +811,157 @@ void settings_store_free(SettingsStore* store)
     store->profiles = NULL;
     store->profile_count = 0;
     store->profile_capacity = 0;
+    SDL_free(store->slow_modes);
+    store->slow_modes = NULL;
+    store->slow_mode_count = 0;
+    store->slow_mode_capacity = 0;
 }
 
 void settings_store_mark_dirty(SettingsStore* store, Uint64 now_ns)
 {
     store->is_dirty = true;
     store->last_change_ns = now_ns;
+}
+
+// Slow modes (ADR 0007 delivered rate check)
+
+static bool settings_modes_equal(const SDL_CameraSpec* left, const SDL_CameraSpec* right)
+{
+    return left->format == right->format && left->width == right->width && left->height == right->height &&
+           capture_frame_rates_equal(left, right);
+}
+
+const SlowMode* settings_store_find_slow_mode(const SettingsStore* store, const char* device_name,
+                                              const SDL_CameraSpec* mode)
+{
+    for (int slow_index = 0; slow_index < store->slow_mode_count; ++slow_index)
+    {
+        const SlowMode* slow_mode = &store->slow_modes[slow_index];
+        if (SDL_strcmp(slow_mode->device_name, device_name) == 0 && settings_modes_equal(&slow_mode->mode, mode))
+        {
+            return slow_mode;
+        }
+    }
+    return NULL;
+}
+
+static bool settings_store_append_slow_mode(SettingsStore* store, const char* device_name, const SDL_CameraSpec* mode,
+                                            float delivered_frame_rate)
+{
+    if (store->slow_mode_count == store->slow_mode_capacity)
+    {
+        const int capacity = store->slow_mode_capacity > 0 ? store->slow_mode_capacity * 2 : 8;
+        SlowMode* slow_modes = (SlowMode*)SDL_realloc(store->slow_modes, sizeof(SlowMode) * (size_t)capacity);
+        if (slow_modes == NULL)
+        {
+            LOG_ERROR(LOG_CHANNEL_DIAGNOSTICS, "Out of memory recording a slow mode");
+            return false;
+        }
+        store->slow_modes = slow_modes;
+        store->slow_mode_capacity = capacity;
+    }
+    SlowMode* slow_mode = &store->slow_modes[store->slow_mode_count++];
+    SDL_zerop(slow_mode);
+    SDL_strlcpy(slow_mode->device_name, device_name, sizeof(slow_mode->device_name));
+    // Only the fields that identify a mode, so a saved mark matches the device's spec whatever its colorspace.
+    slow_mode->mode.format = mode->format;
+    slow_mode->mode.width = mode->width;
+    slow_mode->mode.height = mode->height;
+    slow_mode->mode.framerate_numerator = mode->framerate_numerator;
+    slow_mode->mode.framerate_denominator = mode->framerate_denominator;
+    slow_mode->delivered_frame_rate = delivered_frame_rate;
+    return true;
+}
+
+bool settings_store_mark_slow_mode(SettingsStore* store, const CameraEntry* camera, int mode_index,
+                                   float delivered_frame_rate)
+{
+    const SDL_CameraSpec* mode = &camera->modes[mode_index];
+    bool marked = true;
+    for (int other_index = 0; other_index < camera->mode_count; ++other_index)
+    {
+        const SDL_CameraSpec* other = &camera->modes[other_index];
+        const bool is_twin = other_index != mode_index && other->width == mode->width && other->height == mode->height &&
+                             capture_frame_rates_equal(other, mode) &&
+                             (camera_mode_is_likely_decoded(camera, other_index) ||
+                              camera_mode_is_likely_decoded(camera, mode_index));
+        if ((other_index == mode_index || is_twin) && settings_store_find_slow_mode(store, camera->name, other) == NULL)
+        {
+            marked = settings_store_append_slow_mode(store, camera->name, other, delivered_frame_rate) && marked;
+        }
+    }
+    return marked;
+}
+
+bool settings_store_predicts_slow(const SettingsStore* store, const char* device_name, const SDL_CameraSpec* mode)
+{
+    // Ceiling: assumes a card's limit for one format is a pixel rate. A card that limits by resolution or
+    // frame rate instead can have a good mode skipped. Upgrade: per-device quirks entries (ADR 0007).
+    double ceiling = -1.0;
+    for (int slow_index = 0; slow_index < store->slow_mode_count; ++slow_index)
+    {
+        const SlowMode* slow_mode = &store->slow_modes[slow_index];
+        if (slow_mode->mode.format == mode->format && SDL_strcmp(slow_mode->device_name, device_name) == 0)
+        {
+            const double delivered = (double)slow_mode->mode.width * slow_mode->mode.height * slow_mode->delivered_frame_rate;
+            ceiling = SDL_max(ceiling, delivered);
+        }
+    }
+    const double needed = (double)mode->width * mode->height * capture_spec_frame_rate(mode) * CAPTURE_UNDER_DELIVERY_RATIO;
+    return ceiling >= 0.0 && ceiling < needed;
+}
+
+bool settings_store_forget_slow_modes(SettingsStore* store, const char* device_name)
+{
+    int kept_count = 0;
+    for (int slow_index = 0; slow_index < store->slow_mode_count; ++slow_index)
+    {
+        if (SDL_strcmp(store->slow_modes[slow_index].device_name, device_name) != 0)
+        {
+            store->slow_modes[kept_count++] = store->slow_modes[slow_index];
+        }
+    }
+    const bool removed = kept_count != store->slow_mode_count;
+    store->slow_mode_count = kept_count;
+    return removed;
+}
+
+bool settings_auto_mode_measured(SettingsStore* store, CameraEntry* camera, int mode_index, float delivered_frame_rate,
+                                 float display_refresh_hz, int* demotion_count)
+{
+    const SDL_CameraSpec* mode = &camera->modes[mode_index];
+    const float advertised_frame_rate = capture_spec_frame_rate(mode);
+    if (advertised_frame_rate <= 0.0f || delivered_frame_rate >= advertised_frame_rate * CAPTURE_UNDER_DELIVERY_RATIO)
+    {
+        return false;
+    }
+    char description[96];
+    capture_describe_mode(mode, description, sizeof(description));
+    if (!settings_store_mark_slow_mode(store, camera, mode_index, delivered_frame_rate))
+    {
+        return false; // Without the mark Auto would pick this mode again, so stay on it.
+    }
+    if (*demotion_count < AUTO_MODE_MAX_DEMOTIONS)
+    {
+        ++*demotion_count;
+        device_catalog_update_auto_mode(camera, store, display_refresh_hz);
+        LOG_WARNING(LOG_CHANNEL_CAPTURE, "Auto: '%s' delivers %.1f fps of %s, demotion %d of %d", camera->name,
+                    (double)delivered_frame_rate, description, *demotion_count, AUTO_MODE_MAX_DEMOTIONS);
+    }
+    else
+    {
+        // Ceiling: the settled pick lasts until the catalog is rebuilt, which then resumes probing the
+        // remaining modes on the next open. Upgrade: keep a per-device settled flag beside the marks.
+        camera->preferred_mode_index = device_catalog_best_measured_mode(camera, store, display_refresh_hz);
+        LOG_WARNING(LOG_CHANNEL_CAPTURE, "Auto: '%s' delivers %.1f fps of %s, out of demotions, settling", camera->name,
+                    (double)delivered_frame_rate, description);
+    }
+    if (camera->preferred_mode_index >= 0)
+    {
+        capture_describe_mode(&camera->modes[camera->preferred_mode_index], description, sizeof(description));
+        LOG_INFO(LOG_CHANNEL_CAPTURE, "Auto: picks %s", description);
+    }
+    return camera->preferred_mode_index >= 0 && camera->preferred_mode_index != mode_index;
 }
 
 int settings_store_pick_profile(const SettingsStore* store, const char* device_name)
@@ -1064,6 +1280,40 @@ static bool settings_parse_matrix_token(const char* text, ColorMatrix* out_matri
     return false;
 }
 
+// Adds mode as a "mode" object. False when out of memory or the format has no token.
+static bool settings_add_mode_to_object(cJSON* object, const SDL_CameraSpec* spec)
+{
+    const char* format = settings_format_token(spec->format);
+    if (format == NULL)
+    {
+        return false;
+    }
+    cJSON* mode = cJSON_AddObjectToObject(object, "mode");
+    return mode != NULL && cJSON_AddNumberToObject(mode, "width", spec->width) != NULL &&
+           cJSON_AddNumberToObject(mode, "height", spec->height) != NULL &&
+           cJSON_AddNumberToObject(mode, "frame_rate_numerator", spec->framerate_numerator) != NULL &&
+           cJSON_AddNumberToObject(mode, "frame_rate_denominator", spec->framerate_denominator) != NULL &&
+           cJSON_AddStringToObject(mode, "format", format) != NULL;
+}
+
+static cJSON* settings_slow_mode_to_json(const SlowMode* slow_mode)
+{
+    cJSON* object = cJSON_CreateObject();
+    if (object == NULL)
+    {
+        return NULL;
+    }
+    const bool built = cJSON_AddStringToObject(object, "device", slow_mode->device_name) != NULL &&
+                       settings_add_mode_to_object(object, &slow_mode->mode) &&
+                       cJSON_AddNumberToObject(object, "delivered_fps", (double)slow_mode->delivered_frame_rate) != NULL;
+    if (!built)
+    {
+        cJSON_Delete(object);
+        return NULL;
+    }
+    return object;
+}
+
 static cJSON* settings_profile_to_json(const DeviceProfile* profile)
 {
     cJSON* object = cJSON_CreateObject();
@@ -1077,19 +1327,13 @@ static cJSON* settings_profile_to_json(const DeviceProfile* profile)
                  cJSON_AddStringToObject(object, "range", settings_range_token(profile->range_override)) != NULL &&
                  cJSON_AddStringToObject(object, "matrix", settings_matrix_token(profile->matrix_override)) != NULL &&
                  cJSON_AddNumberToObject(object, "audio_delay_ms", profile->audio_delay_ms) != NULL;
-    const char* format = settings_format_token(profile->manual_mode.format);
-    if (built && format == NULL)
+    if (built && profile->manual_mode.format == SDL_PIXELFORMAT_UNKNOWN)
     {
         built = cJSON_AddNullToObject(object, "mode") != NULL; // Auto.
     }
     else if (built)
     {
-        cJSON* mode = cJSON_AddObjectToObject(object, "mode");
-        built = mode != NULL && cJSON_AddNumberToObject(mode, "width", profile->manual_mode.width) != NULL &&
-                cJSON_AddNumberToObject(mode, "height", profile->manual_mode.height) != NULL &&
-                cJSON_AddNumberToObject(mode, "frame_rate_numerator", profile->manual_mode.framerate_numerator) != NULL &&
-                cJSON_AddNumberToObject(mode, "frame_rate_denominator", profile->manual_mode.framerate_denominator) != NULL &&
-                cJSON_AddStringToObject(mode, "format", format) != NULL;
+        built = settings_add_mode_to_object(object, &profile->manual_mode);
     }
     if (!built)
     {
@@ -1128,6 +1372,20 @@ static char* settings_store_to_json(const SettingsStore* store, const Settings* 
         if (profile == NULL || !cJSON_AddItemToArray(profiles, profile))
         {
             cJSON_Delete(profile);
+            goto cleanup;
+        }
+    }
+    cJSON* slow_modes = cJSON_AddArrayToObject(root, "slow_modes");
+    if (slow_modes == NULL)
+    {
+        goto cleanup;
+    }
+    for (int slow_index = 0; slow_index < store->slow_mode_count; ++slow_index)
+    {
+        cJSON* slow_mode = settings_slow_mode_to_json(&store->slow_modes[slow_index]);
+        if (slow_mode == NULL || !cJSON_AddItemToArray(slow_modes, slow_mode))
+        {
+            cJSON_Delete(slow_mode);
             goto cleanup;
         }
     }
@@ -1189,12 +1447,15 @@ static bool settings_json_read_number(const cJSON* object, const char* key, doub
     return true;
 }
 
-static void settings_json_read_mode(const cJSON* object, const char* profile_name, SDL_CameraSpec* out_mode)
+// Reads the "mode" object. Returns false and leaves out_mode as it was when it is absent, null or invalid.
+// is_invalid tells the last two apart.
+static bool settings_json_read_mode(const cJSON* object, SDL_CameraSpec* out_mode, bool* is_invalid)
 {
+    *is_invalid = false;
     const cJSON* mode = cJSON_GetObjectItemCaseSensitive(object, "mode");
     if (mode == NULL || cJSON_IsNull(mode))
     {
-        return;
+        return false;
     }
     double width = 0.0;
     double height = 0.0;
@@ -1208,8 +1469,8 @@ static void settings_json_read_mode(const cJSON* object, const char* profile_nam
         !settings_json_read_number(mode, "frame_rate_denominator", 1.0, 1000000.0, &denominator) ||
         !cJSON_IsString(format_item) || !settings_parse_format(format_item->valuestring, &format))
     {
-        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Profile '%s' has an invalid mode, using Auto", profile_name);
-        return;
+        *is_invalid = true;
+        return false;
     }
     SDL_zerop(out_mode);
     out_mode->format = format;
@@ -1217,6 +1478,7 @@ static void settings_json_read_mode(const cJSON* object, const char* profile_nam
     out_mode->height = (int)height;
     out_mode->framerate_numerator = (int)numerator;
     out_mode->framerate_denominator = (int)denominator;
+    return true;
 }
 
 static void settings_json_read_profile(SettingsStore* store, const cJSON* object)
@@ -1256,10 +1518,40 @@ static void settings_json_read_profile(SettingsStore* store, const cJSON* object
     {
         LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Profile '%s' matrix '%s' is unknown, using Auto", profile->name, token);
     }
-    settings_json_read_mode(object, profile->name, &profile->manual_mode);
+    bool is_invalid = false;
+    if (!settings_json_read_mode(object, &profile->manual_mode, &is_invalid) && is_invalid)
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Profile '%s' has an invalid mode, using Auto", profile->name);
+    }
     if (profile->last_used > store->use_counter)
     {
         store->use_counter = profile->last_used;
+    }
+}
+
+static bool settings_store_append_slow_mode(SettingsStore* store, const char* device_name, const SDL_CameraSpec* mode,
+                                            float delivered_frame_rate);
+
+static void settings_json_read_slow_mode(SettingsStore* store, const cJSON* object)
+{
+    char device_name[DEVICE_NAME_CAPACITY] = "";
+    SDL_CameraSpec mode;
+    SDL_zero(mode);
+    bool is_invalid = false;
+    double delivered = 0.0;
+    if (cJSON_IsObject(object))
+    {
+        settings_json_read_string(object, "device", device_name, sizeof(device_name));
+    }
+    if (!cJSON_IsObject(object) || device_name[0] == '\0' || !settings_json_read_mode(object, &mode, &is_invalid) ||
+        !settings_json_read_number(object, "delivered_fps", 0.0, 1000.0, &delivered))
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings slow mode entry is invalid, skipped");
+        return;
+    }
+    if (settings_store_find_slow_mode(store, device_name, &mode) == NULL)
+    {
+        settings_store_append_slow_mode(store, device_name, &mode, (float)delivered);
     }
 }
 
@@ -1301,6 +1593,19 @@ static bool settings_store_from_json(SettingsStore* store, Settings* settings, c
     else if (profiles != NULL)
     {
         LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings field 'profiles' is not an array, ignored");
+    }
+    const cJSON* slow_modes = cJSON_GetObjectItemCaseSensitive(root, "slow_modes");
+    if (cJSON_IsArray(slow_modes))
+    {
+        const cJSON* slow_mode = NULL;
+        cJSON_ArrayForEach(slow_mode, slow_modes)
+        {
+            settings_json_read_slow_mode(store, slow_mode);
+        }
+    }
+    else if (slow_modes != NULL)
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings field 'slow_modes' is not an array, ignored");
     }
     cJSON_Delete(root);
     return true;
@@ -1593,12 +1898,6 @@ static const char* overlay_matrix_name(ColorMatrix matrix)
     }
 }
 
-static bool settings_frame_rates_equal(const SDL_CameraSpec* left, const SDL_CameraSpec* right)
-{
-    return (Sint64)left->framerate_numerator * right->framerate_denominator ==
-           (Sint64)right->framerate_numerator * left->framerate_denominator;
-}
-
 static int settings_find_exact_mode(const CameraEntry* camera, int width, int height, const SDL_CameraSpec* frame_rate,
                                     SDL_PixelFormat format)
 {
@@ -1610,7 +1909,7 @@ static int settings_find_exact_mode(const CameraEntry* camera, int width, int he
         {
             continue;
         }
-        if (frame_rate != NULL && !settings_frame_rates_equal(mode, frame_rate))
+        if (frame_rate != NULL && !capture_frame_rates_equal(mode, frame_rate))
         {
             continue;
         }
@@ -1644,12 +1943,12 @@ static void overlay_describe_frame_rate(const SDL_CameraSpec* spec, char* buffer
     SDL_snprintf(buffer, buffer_size, "%.2f fps", (double)capture_spec_frame_rate(spec));
 }
 
-static const char* overlay_format_name(SDL_PixelFormat format)
+static const char* overlay_format_name(SDL_PixelFormat format, bool is_likely_decoded)
 {
     switch (format)
     {
     case SDL_PIXELFORMAT_NV12:
-        return "NV12 (uncompressed)";
+        return is_likely_decoded ? "NV12 (likely decoded by Windows)" : "NV12 (uncompressed)";
     case SDL_PIXELFORMAT_YUY2:
         return "YUY2 (uncompressed)";
     case SDL_PIXELFORMAT_UYVY:
@@ -1663,7 +1962,7 @@ static const char* overlay_format_name(SDL_PixelFormat format)
 
 // Mode picker: Resolution, then frame rate, then format, each listing only what the device offers
 // with the choices above it. Auto lives in the Resolution list and follows the ADR 0007 policy.
-static void overlay_draw_mode_controls(Settings* settings, const CameraEntry* camera)
+static void overlay_draw_mode_controls(Settings* settings, const CameraEntry* camera, int slow_mode_count)
 {
     const bool is_automatic = settings->manual_mode.format == SDL_PIXELFORMAT_UNKNOWN;
     const SDL_CameraSpec* automatic_mode =
@@ -1727,7 +2026,7 @@ static void overlay_draw_mode_controls(Settings* settings, const CameraEntry* ca
             char label[32];
             overlay_describe_frame_rate(mode, label, sizeof(label));
             igPushID_Int(mode_index);
-            if (igSelectable_Bool(label, settings_frame_rates_equal(mode, shown_mode), 0, overlay_zero_size))
+            if (igSelectable_Bool(label, capture_frame_rates_equal(mode, shown_mode), 0, overlay_zero_size))
             {
                 const int picked = settings_find_mode(camera, mode->width, mode->height, mode, shown_mode->format);
                 settings->manual_mode = camera->modes[picked];
@@ -1736,18 +2035,22 @@ static void overlay_draw_mode_controls(Settings* settings, const CameraEntry* ca
         }
         igEndCombo();
     }
-    if (igBeginCombo("Format", overlay_format_name(shown_mode->format), 0))
+    const int shown_index =
+        settings_find_exact_mode(camera, shown_mode->width, shown_mode->height, shown_mode, shown_mode->format);
+    const bool shown_decoded = shown_index >= 0 && camera_mode_is_likely_decoded(camera, shown_index);
+    if (igBeginCombo("Format", overlay_format_name(shown_mode->format, shown_decoded), 0))
     {
         for (int mode_index = 0; mode_index < camera->mode_count; ++mode_index)
         {
             const SDL_CameraSpec* mode = &camera->modes[mode_index];
             if (mode->width != shown_mode->width || mode->height != shown_mode->height ||
-                !settings_frame_rates_equal(mode, shown_mode))
+                !capture_frame_rates_equal(mode, shown_mode))
             {
                 continue;
             }
             igPushID_Int(mode_index);
-            if (igSelectable_Bool(overlay_format_name(mode->format), mode->format == shown_mode->format, 0, overlay_zero_size))
+            if (igSelectable_Bool(overlay_format_name(mode->format, camera_mode_is_likely_decoded(camera, mode_index)),
+                                  mode->format == shown_mode->format, 0, overlay_zero_size))
             {
                 settings->manual_mode = *mode;
             }
@@ -1756,6 +2059,17 @@ static void overlay_draw_mode_controls(Settings* settings, const CameraEntry* ca
         igEndCombo();
     }
     igEndDisabled();
+
+    if (slow_mode_count > 0)
+    {
+        igTextDisabled("Auto skips %d mode%s this device delivered too slowly.", slow_mode_count,
+                       slow_mode_count == 1 ? "" : "s");
+        igSameLine(0.0f, -1.0f);
+        if (igSmallButton("Re-test"))
+        {
+            settings->retest_slow_modes = true;
+        }
+    }
 }
 
 // Profiles bound to this device are shown in green, profiles from a similarly named device in yellow.
@@ -1818,7 +2132,8 @@ static void overlay_draw_profile_controls(Settings* settings, const CameraEntry*
     igEndDisabled();
 }
 
-static void overlay_draw_video_controls(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store)
+static void overlay_draw_video_controls(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
+                                        int slow_mode_count)
 {
     const CameraEntry* selected_camera = device_catalog_find_camera(catalog, settings->camera_id);
     if (igBeginCombo("Video device", selected_camera != NULL ? selected_camera->name : "None", 0))
@@ -1850,7 +2165,7 @@ static void overlay_draw_video_controls(Settings* settings, const DeviceCatalog*
         return;
     }
     overlay_draw_profile_controls(settings, selected_camera, store);
-    overlay_draw_mode_controls(settings, selected_camera);
+    overlay_draw_mode_controls(settings, selected_camera, slow_mode_count);
 }
 
 static void overlay_draw_audio_controls(Settings* settings, const DeviceCatalog* catalog)
@@ -1973,7 +2288,8 @@ static void overlay_draw_status(const OverlayStatus* status)
     {
         const ImVec4_c warning_color = {1.0f, 0.75f, 0.2f, 1.0f};
         igTextColored(warning_color, "The device delivers fewer frames than this mode advertises.");
-        igTextColored(warning_color, "Try a lower resolution at the same frame rate in Mode.");
+        igTextColored(warning_color, status->is_automatic ? "Auto tries other modes and keeps the fastest."
+                                                          : "Try a lower resolution at the same frame rate in Mode.");
     }
     igText("App latency: %.2f ms avg, %.2f ms max", (double)status->average_latency_ms, (double)status->maximum_latency_ms);
     igTextDisabled("Measured from frame acquired to GPU submit. Excludes the device, the OS compositor and the display.");
@@ -1994,6 +2310,24 @@ static void overlay_draw_screenshot_controls(Settings* settings)
     igTextDisabled("F12 saves what the window shows, this overlay included. Empty uses the default folder.");
 }
 
+void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom)
+{
+    // Right side, so a notice never covers the settings overlay or the range hint at the top left.
+    const ImGuiIO* io = igGetIO_Nil();
+    const ImVec2_c position = {io->DisplaySize.x - 12.0f, at_bottom ? io->DisplaySize.y - 12.0f : 12.0f};
+    const ImVec2_c pivot = {1.0f, at_bottom ? 1.0f : 0.0f};
+    igSetNextWindowPos(position, ImGuiCond_Always, pivot);
+    igSetNextWindowBgAlpha(0.75f);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                   ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing |
+                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav;
+    if (igBegin(window_id, NULL, flags))
+    {
+        igTextUnformatted(text, NULL);
+    }
+    igEnd();
+}
+
 void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
                            const OverlayStatus* status)
 {
@@ -2004,7 +2338,7 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
     {
         igPushItemWidth(360.0f);
         igSeparatorText("Video");
-        overlay_draw_video_controls(settings, catalog, store);
+        overlay_draw_video_controls(settings, catalog, store, status->slow_mode_count);
         igSeparatorText("Audio");
         overlay_draw_audio_controls(settings, catalog);
         igSeparatorText("Color");
@@ -2035,23 +2369,6 @@ void settings_draw_range_hint(void)
     if (igBegin("Range hint", NULL, flags))
     {
         igText("Switched to full range. Press F1, then Undo, to go back.");
-    }
-    igEnd();
-}
-
-void settings_draw_screenshot_notice(const char* text)
-{
-    const ImGuiIO* io = igGetIO_Nil();
-    const ImVec2_c position = {io->DisplaySize.x - 12.0f, io->DisplaySize.y - 12.0f};
-    const ImVec2_c pivot = {1.0f, 1.0f};
-    igSetNextWindowPos(position, ImGuiCond_Always, pivot);
-    igSetNextWindowBgAlpha(0.75f);
-    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
-                                   ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing |
-                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav;
-    if (igBegin("Screenshot notice", NULL, flags))
-    {
-        igTextUnformatted(text, NULL);
     }
     igEnd();
 }

@@ -87,13 +87,61 @@ float capture_spec_frame_rate(const SDL_CameraSpec* spec)
     return (float)spec->framerate_numerator / (float)spec->framerate_denominator;
 }
 
-// Lower is better. NV12 needs no CPU repack, so it wins ties against packed 4:2:2.
-static int capture_format_preference_rank(SDL_PixelFormat format)
+bool capture_frame_rates_equal(const SDL_CameraSpec* left, const SDL_CameraSpec* right)
+{
+    return (Sint64)left->framerate_numerator * right->framerate_denominator ==
+           (Sint64)right->framerate_numerator * left->framerate_denominator;
+}
+
+bool capture_is_mode_likely_decoded(const SDL_CameraSpec* specs, int spec_count, int spec_index)
+{
+    // Ceiling: a heuristic over the advertised list, so a native NV12 card that also offers MJPEG at the
+    // same mode and no packed raw mode at that rate is misranked. Upgrade: a platform query of native
+    // media types (Media Foundation native types, DirectShow pins), ADR 0007.
+    const SDL_CameraSpec* candidate = &specs[spec_index];
+    if (candidate->format != SDL_PIXELFORMAT_NV12)
+    {
+        return false;
+    }
+    const float candidate_rate = capture_spec_frame_rate(candidate);
+    bool has_mjpeg_twin = false;
+    for (int other_index = 0; other_index < spec_count; ++other_index)
+    {
+        const SDL_CameraSpec* other = &specs[other_index];
+        if (other->width != candidate->width || other->height != candidate->height)
+        {
+            continue;
+        }
+        const float other_rate = capture_spec_frame_rate(other);
+        if ((other->format == SDL_PIXELFORMAT_YUY2 || other->format == SDL_PIXELFORMAT_UYVY) &&
+            other_rate + CAPTURE_FRAME_RATE_TOLERANCE >= candidate_rate)
+        {
+            return false; // A packed raw mode reaches this rate, so the device sends raw video here.
+        }
+        if (other->format == SDL_PIXELFORMAT_MJPG && capture_frame_rates_equal(other, candidate))
+        {
+            has_mjpeg_twin = true;
+        }
+    }
+    return has_mjpeg_twin;
+}
+
+// Uncompressed for ranking: a raw format that the OS did not likely decode from MJPEG.
+static bool capture_mode_ranks_uncompressed(const SDL_CameraSpec* specs, int spec_count, int spec_index,
+                                            bool os_may_decode_mjpeg)
+{
+    return capture_is_format_uncompressed(specs[spec_index].format) &&
+           !(os_may_decode_mjpeg && capture_is_mode_likely_decoded(specs, spec_count, spec_index));
+}
+
+// Lower is better. NV12 needs no CPU repack, so it wins ties against packed 4:2:2. Likely decoded NV12
+// ranks below MJPEG, because our FFmpeg path keeps the JPEG color metadata and avoids a second copy.
+static int capture_format_preference_rank(SDL_PixelFormat format, bool is_likely_decoded)
 {
     switch (format)
     {
     case SDL_PIXELFORMAT_NV12:
-        return 0;
+        return is_likely_decoded ? 4 : 0;
     case SDL_PIXELFORMAT_YUY2:
         return 1;
     case SDL_PIXELFORMAT_UYVY:
@@ -103,20 +151,19 @@ static int capture_format_preference_rank(SDL_PixelFormat format)
     }
 }
 
-int capture_select_preferred_mode(const SDL_CameraSpec* const* specs, int spec_count, float display_refresh_hz)
+int capture_select_preferred_mode(const SDL_CameraSpec* specs, int spec_count, float display_refresh_hz,
+                                  bool os_may_decode_mjpeg, const bool* excluded)
 {
-    // Tolerance so 59.94 counts as 60 and a 59.95 Hz display accepts a 60 fps mode.
-    const float frame_rate_tolerance = 0.5f;
     const float target_frame_rate = 60.0f;
-    const float display_limit = (display_refresh_hz > 0.0f ? display_refresh_hz : 60.0f) + frame_rate_tolerance;
+    const float display_limit = (display_refresh_hz > 0.0f ? display_refresh_hz : 60.0f) + CAPTURE_FRAME_RATE_TOLERANCE;
 
-    // 1. Uncompressed over compressed: compressed only when no uncompressed mode reaches 60 fps.
+    // 1. Uncompressed over compressed: compressed only when no uncompressed mode reaches 60 fps. Excluded
+    // modes still count here, so demoting an uncompressed mode does not open the door to MJPEG at once.
     bool has_uncompressed_at_target = false;
     for (int spec_index = 0; spec_index < spec_count; ++spec_index)
     {
-        const SDL_CameraSpec* spec = specs[spec_index];
-        if (capture_is_format_uncompressed(spec->format) &&
-            capture_spec_frame_rate(spec) + frame_rate_tolerance >= target_frame_rate)
+        if (capture_mode_ranks_uncompressed(specs, spec_count, spec_index, os_may_decode_mjpeg) &&
+            capture_spec_frame_rate(&specs[spec_index]) + CAPTURE_FRAME_RATE_TOLERANCE >= target_frame_rate)
         {
             has_uncompressed_at_target = true;
             break;
@@ -124,47 +171,47 @@ int capture_select_preferred_mode(const SDL_CameraSpec* const* specs, int spec_c
     }
 
     int best_index = -1;
+    bool best_uncompressed = false;
+    bool best_decoded = false;
     for (int spec_index = 0; spec_index < spec_count; ++spec_index)
     {
-        const SDL_CameraSpec* candidate = specs[spec_index];
-        if (!capture_is_format_supported(candidate->format))
+        const SDL_CameraSpec* candidate = &specs[spec_index];
+        if (!capture_is_format_supported(candidate->format) || (excluded != NULL && excluded[spec_index]))
         {
             continue;
         }
-        if (has_uncompressed_at_target && !capture_is_format_uncompressed(candidate->format))
-        {
-            continue;
-        }
+        const bool candidate_uncompressed = capture_mode_ranks_uncompressed(specs, spec_count, spec_index, os_may_decode_mjpeg);
+        const bool candidate_decoded = os_may_decode_mjpeg && capture_is_mode_likely_decoded(specs, spec_count, spec_index);
         if (best_index < 0)
         {
             best_index = spec_index;
+            best_uncompressed = candidate_uncompressed;
+            best_decoded = candidate_decoded;
             continue;
         }
 
-        const SDL_CameraSpec* best = specs[best_index];
+        const SDL_CameraSpec* best = &specs[best_index];
+        int verdict = 0; // Positive when the candidate wins.
+
+        if (has_uncompressed_at_target && candidate_uncompressed != best_uncompressed)
+        {
+            verdict = candidate_uncompressed ? 1 : -1;
+        }
+
+        // 2. Frame rate up to the display refresh. A mode above the display limit only wins when
+        // every mode is above it, and then the slowest one does.
         const float candidate_rate = capture_spec_frame_rate(candidate);
         const float best_rate = capture_spec_frame_rate(best);
         const bool candidate_within_display = candidate_rate <= display_limit;
         const bool best_within_display = best_rate <= display_limit;
-
-        // 2. Frame rate up to the display refresh. A mode above the display limit only wins when
-        // every mode is above it, and then the slowest one does.
-        if (candidate_within_display != best_within_display)
+        if (verdict == 0 && candidate_within_display != best_within_display)
         {
-            if (candidate_within_display)
-            {
-                best_index = spec_index;
-            }
-            continue;
+            verdict = candidate_within_display ? 1 : -1;
         }
-        if (SDL_fabsf(candidate_rate - best_rate) > frame_rate_tolerance)
+        if (verdict == 0 && SDL_fabsf(candidate_rate - best_rate) > CAPTURE_FRAME_RATE_TOLERANCE)
         {
             const bool candidate_faster = candidate_rate > best_rate;
-            if (candidate_within_display == candidate_faster)
-            {
-                best_index = spec_index;
-            }
-            continue;
+            verdict = candidate_within_display == candidate_faster ? 1 : -1;
         }
 
         // 3. Highest resolution.
@@ -172,18 +219,22 @@ int capture_select_preferred_mode(const SDL_CameraSpec* const* specs, int spec_c
         // Upgrade: quirks file entries per device (ADR 0007).
         const Sint64 candidate_pixels = (Sint64)candidate->width * candidate->height;
         const Sint64 best_pixels = (Sint64)best->width * best->height;
-        if (candidate_pixels != best_pixels)
+        if (verdict == 0 && candidate_pixels != best_pixels)
         {
-            if (candidate_pixels > best_pixels)
-            {
-                best_index = spec_index;
-            }
-            continue;
+            verdict = candidate_pixels > best_pixels ? 1 : -1;
         }
 
-        if (capture_format_preference_rank(candidate->format) < capture_format_preference_rank(best->format))
+        if (verdict == 0 && capture_format_preference_rank(candidate->format, candidate_decoded) <
+                                capture_format_preference_rank(best->format, best_decoded))
+        {
+            verdict = 1;
+        }
+
+        if (verdict > 0)
         {
             best_index = spec_index;
+            best_uncompressed = candidate_uncompressed;
+            best_decoded = candidate_decoded;
         }
     }
     return best_index;

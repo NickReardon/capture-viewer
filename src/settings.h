@@ -43,6 +43,7 @@ typedef struct Settings
     int active_profile_index;                 // -1 = none. Index into SettingsStore.profiles.
     char profile_name[PROFILE_NAME_CAPACITY]; // Active profile's name, renamed in place.
     ProfileRequest profile_request;
+    bool retest_slow_modes; // One-shot: forget this device's slow marks (ADR 0007). The settings diff clears it.
     // One-shot from the overlay: the user undid the automatic switch to full range (ADR 0008).
     bool range_switch_undone;
 } Settings;
@@ -62,7 +63,10 @@ typedef struct CameraEntry
     char name[DEVICE_NAME_CAPACITY];
     SDL_CameraSpec* modes; // Supported modes only, sorted for display.
     int mode_count;
-    int preferred_mode_index; // ADR 0007 pick, or -1 when no mode is supported.
+    // What Auto opens: the ADR 0007 pick among modes not marked slow, else the best measured slow mode,
+    // or -1 when no mode is supported. device_catalog_update_auto_mode recomputes it.
+    int preferred_mode_index;
+    bool os_may_decode_mjpeg; // CAPTURE_OS_MAY_DECODE_MJPEG, kept per entry so tests can set it.
 } CameraEntry;
 
 typedef struct AudioDeviceEntry
@@ -81,7 +85,14 @@ typedef struct DeviceCatalog
     int playback_device_count;
 } DeviceCatalog;
 
-void device_catalog_refresh_cameras(DeviceCatalog* catalog, float display_refresh_hz);
+typedef struct SettingsStore SettingsStore;
+
+// store may be NULL, then no mode counts as slow.
+void device_catalog_refresh_cameras(DeviceCatalog* catalog, float display_refresh_hz, const SettingsStore* store);
+// Recomputes camera->preferred_mode_index from the ADR 0007 order and the slow marks for its name.
+void device_catalog_update_auto_mode(CameraEntry* camera, const SettingsStore* store, float display_refresh_hz);
+// True when modes[mode_index] is NV12 that the OS likely decoded from the device's MJPEG (ADR 0007).
+bool camera_mode_is_likely_decoded(const CameraEntry* camera, int mode_index);
 void device_catalog_refresh_audio(DeviceCatalog* catalog);
 void device_catalog_free(DeviceCatalog* catalog);
 // Adds the replay source as the first video entry, with its one mode, and when it has audio, its audio
@@ -122,10 +133,19 @@ typedef struct DeviceProfile
     int audio_delay_ms;
 } DeviceProfile;
 
+// A mode that delivered below CAPTURE_UNDER_DELIVERY_RATIO of its advertised rate in Auto (ADR 0007
+// "Delivered rate check"). Auto skips it on this device until the user asks to re-test.
+typedef struct SlowMode
+{
+    char device_name[DEVICE_NAME_CAPACITY];
+    SDL_CameraSpec mode;
+    float delivered_frame_rate;
+} SlowMode;
+
 #define SETTINGS_PATH_CAPACITY 1024
 
 // Everything persisted that is not a live Settings field. Owned by the main thread.
-typedef struct SettingsStore
+struct SettingsStore
 {
     char path[SETTINGS_PATH_CAPACITY]; // Empty = persistence off for this launch.
     DeviceProfile* profiles;
@@ -136,9 +156,14 @@ typedef struct SettingsStore
     char video_device_name[DEVICE_NAME_CAPACITY];
     char audio_input_name[DEVICE_NAME_CAPACITY];
     char audio_output_name[DEVICE_NAME_CAPACITY]; // Empty = system default.
+    // Hardware facts, not user choices, so they are keyed by device name outside the profiles. Kept for
+    // the session even when persistence is off.
+    SlowMode* slow_modes;
+    int slow_mode_count;
+    int slow_mode_capacity;
     bool is_dirty;
     Uint64 last_change_ns;
-} SettingsStore;
+};
 
 // Changes are written this long after the last one, so dragging a slider does not write every frame.
 #define SETTINGS_SAVE_DELAY_NS ((Uint64)SDL_NS_PER_SECOND)
@@ -154,6 +179,26 @@ bool settings_store_save(SettingsStore* store, const Settings* settings);
 void settings_store_mark_dirty(SettingsStore* store, Uint64 now_ns);
 // Saves when a change is pending and SETTINGS_SAVE_DELAY_NS has passed since the last one.
 void settings_store_save_if_due(SettingsStore* store, const Settings* settings, Uint64 now_ns);
+// Marks camera->modes[mode_index] slow at the measured rate, together with its decoded twin: the likely
+// decoded NV12 and the MJPEG at the same resolution and rate carry one stream (ADR 0007). A mode marked
+// already keeps its first measurement. Returns false when out of memory.
+bool settings_store_mark_slow_mode(SettingsStore* store, const CameraEntry* camera, int mode_index,
+                                   float delivered_frame_rate);
+const SlowMode* settings_store_find_slow_mode(const SettingsStore* store, const char* device_name,
+                                              const SDL_CameraSpec* mode);
+// True when a slow mark of the same format on this device delivered fewer pixels per second than mode
+// needs to reach CAPTURE_UNDER_DELIVERY_RATIO of its rate. Auto skips such modes without measuring them.
+bool settings_store_predicts_slow(const SettingsStore* store, const char* device_name, const SDL_CameraSpec* mode);
+// Removes every mark for the device. Returns true when there were any.
+bool settings_store_forget_slow_modes(SettingsStore* store, const char* device_name);
+// Auto demotions per open before Auto settles on the best measured mode (ADR 0007).
+#define AUTO_MODE_MAX_DEMOTIONS 3
+// Delivered rate check for an Auto mode (ADR 0007). Call once per open with the rate measured on
+// camera->modes[mode_index]. A slow mode is marked, then Auto moves to the next mode in order while
+// *demotion_count is below AUTO_MODE_MAX_DEMOTIONS, and to the best measured mode after that.
+// Returns true when Auto must reopen with the new camera->preferred_mode_index.
+bool settings_auto_mode_measured(SettingsStore* store, CameraEntry* camera, int mode_index, float delivered_frame_rate,
+                                 float display_refresh_hz, int* demotion_count);
 // Most recently used profile bound to this device name, or -1.
 int settings_store_pick_profile(const SettingsStore* store, const char* device_name);
 // The profile side of the settings diff (ADR 0005), called first by settings_apply_changes:
@@ -257,6 +302,8 @@ typedef struct OverlayStatus
     float delivered_frame_rate;  // Produced by the device.
     float requested_frame_rate;  // What the open mode advertises.
     bool is_under_delivering;
+    bool is_automatic;           // The open mode is Auto's pick, so a slow mode gets demoted, not just warned.
+    int slow_mode_count;         // Slow marks on the selected device.
     float average_latency_ms; // Frame acquired by the capture thread to command buffer submitted.
     float maximum_latency_ms;
     Uint64 skipped_frame_count;
@@ -275,6 +322,7 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
 // Takes no input.
 void settings_draw_range_hint(void);
 
-// Screenshot result in the bottom right corner: one line of text, no inputs. The caller decides how long
-// it shows and calls it between igNewFrame and igRender.
-void settings_draw_screenshot_notice(const char* text);
+// A small window in the top or bottom right corner with one line of text and no inputs: the mode notice at
+// the top, the screenshot result at the bottom. window_id must differ per notice. The caller decides how
+// long it shows and calls it between igNewFrame and igRender.
+void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom);

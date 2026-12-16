@@ -40,12 +40,7 @@ static SDL_CameraSpec make_spec(SDL_PixelFormat format, int width, int height, i
 
 static int select_mode(const SDL_CameraSpec* specs, int count, float refresh_hz)
 {
-    const SDL_CameraSpec* pointers[16];
-    for (int spec_index = 0; spec_index < count; ++spec_index)
-    {
-        pointers[spec_index] = &specs[spec_index];
-    }
-    return capture_select_preferred_mode(pointers, count, refresh_hz);
+    return capture_select_preferred_mode(specs, count, refresh_hz, false, NULL);
 }
 
 static void test_mode_policy(void)
@@ -110,6 +105,217 @@ static void test_mode_policy(void)
             make_spec(SDL_PIXELFORMAT_NV12, 1920, 1080, 120),
         };
         EXPECT_TRUE(select_mode(specs, 2, 60.0f) == 1);
+    }
+}
+
+// Genki ShadowCast (original) on Windows, from its --list-modes on PR 36: Media Foundation lists NV12
+// beside every MJPEG mode (decoded by Windows), and the card's raw YUY2 is slow at these sizes. A subset
+// of its 132 modes: every 60 fps size down to 720p, plus a few others.
+static const SDL_CameraSpec* shadowcast_modes(int* out_count)
+{
+    static SDL_CameraSpec modes[24];
+    static const int sizes[][3] = {{1920, 1080, 60}, {1920, 1080, 30}, {1600, 1200, 60}, {1280, 1024, 60}, {1280, 960, 60},
+                                   {1360, 768, 60},  {1280, 720, 60},  {1280, 720, 30},  {640, 480, 60}};
+    int count = 0;
+    for (size_t size_index = 0; size_index < SDL_arraysize(sizes); ++size_index)
+    {
+        // NV12 first, as the catalog sorts raw formats first, so ties are settled by rank, not position.
+        modes[count++] = make_spec(SDL_PIXELFORMAT_NV12, sizes[size_index][0], sizes[size_index][1], sizes[size_index][2]);
+        modes[count++] = make_spec(SDL_PIXELFORMAT_MJPG, sizes[size_index][0], sizes[size_index][1], sizes[size_index][2]);
+    }
+    modes[count++] = make_spec(SDL_PIXELFORMAT_YUY2, 1920, 1080, 5);
+    modes[count++] = make_spec(SDL_PIXELFORMAT_YUY2, 1280, 720, 10);
+    *out_count = count;
+    return modes;
+}
+
+static int find_spec(const SDL_CameraSpec* specs, int count, SDL_PixelFormat format, int width, int height, int frame_rate)
+{
+    for (int spec_index = 0; spec_index < count; ++spec_index)
+    {
+        const SDL_CameraSpec* spec = &specs[spec_index];
+        if (spec->format == format && spec->width == width && spec->height == height &&
+            spec->framerate_numerator == frame_rate * spec->framerate_denominator)
+        {
+            return spec_index;
+        }
+    }
+    return -1;
+}
+
+static void test_decoded_format_ranking(void)
+{
+    int count = 0;
+    const SDL_CameraSpec* modes = shadowcast_modes(&count);
+    // Every NV12 mode has an MJPEG twin and YUY2 never reaches its rate, so all are likely decoded.
+    for (int mode_index = 0; mode_index < count; ++mode_index)
+    {
+        EXPECT_TRUE(capture_is_mode_likely_decoded(modes, count, mode_index) == (modes[mode_index].format == SDL_PIXELFORMAT_NV12));
+    }
+    // Decoded NV12 ranks below MJPEG at the same mode. Without FFmpeg, MJPEG is unsupported and the decoded
+    // NV12 is the only way to get 1080p60.
+    const SDL_PixelFormat expected_format = capture_has_mjpeg_support() ? SDL_PIXELFORMAT_MJPG : SDL_PIXELFORMAT_NV12;
+    EXPECT_TRUE(capture_select_preferred_mode(modes, count, 60.0f, true, NULL) ==
+                find_spec(modes, count, expected_format, 1920, 1080, 60));
+    // On platforms that never decode for the device, NV12 is raw and wins as before.
+    EXPECT_TRUE(capture_select_preferred_mode(modes, count, 60.0f, false, NULL) ==
+                find_spec(modes, count, SDL_PIXELFORMAT_NV12, 1920, 1080, 60));
+
+    // A packed raw mode at the full rate means the device sends raw video, so NV12 stays uncompressed.
+    {
+        const SDL_CameraSpec specs[] = {
+            make_spec(SDL_PIXELFORMAT_MJPG, 1920, 1080, 60),
+            make_spec(SDL_PIXELFORMAT_NV12, 1920, 1080, 60),
+            make_spec(SDL_PIXELFORMAT_YUY2, 1920, 1080, 60),
+        };
+        EXPECT_TRUE(!capture_is_mode_likely_decoded(specs, 3, 1));
+        EXPECT_TRUE(capture_select_preferred_mode(specs, 3, 60.0f, true, NULL) == 1);
+    }
+    // MJPEG at another rate is no twin: NV12 1080p60 beside MJPEG 1080p30 is raw.
+    {
+        const SDL_CameraSpec specs[] = {
+            make_spec(SDL_PIXELFORMAT_MJPG, 1920, 1080, 30),
+            make_spec(SDL_PIXELFORMAT_NV12, 1920, 1080, 60),
+        };
+        EXPECT_TRUE(!capture_is_mode_likely_decoded(specs, 2, 1));
+        EXPECT_TRUE(!capture_is_mode_likely_decoded(specs, 2, 0));
+    }
+    // A raw 60 fps mode elsewhere keeps rule 1: uncompressed 720p60 beats MJPEG and decoded NV12 at 1080p60.
+    {
+        const SDL_CameraSpec specs[] = {
+            make_spec(SDL_PIXELFORMAT_MJPG, 1920, 1080, 60),
+            make_spec(SDL_PIXELFORMAT_NV12, 1920, 1080, 60),
+            make_spec(SDL_PIXELFORMAT_YUY2, 1280, 720, 60),
+        };
+        EXPECT_TRUE(capture_select_preferred_mode(specs, 3, 60.0f, true, NULL) == 2);
+        // Excluding it gives the next mode in order, compressed 1080p60, not another raw pick.
+        const bool excluded[] = {false, false, true};
+        EXPECT_TRUE(capture_select_preferred_mode(specs, 3, 60.0f, true, excluded) ==
+                    (capture_has_mjpeg_support() ? 0 : 1));
+        const bool all_excluded[] = {true, true, true};
+        EXPECT_TRUE(capture_select_preferred_mode(specs, 3, 60.0f, true, all_excluded) == -1);
+    }
+}
+
+// Runs Auto's delivered rate check over a mode list, with each mode delivering delivered(mode) fps, and
+// records the sequence of opened modes. Returns the number of opens.
+static int run_auto_probe(CameraEntry* camera, SettingsStore* store, float (*delivered)(const SDL_CameraSpec*),
+                          int* out_opened, int opened_capacity)
+{
+    device_catalog_update_auto_mode(camera, store, 60.0f);
+    int demotion_count = 0;
+    int open_count = 0;
+    // Bounded: three demotions plus one settle, so more than five opens is a failure.
+    while (open_count < opened_capacity && camera->preferred_mode_index >= 0)
+    {
+        const int mode_index = camera->preferred_mode_index;
+        out_opened[open_count++] = mode_index;
+        if (!settings_auto_mode_measured(store, camera, mode_index, delivered(&camera->modes[mode_index]), 60.0f,
+                                         &demotion_count))
+        {
+            break;
+        }
+    }
+    return open_count;
+}
+
+// ShadowCast, measured on PR 36: every 60 fps size from 1360x768 up arrives at about 30 fps, 1280x720@60 at 59.9.
+static float shadowcast_delivered(const SDL_CameraSpec* mode)
+{
+    const bool is_slow = mode->framerate_numerator == 60 && mode->width * mode->height >= 1360 * 768;
+    return is_slow ? 29.9f : capture_spec_frame_rate(mode) - 0.1f;
+}
+
+// A card where only 1080p60 is slow.
+static float delivered_1080p_slow(const SDL_CameraSpec* mode)
+{
+    return mode->height == 1080 && mode->framerate_numerator == 60 ? 30.1f : capture_spec_frame_rate(mode);
+}
+
+static float delivered_always_slow(const SDL_CameraSpec* mode)
+{
+    // Every mode under-delivers, the larger ones less, so the best measured is the first one tried.
+    return capture_spec_frame_rate(mode) * 0.5f + (float)mode->height / 1000.0f;
+}
+
+static void test_auto_demotion_sequence(void)
+{
+    int count = 0;
+    const SDL_CameraSpec* shadowcast = shadowcast_modes(&count);
+    SDL_CameraSpec modes[24];
+    SDL_memcpy(modes, shadowcast, sizeof(SDL_CameraSpec) * (size_t)count);
+    CameraEntry camera;
+    SDL_zero(camera);
+    SDL_strlcpy(camera.name, "ShadowCast", sizeof(camera.name));
+    camera.modes = modes;
+    camera.mode_count = count;
+    camera.os_may_decode_mjpeg = true;
+    const SDL_PixelFormat format = capture_has_mjpeg_support() ? SDL_PIXELFORMAT_MJPG : SDL_PIXELFORMAT_NV12;
+    const SDL_PixelFormat twin_format = capture_has_mjpeg_support() ? SDL_PIXELFORMAT_NV12 : SDL_PIXELFORMAT_MJPG;
+    int opened[8];
+    SDL_memset(opened, 0xFF, sizeof(opened)); // -1 in every entry, so an open that never happened fails.
+
+    // The real ShadowCast: 1080p60 is slow, and its pixel rate rules out 1600x1200 and 1280x1024 unmeasured.
+    // 1280x960 and 1360x768 are measured slow, and 720p60, the fourth open, holds at its full rate.
+    {
+        SettingsStore store;
+        settings_store_init(&store, NULL);
+        const int open_count = run_auto_probe(&camera, &store, shadowcast_delivered, opened, 8);
+        EXPECT_TRUE(open_count == 4);
+        EXPECT_TRUE(opened[0] == find_spec(modes, count, format, 1920, 1080, 60));
+        EXPECT_TRUE(opened[1] == find_spec(modes, count, format, 1280, 960, 60));
+        EXPECT_TRUE(opened[2] == find_spec(modes, count, format, 1360, 768, 60));
+        EXPECT_TRUE(opened[3] == find_spec(modes, count, format, 1280, 720, 60));
+        // Each measured mode is marked with its decoded twin. Predicted modes are not marked.
+        EXPECT_TRUE(store.slow_mode_count == 6);
+        EXPECT_TRUE(settings_store_find_slow_mode(&store, "ShadowCast",
+                                                  &modes[find_spec(modes, count, twin_format, 1920, 1080, 60)]) != NULL);
+        EXPECT_TRUE(settings_store_find_slow_mode(&store, "ShadowCast",
+                                                  &modes[find_spec(modes, count, format, 1600, 1200, 60)]) == NULL);
+        EXPECT_TRUE(settings_store_predicts_slow(&store, "ShadowCast", &modes[find_spec(modes, count, format, 1600, 1200, 60)]));
+        EXPECT_TRUE(!settings_store_predicts_slow(&store, "Other device", &modes[opened[0]]));
+
+        // The marks persist for the session: the next open goes straight to 720p60.
+        device_catalog_update_auto_mode(&camera, &store, 60.0f);
+        EXPECT_TRUE(camera.preferred_mode_index == opened[3]);
+        // Re-test clears them and Auto starts over at 1080p60.
+        EXPECT_TRUE(settings_store_forget_slow_modes(&store, "ShadowCast"));
+        EXPECT_TRUE(!settings_store_forget_slow_modes(&store, "ShadowCast"));
+        device_catalog_update_auto_mode(&camera, &store, 60.0f);
+        EXPECT_TRUE(camera.preferred_mode_index == opened[0]);
+        settings_store_free(&store);
+    }
+    // Only 1080p60 slow: one demotion. 1600x1200 and 1280x1024 are predicted slow, 1280x960 holds.
+    {
+        SettingsStore store;
+        settings_store_init(&store, NULL);
+        const int open_count = run_auto_probe(&camera, &store, delivered_1080p_slow, opened, 8);
+        EXPECT_TRUE(open_count == 2);
+        EXPECT_TRUE(opened[1] == find_spec(modes, count, format, 1280, 960, 60));
+        EXPECT_TRUE(store.slow_mode_count == 2);
+        settings_store_free(&store);
+    }
+    // Everything slow: at most three demotions, then settle on the best measured mode, which holds.
+    {
+        SettingsStore store;
+        settings_store_init(&store, NULL);
+        const int open_count = run_auto_probe(&camera, &store, delivered_always_slow, opened, 8);
+        EXPECT_TRUE(open_count >= 2 && open_count <= 5);
+        EXPECT_TRUE(opened[0] == find_spec(modes, count, format, 1920, 1080, 60));
+        // 1080p60 delivered 31.08 fps, more than any other slow mode. Its re-measure settles again on itself.
+        EXPECT_TRUE(open_count >= 2 && opened[open_count - 1] == opened[0]);
+        settings_store_free(&store);
+    }
+    // A mode at its advertised rate is never marked.
+    {
+        SettingsStore store;
+        settings_store_init(&store, NULL);
+        device_catalog_update_auto_mode(&camera, &store, 60.0f);
+        int demotion_count = 0;
+        const int mode_index = camera.preferred_mode_index;
+        EXPECT_TRUE(!settings_auto_mode_measured(&store, &camera, mode_index, 48.5f, 60.0f, &demotion_count));
+        EXPECT_TRUE(store.slow_mode_count == 0 && demotion_count == 0);
+        settings_store_free(&store);
     }
 }
 
@@ -472,6 +678,9 @@ static void test_settings_round_trip(void)
     settings.profile_request = PROFILE_REQUEST_SAVE_AS_NEW;
     settings_store_apply_changes(&store, &settings, &previous, &catalog, false, 0);
     EXPECT_TRUE(store.profile_count == 2);
+    // A slow mark, saved per device beside the profiles.
+    EXPECT_TRUE(settings_store_mark_slow_mode(&store, &camera, 1, 14.5f));
+    EXPECT_TRUE(store.slow_mode_count == 1);
     EXPECT_TRUE(settings_store_save(&store, &settings));
     EXPECT_TRUE(!store.is_dirty);
     const Uint64 saved_counter = store.use_counter;
@@ -488,6 +697,11 @@ static void test_settings_round_trip(void)
     EXPECT_TRUE(SDL_strcmp(loaded.screenshot_folder, "D:/Shots") == 0);
     EXPECT_TRUE(loaded_store.use_counter == saved_counter);
     EXPECT_TRUE(loaded_store.profile_count == 2);
+    // Matched without the colorspace SDL reports, which the file does not keep.
+    const SlowMode* slow_mode = settings_store_find_slow_mode(&loaded_store, "Cam Link 4K", &modes[1]);
+    EXPECT_TRUE(loaded_store.slow_mode_count == 1 && slow_mode != NULL);
+    EXPECT_TRUE(slow_mode != NULL && SDL_fabsf(slow_mode->delivered_frame_rate - 14.5f) < 0.01f);
+    EXPECT_TRUE(settings_store_find_slow_mode(&loaded_store, "Cam Link 4K", &modes[0]) == NULL);
     if (loaded_store.profile_count == 2)
     {
         const DeviceProfile* first = &loaded_store.profiles[0];
@@ -1101,6 +1315,8 @@ int main(int argc, char* argv[])
     (void)argc;
     (void)argv;
     test_mode_policy();
+    test_decoded_format_ranking();
+    test_auto_demotion_sequence();
     test_frame_pool();
     test_pixel_conversion();
     test_frame_sample();

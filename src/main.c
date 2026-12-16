@@ -43,6 +43,22 @@ typedef struct FrameStatistics
     float maximum_latency_ms;
 } FrameStatistics;
 
+// Delivered rate check for Auto (ADR 0007). Runs on the main thread from presented frames, using the
+// capture sequence numbers, so frames the display skipped still count as delivered.
+typedef struct AutoModeProbe
+{
+    bool is_measuring;
+    Uint64 start_ns;       // First frame seen after the open, 0 until it arrives.
+    Uint64 start_sequence;
+    int demotion_count;    // Demotions since the last open the user caused.
+} AutoModeProbe;
+
+// Long enough to read, short enough not to sit over the game.
+#define MODE_NOTICE_NS (4 * SDL_NS_PER_SECOND)
+
+// Long enough to average out a slow start, short enough that a bad pick is replaced quickly.
+#define AUTO_MODE_PROBE_SECONDS 3u
+
 typedef struct App
 {
     SDL_Window* window;
@@ -74,6 +90,10 @@ typedef struct App
     CaptureRangeDetector range_detector;          // Reset each time a mode opens.
     Uint64 range_switch_hint_until_ns;            // Hidden-overlay hint shows until then.
     FrameStatistics statistics;
+    AutoModeProbe auto_probe;
+    // Corner notice after every mode open: resolution, frame rate and format.
+    char mode_notice[112];
+    Uint64 mode_notice_until_ns; // 0 = not shown.
     bool range_switched_by_detection;             // Range override is Full because detection set it.
     bool range_switch_hint_logged;
     bool window_needs_redraw;
@@ -148,6 +168,23 @@ static float app_display_refresh_hz(const App* app)
 {
     const SDL_DisplayMode* display_mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(app->window));
     return display_mode != NULL ? display_mode->refresh_rate : 0.0f;
+}
+
+static CameraEntry* app_find_camera(App* app, SDL_CameraID camera_id)
+{
+    for (int camera_index = 0; camera_index < app->catalog.camera_count; ++camera_index)
+    {
+        if (app->catalog.cameras[camera_index].id == camera_id)
+        {
+            return &app->catalog.cameras[camera_index];
+        }
+    }
+    return NULL;
+}
+
+static bool app_is_automatic_mode(const App* app)
+{
+    return app->settings.manual_mode.format == SDL_PIXELFORMAT_UNKNOWN;
 }
 
 static bool app_resolve_capture_spec(const App* app, SDL_CameraSpec* out_spec)
@@ -377,10 +414,29 @@ static void settings_apply_changes(App* app)
         settings->audio_input_id = camera != NULL ? device_catalog_match_recording_device(&app->catalog, camera->name) : 0;
     }
 
+    if (settings->retest_slow_modes)
+    {
+        settings->retest_slow_modes = false;
+        CameraEntry* camera = app_find_camera(app, settings->camera_id);
+        if (camera != NULL && settings_store_forget_slow_modes(&app->store, camera->name))
+        {
+            LOG_INFO(LOG_CHANNEL_CAPTURE, "Auto: slow marks for '%s' cleared, re-testing", camera->name);
+            settings_store_mark_dirty(&app->store, SDL_GetTicksNS());
+            const int previous_pick = camera->preferred_mode_index;
+            device_catalog_update_auto_mode(camera, &app->store, app_display_refresh_hz(app));
+            app->auto_probe.demotion_count = 0;
+            if (app_is_automatic_mode(app) && camera->preferred_mode_index != previous_pick)
+            {
+                app->capture_reconfigure_pending = true;
+            }
+        }
+    }
+
     if (settings->camera_id != previous->camera_id ||
         SDL_memcmp(&settings->manual_mode, &previous->manual_mode, sizeof(SDL_CameraSpec)) != 0)
     {
         app->capture_reconfigure_pending = true;
+        app->auto_probe.demotion_count = 0; // A new open the user caused gets a fresh demotion budget.
     }
     if (app->capture_reconfigure_pending)
     {
@@ -460,6 +516,83 @@ static void settings_apply_changes(App* app)
 
 // Events
 
+// A manual choice is never demoted, only warned about, and a replay file has nothing to fall back to.
+static void app_start_auto_probe(App* app)
+{
+    const CameraEntry* camera = device_catalog_find_camera(&app->catalog, app->settings.camera_id);
+    app->auto_probe.is_measuring = app_is_automatic_mode(app) && camera != NULL && camera->mode_count > 1 &&
+                                   camera->id != CAPTURE_REPLAY_SOURCE_ID;
+    app->auto_probe.start_ns = 0;
+    app->auto_probe.start_sequence = 0;
+}
+
+// The window starts at the first frame, not at the open, so a source with no signal yields no verdict
+// rather than marking every mode slow.
+static void app_probe_auto_mode(App* app, const CaptureFrame* frame)
+{
+    AutoModeProbe* probe = &app->auto_probe;
+    if (!probe->is_measuring)
+    {
+        return;
+    }
+    const Uint64 now_ns = SDL_GetTicksNS();
+    if (probe->start_ns == 0)
+    {
+        probe->start_ns = now_ns;
+        probe->start_sequence = frame->sequence;
+        return;
+    }
+    const Uint64 elapsed_ns = now_ns - probe->start_ns;
+    if (elapsed_ns < AUTO_MODE_PROBE_SECONDS * SDL_NS_PER_SECOND)
+    {
+        return;
+    }
+    probe->is_measuring = false;
+    const float delivered_frame_rate =
+        (float)((double)(frame->sequence - probe->start_sequence) * 1.0e9 / (double)elapsed_ns);
+    CameraEntry* camera = app_find_camera(app, app->settings.camera_id);
+    if (camera == NULL || !app_is_automatic_mode(app))
+    {
+        return;
+    }
+    int mode_index = -1;
+    for (int candidate = 0; candidate < camera->mode_count; ++candidate)
+    {
+        if (SDL_memcmp(&camera->modes[candidate], &app->requested_spec, sizeof(SDL_CameraSpec)) == 0)
+        {
+            mode_index = candidate;
+            break;
+        }
+    }
+    if (mode_index < 0)
+    {
+        return; // The catalog changed since the open, the next open probes again.
+    }
+    LOG_INFO(LOG_CHANNEL_CAPTURE, "Auto: %s delivered %.1f fps over %u s", app->active_mode, (double)delivered_frame_rate,
+             AUTO_MODE_PROBE_SECONDS);
+    const int slow_mode_count = app->store.slow_mode_count;
+    if (settings_auto_mode_measured(&app->store, camera, mode_index, delivered_frame_rate, app_display_refresh_hz(app),
+                                    &probe->demotion_count))
+    {
+        app->capture_reconfigure_pending = true;
+    }
+    if (app->store.slow_mode_count != slow_mode_count)
+    {
+        settings_store_mark_dirty(&app->store, now_ns);
+    }
+}
+
+// Shown on every open: startup, a manual pick, an Auto demotion or a reopen. --screenshot renders the
+// video alone, so it never appears there. F12 and --screenshot-window capture it like the overlay.
+static void app_show_mode_notice(App* app)
+{
+    SDL_snprintf(app->mode_notice, sizeof(app->mode_notice), "%s%s", app->active_mode,
+                 app_is_automatic_mode(app) ? "  (Auto)" : "");
+    app->mode_notice_until_ns = SDL_GetTicksNS() + MODE_NOTICE_NS;
+    app->window_needs_redraw = true;
+    LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Mode notice shown: %s", app->mode_notice);
+}
+
 static void app_on_mode_opened(App* app)
 {
     const CameraEntry* camera = device_catalog_find_camera(&app->catalog, app->settings.camera_id);
@@ -490,6 +623,8 @@ static void app_handle_capture_event(App* app, Sint32 code)
         capture_describe_mode(&app->requested_spec, app->active_mode, sizeof(app->active_mode));
         LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Mode running: %s", app->active_mode);
         app->capture_opened_ns = SDL_GetTicksNS();
+        app_start_auto_probe(app);
+        app_show_mode_notice(app);
         app_on_mode_opened(app);
         break;
     case CAPTURE_EVENT_OPEN_FAILED:
@@ -687,7 +822,7 @@ static void app_refresh_dirty_catalogs(App* app)
     }
     if (app->camera_catalog_dirty)
     {
-        device_catalog_refresh_cameras(&app->catalog, app_display_refresh_hz(app));
+        device_catalog_refresh_cameras(&app->catalog, app_display_refresh_hz(app), &app->store);
         if (app->has_replay_source && !device_catalog_add_replay_source(&app->catalog, &app->replay_source))
         {
             LOG_ERROR(LOG_CHANNEL_DEVICE, "Adding the replay file to the device list failed");
@@ -708,8 +843,6 @@ static void app_refresh_dirty_catalogs(App* app)
 
 // Diagnostics
 
-// Delivered below this share of the requested rate counts as under-delivering.
-#define UNDER_DELIVERY_RATIO 0.8f
 #define UNDER_DELIVERY_WARNING_SECONDS 3u
 #define HEARTBEAT_INTERVAL_SECONDS 10u
 
@@ -763,7 +896,7 @@ static void app_record_presented_frame(App* app, const CaptureFrame* frame)
 
     // Some devices advertise modes faster than they deliver, for example 1080p60 that arrives at 30 fps.
     const float requested_frame_rate = capture_spec_frame_rate(&app->requested_spec);
-    if (requested_frame_rate > 0.0f && statistics->delivered_frame_rate < requested_frame_rate * UNDER_DELIVERY_RATIO)
+    if (requested_frame_rate > 0.0f && statistics->delivered_frame_rate < requested_frame_rate * CAPTURE_UNDER_DELIVERY_RATIO)
     {
         ++statistics->under_delivering_seconds;
         if (statistics->under_delivering_seconds == UNDER_DELIVERY_WARNING_SECONDS)
@@ -822,6 +955,7 @@ static bool app_draw(App* app)
     app_resolve_color(app, &range, &matrix);
 
     const RenderOverlay overlay = {app_overlay_prepare, app_overlay_draw};
+    const bool draw_mode_notice = app->mode_notice_until_ns != 0 && SDL_GetTicksNS() < app->mode_notice_until_ns;
     // Kept out of scripted screenshots so they show only the picture.
     const bool draw_range_hint = !app->settings.overlay_visible && app->range_switched_by_detection &&
                                  SDL_GetTicksNS() < app->range_switch_hint_until_ns && app->options->screenshot_path[0] == '\0';
@@ -831,7 +965,7 @@ static bool app_draw(App* app)
         LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Range switch hint shown while the overlay is hidden");
     }
     const bool draw_screenshot_notice = app->screenshot_notice_until_ns != 0;
-    const bool draw_overlay = app->settings.overlay_visible || draw_range_hint || draw_screenshot_notice;
+    const bool draw_overlay = app->settings.overlay_visible || draw_range_hint || draw_screenshot_notice || draw_mode_notice;
     if (draw_overlay)
     {
         ui_backend_new_frame();
@@ -847,6 +981,12 @@ static bool app_draw(App* app)
         status.delivered_frame_rate = app->statistics.delivered_frame_rate;
         status.requested_frame_rate = capture_spec_frame_rate(&app->requested_spec);
         status.is_under_delivering = app->statistics.under_delivering_seconds >= UNDER_DELIVERY_WARNING_SECONDS;
+        status.is_automatic = app_is_automatic_mode(app);
+        const CameraEntry* camera = device_catalog_find_camera(&app->catalog, app->settings.camera_id);
+        for (int slow_index = 0; camera != NULL && slow_index < app->store.slow_mode_count; ++slow_index)
+        {
+            status.slow_mode_count += SDL_strcmp(app->store.slow_modes[slow_index].device_name, camera->name) == 0 ? 1 : 0;
+        }
         status.average_latency_ms = app->statistics.average_latency_ms;
         status.maximum_latency_ms = app->statistics.maximum_latency_ms;
         status.skipped_frame_count = app->statistics.skipped_frame_count;
@@ -862,9 +1002,13 @@ static bool app_draw(App* app)
     {
         settings_draw_range_hint();
     }
+    if (draw_mode_notice)
+    {
+        settings_draw_corner_notice("Mode notice", app->mode_notice, false);
+    }
     if (draw_screenshot_notice)
     {
-        settings_draw_screenshot_notice(app->screenshot_notice);
+        settings_draw_corner_notice("Screenshot notice", app->screenshot_notice, true);
     }
     if (draw_overlay)
     {
@@ -883,6 +1027,7 @@ static bool app_draw(App* app)
         if (result == RENDER_RESULT_PRESENTED)
         {
             app_record_presented_frame(app, app->pending_frame);
+            app_probe_auto_mode(app, app->pending_frame);
         }
         app->pending_frame = NULL;
     }
@@ -1176,7 +1321,7 @@ static void app_print_test_summary(App* app)
         elapsed_seconds > 0.0 ? (double)(statistics->total_presented - 1) / elapsed_seconds : 0.0;
     const double requested_frame_rate = (double)capture_spec_frame_rate(&app->requested_spec);
     const bool is_under_delivering =
-        requested_frame_rate > 0.0 && delivered_frame_rate < requested_frame_rate * (double)UNDER_DELIVERY_RATIO;
+        requested_frame_rate > 0.0 && delivered_frame_rate < requested_frame_rate * (double)CAPTURE_UNDER_DELIVERY_RATIO;
     ColorRange range;
     ColorMatrix matrix;
     app_resolve_color(app, &range, &matrix);
@@ -1209,7 +1354,7 @@ static void app_list_modes(void)
     }
     DeviceCatalog catalog;
     SDL_zero(catalog);
-    device_catalog_refresh_cameras(&catalog, 0.0f);
+    device_catalog_refresh_cameras(&catalog, 0.0f, NULL);
     device_catalog_refresh_audio(&catalog);
     for (int camera_index = 0; camera_index < catalog.camera_count; ++camera_index)
     {
@@ -1222,8 +1367,9 @@ static void app_list_modes(void)
                                  : mode->format == SDL_PIXELFORMAT_NV12 ? "NV12"
                                  : mode->format == SDL_PIXELFORMAT_YUY2 ? "YUY2"
                                                                         : "UYVY";
-            printf("  %c --mode %dx%d@%.2f:%s\n", mode_index == camera->preferred_mode_index ? '*' : ' ', mode->width,
-                   mode->height, (double)capture_spec_frame_rate(mode), format);
+            printf("  %c --mode %dx%d@%.2f:%s%s\n", mode_index == camera->preferred_mode_index ? '*' : ' ', mode->width,
+                   mode->height, (double)capture_spec_frame_rate(mode), format,
+                   camera_mode_is_likely_decoded(camera, mode_index) ? "  (likely decoded by the OS)" : "");
         }
     }
     for (int device_index = 0; device_index < catalog.recording_device_count; ++device_index)
@@ -1296,6 +1442,12 @@ static void app_run(App* app)
         settings_apply_changes(app);
         settings_store_save_if_due(&app->store, &app->settings, SDL_GetTicksNS());
         app_poll_window_screenshot(app);
+        if (app->mode_notice_until_ns != 0 && SDL_GetTicksNS() >= app->mode_notice_until_ns)
+        {
+            // One more draw takes the notice off, even when no frames arrive.
+            app->mode_notice_until_ns = 0;
+            app->window_needs_redraw = true;
+        }
         if (app->screenshot_notice_until_ns != 0 && SDL_GetTicksNS() >= app->screenshot_notice_until_ns)
         {
             // One more draw takes the notice off, even when no frames arrive.
