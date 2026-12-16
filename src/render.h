@@ -29,11 +29,79 @@ typedef enum RenderFilter
 #define RENDER_FSR_SHARPNESS_DEFAULT_STOPS 0.2f
 #define RENDER_FSR_SHARPNESS_MAX_STOPS 2.0f
 
+// Deblocking of JPEG artifacts (issue #56). Applies only to frames whose compression is not NONE.
+typedef enum RenderDeblock
+{
+    RENDER_DEBLOCK_OFF = 0,
+    RENDER_DEBLOCK_EDGE,     // Smooths small steps across 8x8 block boundaries. Cheapest.
+    RENDER_DEBLOCK_DCT_FAST, // Shifted-DCT requantization over 8 grid shifts, with the frame's JPEG tables.
+    RENDER_DEBLOCK_DCT_HIGH, // The same over all 64 shifts. About 8 times the cost of DCT fast.
+    RENDER_DEBLOCK_COUNT
+} RenderDeblock;
+
+// Deblock strength scales the thresholds the JPEG tables give: 1 drops what quantization could have
+// made, higher smooths more.
+#define RENDER_DEBLOCK_STRENGTH_DEFAULT 1.0f
+#define RENDER_DEBLOCK_STRENGTH_MIN 0.25f
+#define RENDER_DEBLOCK_STRENGTH_MAX 3.0f
+// Temporal denoise strength, 0-1: how much of the previous output a still pixel keeps, and how much
+// change still counts as still.
+#define RENDER_TEMPORAL_STRENGTH_DEFAULT 0.5f
+
+// Every picture filter after upload: cleanup on the planes, the upscale filter and sharpening.
+// Global, not per profile (ADR 0007).
 typedef struct RenderScaling
 {
     RenderFilter filter;
-    float sharpness_stops; // FSR 1 RCAS: 0 = sharpest, each stop halves the sharpening.
+    float sharpness_stops; // RCAS, for FSR 1 and for sharpen: 0 = sharpest, each stop halves the sharpening.
+    // RCAS at the frame's own size when FSR 1 is not enlarging. FSR 1 always sharpens with its own RCAS.
+    bool sharpen;
+    RenderDeblock deblock;
+    float deblock_strength;
+    bool temporal_denoise;
+    float temporal_strength;
 } RenderScaling;
+
+typedef enum RenderPlane
+{
+    RENDER_PLANE_LUMA = 0,
+    RENDER_PLANE_CHROMA,
+    RENDER_PLANE_COUNT
+} RenderPlane;
+
+typedef enum RenderCleanupPass
+{
+    RENDER_CLEANUP_PASS_EDGE = 0,
+    RENDER_CLEANUP_PASS_DCT,
+    RENDER_CLEANUP_PASS_TEMPORAL,
+    RENDER_CLEANUP_PASS_COUNT
+} RenderCleanupPass;
+
+// Cleanup outputs for one plane, 16-bit, at the plane's size.
+typedef struct RenderCleanupPlane
+{
+    SDL_GPUTexture* deblocked;
+    SDL_GPUTexture* history[2]; // Temporal outputs. history[history_index] holds the newest.
+    int width;
+    int height;
+    int history_index;
+    bool has_history; // history[history_index] holds the previous frame's output at this size.
+} RenderCleanupPlane;
+
+// Uniforms of the cleanup compute passes, laid out like CleanupConstants in shaders/cleanup.hlsl.
+// Values are in 0-1 texture units.
+typedef struct RenderCleanupConstants
+{
+    float thresholds[CAPTURE_JPEG_BLOCK_COEFFICIENTS]; // DCT: half a quantization step, times strength.
+    Sint32 plane_width;
+    Sint32 plane_height;
+    Uint32 shift_count;
+    float edge_alpha;
+    float edge_beta;
+    float history_weight;
+    float motion_threshold;
+    float padding;
+} RenderCleanupConstants;
 
 // One full-window screenshot in progress. Defined in render.c.
 typedef struct RenderWindowScreenshot RenderWindowScreenshot;
@@ -45,6 +113,7 @@ typedef struct RenderContext
     SDL_GPUGraphicsPipeline* video_pipeline;
     SDL_GPUGraphicsPipeline* easu_pipeline;
     SDL_GPUGraphicsPipeline* rcas_pipeline;
+    SDL_GPUGraphicsPipeline* rgb_pipeline; // Draws an RGB intermediate into the fit rectangle (sharpen).
     SDL_GPUSampler* bilinear_sampler;
     SDL_GPUTexture* luma_texture;
     SDL_GPUTexture* chroma_texture;
@@ -71,6 +140,18 @@ typedef struct RenderContext
     // Output width when FSR 1 was last logged as on, 0 = logged as off. The Render channel logs only
     // switches, not every size while the window is dragged.
     Uint32 fsr_logged_width;
+    // Sharpen without FSR 1: RCAS from the RGB texture into the EASU texture at the frame's size, then
+    // drawn bilinear. True while that output shows the latest frame and color.
+    bool has_sharpen_output;
+    RenderColorConversion sharpen_output_color;
+    float sharpen_output_stops;
+    // Cleanup passes (issue #56), compute. NULL pipelines when the GPU lacks 16-bit storage textures.
+    SDL_GPUComputePipeline* cleanup_pipelines[RENDER_CLEANUP_PASS_COUNT][RENDER_PLANE_COUNT];
+    RenderCleanupPlane cleanup_planes[RENDER_PLANE_COUNT];
+    // What the video passes sample: the uploaded planes, or the last cleanup pass's output.
+    SDL_GPUTexture* video_planes[RENDER_PLANE_COUNT];
+    // The cleanup setting last logged, to log changes only. -1 = nothing logged.
+    int cleanup_logged_state;
     // Full-window screenshot (issue #14). Created on the first request, grown with the window, kept
     // until shutdown.
     SDL_GPUTexture* window_capture_texture;
@@ -130,6 +211,13 @@ RenderScreenshotStatus render_poll_window_screenshot(RenderContext* context, cha
 // Pure helpers, exposed for tests.
 SDL_FRect render_compute_fit_rect(int source_width, int source_height, int target_width, int target_height);
 const char* render_filter_name(RenderFilter filter);
+const char* render_deblock_name(RenderDeblock deblock);
+bool render_scaling_equals(const RenderScaling* left, const RenderScaling* right);
+// Constants for one plane from its JPEG quantization table and the strengths. shift_count is left 0
+// for the caller to set.
+void render_compute_cleanup_constants(const Uint16 quantization[CAPTURE_JPEG_BLOCK_COEFFICIENTS], float deblock_strength,
+                                      float temporal_strength, int plane_width, int plane_height,
+                                      RenderCleanupConstants* out_constants);
 // True when scaling selects FSR 1 and the fit rectangle enlarges the frame. Bilinear handles 1:1 and
 // shrinking, which EASU is not made for.
 bool render_uses_fsr(const RenderScaling* scaling, int source_width, int source_height, float fit_width, float fit_height);

@@ -44,6 +44,11 @@ struct RenderWindowScreenshot
 };
 
 static void render_window_screenshot_free(RenderContext* context, RenderWindowScreenshot* screenshot);
+static void render_release_cleanup_plane(RenderContext* context, RenderCleanupPlane* plane);
+static SDL_GPUTexture* render_create_cleanup_texture(RenderContext* context, RenderPlane plane, int width, int height);
+static void render_dispatch_cleanup(RenderContext* context, SDL_GPUCommandBuffer* command_buffer, RenderCleanupPass pass,
+                                    RenderPlane plane, SDL_GPUTexture* source, SDL_GPUTexture* history,
+                                    SDL_GPUTexture* output, const RenderCleanupConstants* constants);
 
 // Pure helpers
 
@@ -76,6 +81,54 @@ const char* render_filter_name(RenderFilter filter)
     default:
         return "Bilinear";
     }
+}
+
+const char* render_deblock_name(RenderDeblock deblock)
+{
+    switch (deblock)
+    {
+    case RENDER_DEBLOCK_EDGE:
+        return "Edge";
+    case RENDER_DEBLOCK_DCT_FAST:
+        return "DCT fast";
+    case RENDER_DEBLOCK_DCT_HIGH:
+        return "DCT high quality";
+    case RENDER_DEBLOCK_OFF:
+    case RENDER_DEBLOCK_COUNT:
+    default:
+        return "Off";
+    }
+}
+
+bool render_scaling_equals(const RenderScaling* left, const RenderScaling* right)
+{
+    return left->filter == right->filter && left->sharpness_stops == right->sharpness_stops &&
+           left->sharpen == right->sharpen && left->deblock == right->deblock &&
+           left->deblock_strength == right->deblock_strength && left->temporal_denoise == right->temporal_denoise &&
+           left->temporal_strength == right->temporal_strength;
+}
+
+void render_compute_cleanup_constants(const Uint16 quantization[CAPTURE_JPEG_BLOCK_COEFFICIENTS], float deblock_strength,
+                                      float temporal_strength, int plane_width, int plane_height,
+                                      RenderCleanupConstants* out_constants)
+{
+    SDL_zerop(out_constants);
+    const float strength = SDL_clamp(deblock_strength, RENDER_DEBLOCK_STRENGTH_MIN, RENDER_DEBLOCK_STRENGTH_MAX);
+    // Texture values are 0-1, JPEG steps are in 0-255 levels.
+    for (int index = 0; index < CAPTURE_JPEG_BLOCK_COEFFICIENTS; ++index)
+    {
+        out_constants->thresholds[index] = strength * (float)quantization[index] * 0.5f / 255.0f;
+    }
+    // The largest of the DC and first two AC steps bounds the step a block edge can show. Chroma often
+    // has a fine DC step and coarse AC steps, so DC alone would leave chroma blocks in place.
+    const float block_step = (float)SDL_max(quantization[0], SDL_max(quantization[1], quantization[8]));
+    out_constants->edge_alpha = strength * block_step / 255.0f;
+    out_constants->edge_beta = out_constants->edge_alpha * 0.5f;
+    const float temporal = SDL_clamp(temporal_strength, 0.0f, 1.0f);
+    out_constants->history_weight = 0.9f * temporal;
+    out_constants->motion_threshold = (2.0f + 8.0f * temporal) / 255.0f;
+    out_constants->plane_width = plane_width;
+    out_constants->plane_height = plane_height;
 }
 
 bool render_uses_fsr(const RenderScaling* scaling, int source_width, int source_height, float fit_width, float fit_height)
@@ -265,6 +318,116 @@ cleanup:
     return pipeline;
 }
 
+// Cleanup compute pipelines (issue #56)
+
+#define RENDER_CLEANUP_LUMA_FORMAT SDL_GPU_TEXTUREFORMAT_R16_UNORM
+#define RENDER_CLEANUP_CHROMA_FORMAT SDL_GPU_TEXTUREFORMAT_R16G16_UNORM
+#define RENDER_CLEANUP_TEXTURE_USAGE (SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE)
+// Tile of one CLEANUP_DCT group, as in shaders/cleanup.hlsl.
+#define RENDER_DCT_TILE_WIDTH 32
+#define RENDER_DCT_TILE_HEIGHT 24
+
+static SDL_GPUComputePipeline* render_create_compute_pipeline(RenderContext* context, const RenderShaderCode* code,
+                                                              Uint32 sampler_count, Uint32 thread_count_x,
+                                                              Uint32 thread_count_y, const char* name)
+{
+    const SDL_GPUShaderFormat formats = SDL_GetGPUShaderFormats(context->device);
+    SDL_GPUComputePipelineCreateInfo create_info;
+    SDL_zero(create_info);
+    if ((formats & SDL_GPU_SHADERFORMAT_DXIL) != 0)
+    {
+        create_info.format = SDL_GPU_SHADERFORMAT_DXIL;
+        create_info.code = code->dxil;
+        create_info.code_size = code->dxil_size;
+    }
+    else
+    {
+        create_info.format = SDL_GPU_SHADERFORMAT_SPIRV;
+        create_info.code = code->spirv;
+        create_info.code_size = code->spirv_size;
+    }
+    create_info.entrypoint = "ComputeMain";
+    create_info.num_samplers = sampler_count;
+    create_info.num_readwrite_storage_textures = 1;
+    create_info.num_uniform_buffers = 1;
+    create_info.threadcount_x = thread_count_x;
+    create_info.threadcount_y = thread_count_y;
+    create_info.threadcount_z = 1;
+    SDL_GPUComputePipeline* pipeline = SDL_CreateGPUComputePipeline(context->device, &create_info);
+    if (pipeline == NULL)
+    {
+        LOG_ERROR(LOG_CHANNEL_RENDER, "SDL_CreateGPUComputePipeline (%s) failed: %s", name, SDL_GetError());
+    }
+    return pipeline;
+}
+
+static void render_release_cleanup_pipelines(RenderContext* context)
+{
+    for (int pass = 0; pass < RENDER_CLEANUP_PASS_COUNT; ++pass)
+    {
+        for (int plane = 0; plane < RENDER_PLANE_COUNT; ++plane)
+        {
+            if (context->cleanup_pipelines[pass][plane] != NULL)
+            {
+                SDL_ReleaseGPUComputePipeline(context->device, context->cleanup_pipelines[pass][plane]);
+                context->cleanup_pipelines[pass][plane] = NULL;
+            }
+        }
+    }
+}
+
+// The cleanup filters are optional: without 16-bit storage textures or with a pipeline failure they
+// are all off, and the video draws from the uploaded planes as before.
+static void render_create_cleanup_pipelines(RenderContext* context)
+{
+    if (!SDL_GPUTextureSupportsFormat(context->device, RENDER_CLEANUP_LUMA_FORMAT, SDL_GPU_TEXTURETYPE_2D,
+                                      RENDER_CLEANUP_TEXTURE_USAGE) ||
+        !SDL_GPUTextureSupportsFormat(context->device, RENDER_CLEANUP_CHROMA_FORMAT, SDL_GPU_TEXTURETYPE_2D,
+                                      RENDER_CLEANUP_TEXTURE_USAGE))
+    {
+        LOG_WARNING(LOG_CHANNEL_RENDER, "No 16-bit storage textures on this GPU driver, deblock and temporal denoise are off");
+        return;
+    }
+    const RenderShaderCode codes[RENDER_CLEANUP_PASS_COUNT][RENDER_PLANE_COUNT] = {
+        {{cleanup_edge_luma_spirv, sizeof(cleanup_edge_luma_spirv), cleanup_edge_luma_dxil, sizeof(cleanup_edge_luma_dxil)},
+         {cleanup_edge_chroma_spirv, sizeof(cleanup_edge_chroma_spirv), cleanup_edge_chroma_dxil,
+          sizeof(cleanup_edge_chroma_dxil)}},
+        {{cleanup_dct_luma_spirv, sizeof(cleanup_dct_luma_spirv), cleanup_dct_luma_dxil, sizeof(cleanup_dct_luma_dxil)},
+         {cleanup_dct_chroma_spirv, sizeof(cleanup_dct_chroma_spirv), cleanup_dct_chroma_dxil,
+          sizeof(cleanup_dct_chroma_dxil)}},
+        {{cleanup_temporal_luma_spirv, sizeof(cleanup_temporal_luma_spirv), cleanup_temporal_luma_dxil,
+          sizeof(cleanup_temporal_luma_dxil)},
+         {cleanup_temporal_chroma_spirv, sizeof(cleanup_temporal_chroma_spirv), cleanup_temporal_chroma_dxil,
+          sizeof(cleanup_temporal_chroma_dxil)}},
+    };
+    static const char* const names[RENDER_CLEANUP_PASS_COUNT][RENDER_PLANE_COUNT] = {
+        {"edge deblock luma", "edge deblock chroma"},
+        {"DCT deblock luma", "DCT deblock chroma"},
+        {"temporal denoise luma", "temporal denoise chroma"},
+    };
+    for (int pass = 0; pass < RENDER_CLEANUP_PASS_COUNT; ++pass)
+    {
+        const bool is_dct = pass == RENDER_CLEANUP_PASS_DCT;
+        const Uint32 sampler_count = pass == RENDER_CLEANUP_PASS_TEMPORAL ? 2u : 1u;
+        for (int plane = 0; plane < RENDER_PLANE_COUNT; ++plane)
+        {
+            context->cleanup_pipelines[pass][plane] = render_create_compute_pipeline(
+                context, &codes[pass][plane], sampler_count, is_dct ? 64u : 8u, is_dct ? 1u : 8u, names[pass][plane]);
+            if (context->cleanup_pipelines[pass][plane] == NULL)
+            {
+                LOG_WARNING(LOG_CHANNEL_RENDER, "Deblock and temporal denoise are off");
+                render_release_cleanup_pipelines(context);
+                return;
+            }
+        }
+    }
+}
+
+static bool render_has_cleanup(const RenderContext* context)
+{
+    return context->cleanup_pipelines[0][0] != NULL;
+}
+
 static bool render_create_pipelines(RenderContext* context)
 {
     const RenderShaderCode vertex_code = {present_vertex_spirv, sizeof(present_vertex_spirv), present_vertex_dxil,
@@ -275,6 +438,8 @@ static bool render_create_pipelines(RenderContext* context)
                                         sizeof(fsr_easu_fragment_dxil)};
     const RenderShaderCode rcas_code = {fsr_rcas_fragment_spirv, sizeof(fsr_rcas_fragment_spirv), fsr_rcas_fragment_dxil,
                                         sizeof(fsr_rcas_fragment_dxil)};
+    const RenderShaderCode rgb_code = {present_rgb_fragment_spirv, sizeof(present_rgb_fragment_spirv),
+                                       present_rgb_fragment_dxil, sizeof(present_rgb_fragment_dxil)};
 
     SDL_GPUShader* vertex_shader = render_create_shader(context->device, SDL_GPU_SHADERSTAGE_VERTEX, &vertex_code, 0, 0);
     if (vertex_shader == NULL)
@@ -284,6 +449,7 @@ static bool render_create_pipelines(RenderContext* context)
     context->video_pipeline = render_create_fullscreen_pipeline(context, vertex_shader, &present_code, 2, "present");
     context->easu_pipeline = render_create_fullscreen_pipeline(context, vertex_shader, &easu_code, 1, "FSR 1 EASU");
     context->rcas_pipeline = render_create_fullscreen_pipeline(context, vertex_shader, &rcas_code, 1, "FSR 1 RCAS");
+    context->rgb_pipeline = render_create_fullscreen_pipeline(context, vertex_shader, &rgb_code, 1, "RGB");
     SDL_ReleaseGPUShader(context->device, vertex_shader);
     // FSR 1 is optional: without it the Filter setting falls back to bilinear.
     if (context->easu_pipeline == NULL || context->rcas_pipeline == NULL)
@@ -300,6 +466,11 @@ static bool render_create_pipelines(RenderContext* context)
             context->rcas_pipeline = NULL;
         }
     }
+    if (context->rgb_pipeline == NULL)
+    {
+        LOG_WARNING(LOG_CHANNEL_RENDER, "RGB pipeline unavailable, Sharpen without FSR 1 does nothing");
+    }
+    render_create_cleanup_pipelines(context);
     return context->video_pipeline != NULL;
 }
 
@@ -337,6 +508,7 @@ static bool render_warm_up(RenderContext* context)
     SDL_GPUTexture* luma = NULL;
     SDL_GPUTexture* chroma = NULL;
     SDL_GPUTexture* rgb = NULL;
+    SDL_GPUTexture* cleanup_outputs[RENDER_PLANE_COUNT] = {NULL, NULL};
     SDL_GPUFence* fence = NULL;
     const Uint64 start_ns = SDL_GetTicksNS();
 
@@ -403,7 +575,41 @@ static bool render_warm_up(RenderContext* context)
         SDL_PushGPUFragmentUniformData(command_buffer, 0, zero_constants, 8u * sizeof(Uint32));
         SDL_DrawGPUPrimitives(render_pass, 3, 1, 0, 0);
     }
+    if (context->rgb_pipeline != NULL)
+    {
+        const SDL_GPUTextureSamplerBinding rgb_binding = {rgb, context->bilinear_sampler};
+        const float zero_constants[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        SDL_BindGPUGraphicsPipeline(render_pass, context->rgb_pipeline);
+        SDL_BindGPUFragmentSamplers(render_pass, 0, &rgb_binding, 1);
+        SDL_PushGPUFragmentUniformData(command_buffer, 0, zero_constants, sizeof(zero_constants));
+        SDL_DrawGPUPrimitives(render_pass, 3, 1, 0, 0);
+    }
     SDL_EndGPURenderPass(render_pass);
+
+    // The cleanup compute pipelines, on 1x1 planes. lavapipe compiled them on first dispatch, which
+    // stalled the first frame with a filter on by about 2 s.
+    if (render_has_cleanup(context))
+    {
+        SDL_GPUTexture* const sources[RENDER_PLANE_COUNT] = {luma, chroma};
+        RenderCleanupConstants constants;
+        SDL_zero(constants);
+        constants.plane_width = 1;
+        constants.plane_height = 1;
+        for (int plane = 0; plane < RENDER_PLANE_COUNT; ++plane)
+        {
+            cleanup_outputs[plane] = render_create_cleanup_texture(context, (RenderPlane)plane, 1, 1);
+            if (cleanup_outputs[plane] == NULL)
+            {
+                SDL_CancelGPUCommandBuffer(command_buffer);
+                goto cleanup;
+            }
+            for (int pass = 0; pass < RENDER_CLEANUP_PASS_COUNT; ++pass)
+            {
+                render_dispatch_cleanup(context, command_buffer, (RenderCleanupPass)pass, (RenderPlane)plane,
+                                        sources[plane], sources[plane], cleanup_outputs[plane], &constants);
+            }
+        }
+    }
 
     fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command_buffer);
     if (fence == NULL || !SDL_WaitForGPUFences(context->device, true, &fence, 1))
@@ -411,13 +617,20 @@ static bool render_warm_up(RenderContext* context)
         LOG_ERROR(LOG_CHANNEL_RENDER, "Warm-up submit or wait failed: %s", SDL_GetError());
         goto cleanup;
     }
-    LOG_INFO(LOG_CHANNEL_RENDER, "Video and FSR 1 pipelines warmed up in %.1f ms", (double)(SDL_GetTicksNS() - start_ns) / 1.0e6);
+    LOG_INFO(LOG_CHANNEL_RENDER, "Video, FSR 1 and cleanup pipelines warmed up in %.1f ms", (double)(SDL_GetTicksNS() - start_ns) / 1.0e6);
     succeeded = true;
 
 cleanup:
     if (fence != NULL)
     {
         SDL_ReleaseGPUFence(context->device, fence);
+    }
+    for (int plane = 0; plane < RENDER_PLANE_COUNT; ++plane)
+    {
+        if (cleanup_outputs[plane] != NULL)
+        {
+            SDL_ReleaseGPUTexture(context->device, cleanup_outputs[plane]);
+        }
     }
     if (rgb != NULL)
     {
@@ -455,6 +668,7 @@ bool render_init(RenderContext* context, SDL_Window* window)
 {
     SDL_zerop(context);
     context->window = window;
+    context->cleanup_logged_state = -1;
 
     context->device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_DXIL | SDL_GPU_SHADERFORMAT_SPIRV, false, NULL);
     if (context->device == NULL)
@@ -575,6 +789,15 @@ void render_shutdown(RenderContext* context)
     {
         SDL_ReleaseGPUGraphicsPipeline(context->device, context->rcas_pipeline);
     }
+    if (context->rgb_pipeline != NULL)
+    {
+        SDL_ReleaseGPUGraphicsPipeline(context->device, context->rgb_pipeline);
+    }
+    for (int plane = 0; plane < RENDER_PLANE_COUNT; ++plane)
+    {
+        render_release_cleanup_plane(context, &context->cleanup_planes[plane]);
+    }
+    render_release_cleanup_pipelines(context);
     render_destroy_device(context);
     SDL_zerop(context);
 }
@@ -587,6 +810,11 @@ SDL_GPUTextureFormat render_swapchain_format(const RenderContext* context)
 void render_clear_video(RenderContext* context)
 {
     context->has_video = false;
+    // The next mode's first frame must not blend with this one's last.
+    for (int plane = 0; plane < RENDER_PLANE_COUNT; ++plane)
+    {
+        context->cleanup_planes[plane].has_history = false;
+    }
 }
 
 // Upload
@@ -711,6 +939,188 @@ static bool render_upload_frame(RenderContext* context, SDL_GPUCommandBuffer* co
     return true;
 }
 
+// Cleanup passes (issue #56)
+//
+// Compute passes on the uploaded planes, recorded right after the upload of a new frame and before any
+// pass that samples the planes, all within the frame that presents (ADR 0003). Each pass writes a
+// 16-bit plane. video_planes then names the last output, which the video passes sample.
+
+static void render_release_cleanup_plane(RenderContext* context, RenderCleanupPlane* plane)
+{
+    // Storage textures, never color targets, so releasing them at runtime is safe (render_destroy_device).
+    SDL_GPUTexture* textures[3] = {plane->deblocked, plane->history[0], plane->history[1]};
+    for (int index = 0; index < 3; ++index)
+    {
+        if (textures[index] != NULL)
+        {
+            SDL_ReleaseGPUTexture(context->device, textures[index]);
+        }
+    }
+    SDL_zerop(plane);
+}
+
+static SDL_GPUTexture* render_create_cleanup_texture(RenderContext* context, RenderPlane plane, int width, int height)
+{
+    SDL_GPUTextureCreateInfo texture_info;
+    SDL_zero(texture_info);
+    texture_info.type = SDL_GPU_TEXTURETYPE_2D;
+    texture_info.format = plane == RENDER_PLANE_LUMA ? RENDER_CLEANUP_LUMA_FORMAT : RENDER_CLEANUP_CHROMA_FORMAT;
+    texture_info.usage = RENDER_CLEANUP_TEXTURE_USAGE;
+    texture_info.width = (Uint32)width;
+    texture_info.height = (Uint32)height;
+    texture_info.layer_count_or_depth = 1;
+    texture_info.num_levels = 1;
+    SDL_GPUTexture* texture = SDL_CreateGPUTexture(context->device, &texture_info);
+    if (texture == NULL)
+    {
+        LOG_ERROR(LOG_CHANNEL_RENDER, "Cleanup texture %dx%d failed: %s", width, height, SDL_GetError());
+    }
+    return texture;
+}
+
+// Creates the textures the enabled passes need, at the plane's size. A size change drops them all,
+// and with them the temporal history.
+static bool render_ensure_cleanup_plane(RenderContext* context, RenderPlane plane_index, int width, int height,
+                                        bool needs_deblocked, bool needs_history)
+{
+    RenderCleanupPlane* plane = &context->cleanup_planes[plane_index];
+    if (plane->width != width || plane->height != height)
+    {
+        render_release_cleanup_plane(context, plane);
+        plane->width = width;
+        plane->height = height;
+    }
+    if (needs_deblocked && plane->deblocked == NULL)
+    {
+        plane->deblocked = render_create_cleanup_texture(context, plane_index, width, height);
+        if (plane->deblocked == NULL)
+        {
+            return false;
+        }
+    }
+    for (int index = 0; needs_history && index < 2; ++index)
+    {
+        if (plane->history[index] == NULL)
+        {
+            plane->history[index] = render_create_cleanup_texture(context, plane_index, width, height);
+            if (plane->history[index] == NULL)
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void render_dispatch_cleanup(RenderContext* context, SDL_GPUCommandBuffer* command_buffer, RenderCleanupPass pass,
+                                    RenderPlane plane, SDL_GPUTexture* source, SDL_GPUTexture* history,
+                                    SDL_GPUTexture* output, const RenderCleanupConstants* constants)
+{
+    SDL_GPUStorageTextureReadWriteBinding output_binding;
+    SDL_zero(output_binding);
+    output_binding.texture = output;
+    // Every texel is rewritten, so a texture the GPU still reads can be swapped for a fresh one. Temporal
+    // outputs cannot: the next frame reads this one back as its history.
+    output_binding.cycle = pass != RENDER_CLEANUP_PASS_TEMPORAL;
+    SDL_GPUComputePass* compute_pass = SDL_BeginGPUComputePass(command_buffer, &output_binding, 1, NULL, 0);
+    const SDL_GPUTextureSamplerBinding inputs[2] = {
+        {source, context->bilinear_sampler}, // The shaders read with Load, so the filter does not matter.
+        {history, context->bilinear_sampler},
+    };
+    SDL_BindGPUComputePipeline(compute_pass, context->cleanup_pipelines[pass][plane]);
+    SDL_BindGPUComputeSamplers(compute_pass, 0, inputs, pass == RENDER_CLEANUP_PASS_TEMPORAL ? 2u : 1u);
+    SDL_PushGPUComputeUniformData(command_buffer, 0, constants, sizeof(*constants));
+    const Uint32 width = (Uint32)constants->plane_width;
+    const Uint32 height = (Uint32)constants->plane_height;
+    if (pass == RENDER_CLEANUP_PASS_DCT)
+    {
+        SDL_DispatchGPUCompute(compute_pass, (width + RENDER_DCT_TILE_WIDTH - 1u) / RENDER_DCT_TILE_WIDTH,
+                               (height + RENDER_DCT_TILE_HEIGHT - 1u) / RENDER_DCT_TILE_HEIGHT, 1);
+    }
+    else
+    {
+        SDL_DispatchGPUCompute(compute_pass, (width + 7u) / 8u, (height + 7u) / 8u, 1);
+    }
+    SDL_EndGPUComputePass(compute_pass);
+}
+
+static void render_log_cleanup(RenderContext* context, RenderDeblock deblock, bool deblocks, bool temporal,
+                               CaptureCompression compression)
+{
+    const int state = (int)deblock | (deblocks ? 0x8 : 0) | (temporal ? 0x10 : 0) | ((int)compression << 8);
+    if (state == context->cleanup_logged_state)
+    {
+        return;
+    }
+    context->cleanup_logged_state = state;
+    const char* tables = deblock == RENDER_DEBLOCK_OFF                         ? "not selected"
+                         : compression == CAPTURE_COMPRESSION_JPEG          ? "the frame's JPEG tables"
+                         : compression == CAPTURE_COMPRESSION_JPEG_ASSUMED ? "assumed quality-75 tables"
+                                                                           : "uncompressed source, not needed";
+    LOG_INFO(LOG_CHANNEL_RENDER, "Cleanup: deblock %s (%s), temporal denoise %s",
+             deblocks ? render_deblock_name(deblock) : "off", tables, temporal ? "on" : "off");
+}
+
+static void render_run_cleanup(RenderContext* context, SDL_GPUCommandBuffer* command_buffer, const CaptureFrame* frame,
+                               const RenderScaling* scaling)
+{
+    SDL_GPUTexture* const uploads[RENDER_PLANE_COUNT] = {context->luma_texture, context->chroma_texture};
+    const int widths[RENDER_PLANE_COUNT] = {frame->width, frame->chroma_width};
+    const int heights[RENDER_PLANE_COUNT] = {frame->height, frame->chroma_height};
+    const Uint16* const tables[RENDER_PLANE_COUNT] = {frame->luma_quantization, frame->chroma_quantization};
+
+    const bool is_available = render_has_cleanup(context) && scaling != NULL;
+    const bool deblocks = is_available && scaling->deblock != RENDER_DEBLOCK_OFF && scaling->deblock < RENDER_DEBLOCK_COUNT &&
+                          frame->compression != CAPTURE_COMPRESSION_NONE;
+    const bool temporal = is_available && scaling->temporal_denoise;
+    if (is_available)
+    {
+        render_log_cleanup(context, scaling->deblock, deblocks, temporal, frame->compression);
+    }
+
+    for (int plane_index = 0; plane_index < RENDER_PLANE_COUNT; ++plane_index)
+    {
+        const RenderPlane plane = (RenderPlane)plane_index;
+        RenderCleanupPlane* cleanup_plane = &context->cleanup_planes[plane];
+        SDL_GPUTexture* current = uploads[plane];
+        if ((deblocks || temporal) &&
+            !render_ensure_cleanup_plane(context, plane, widths[plane], heights[plane], deblocks, temporal))
+        {
+            render_release_cleanup_plane(context, cleanup_plane);
+            context->video_planes[plane] = current;
+            continue;
+        }
+        RenderCleanupConstants constants;
+        render_compute_cleanup_constants(tables[plane], scaling != NULL ? scaling->deblock_strength : 0.0f,
+                                         scaling != NULL ? scaling->temporal_strength : 0.0f, widths[plane],
+                                         heights[plane], &constants);
+        if (deblocks)
+        {
+            const bool is_edge = scaling->deblock == RENDER_DEBLOCK_EDGE;
+            constants.shift_count = scaling->deblock == RENDER_DEBLOCK_DCT_HIGH ? 64u : 8u;
+            render_dispatch_cleanup(context, command_buffer, is_edge ? RENDER_CLEANUP_PASS_EDGE : RENDER_CLEANUP_PASS_DCT,
+                                    plane, current, NULL, cleanup_plane->deblocked, &constants);
+            current = cleanup_plane->deblocked;
+        }
+        if (temporal)
+        {
+            // With no history yet the frame is its own history, which passes it through unchanged.
+            const int next_index = 1 - cleanup_plane->history_index;
+            SDL_GPUTexture* history = cleanup_plane->has_history ? cleanup_plane->history[cleanup_plane->history_index] : current;
+            render_dispatch_cleanup(context, command_buffer, RENDER_CLEANUP_PASS_TEMPORAL, plane, current, history,
+                                    cleanup_plane->history[next_index], &constants);
+            cleanup_plane->history_index = next_index;
+            cleanup_plane->has_history = true;
+            current = cleanup_plane->history[next_index];
+        }
+        else
+        {
+            cleanup_plane->has_history = false;
+        }
+        context->video_planes[plane] = current;
+    }
+}
+
 // Frame
 
 // FSR 1 (ADR 0007)
@@ -811,6 +1221,37 @@ static bool render_color_conversion_equals(const RenderColorConversion* left, co
     return true;
 }
 
+// YCbCr to RGB at the frame's own size, into the RGB texture, for EASU or for sharpening.
+static void render_record_rgb_pass(RenderContext* context, SDL_GPUCommandBuffer* command_buffer, const RenderColorConversion* color)
+{
+    SDL_GPURenderPass* render_pass = render_begin_overwrite_pass(command_buffer, context->fsr_rgb_texture);
+    const SDL_GPUViewport rgb_viewport = {0.0f, 0.0f, (float)context->fsr_rgb_texture_width,
+                                          (float)context->fsr_rgb_texture_height, 0.0f, 1.0f};
+    const SDL_GPUTextureSamplerBinding plane_bindings[2] = {
+        {context->video_planes[RENDER_PLANE_LUMA], context->bilinear_sampler},
+        {context->video_planes[RENDER_PLANE_CHROMA], context->bilinear_sampler},
+    };
+    SDL_BindGPUGraphicsPipeline(render_pass, context->video_pipeline);
+    SDL_SetGPUViewport(render_pass, &rgb_viewport);
+    SDL_BindGPUFragmentSamplers(render_pass, 0, plane_bindings, 2);
+    SDL_PushGPUFragmentUniformData(command_buffer, 0, color, sizeof(*color));
+    SDL_DrawGPUPrimitives(render_pass, 3, 1, 0, 0);
+    SDL_EndGPURenderPass(render_pass);
+}
+
+// AMD's FsrRcasCon and the region RCAS reads: sharpness in stops to a linear factor, the output's
+// top-left in the target, and the last valid texel of the input.
+static void render_push_rcas_constants(SDL_GPUCommandBuffer* command_buffer, float sharpness_stops, Sint32 output_x,
+                                       Sint32 output_y, Uint32 input_width, Uint32 input_height)
+{
+    const float stops = SDL_clamp(sharpness_stops, 0.0f, RENDER_FSR_SHARPNESS_MAX_STOPS);
+    Uint32 rcas_constants[8] = {0};
+    rcas_constants[0] = render_float_bits(SDL_powf(2.0f, -stops));
+    const Sint32 region[4] = {output_x, output_y, (Sint32)input_width - 1, (Sint32)input_height - 1};
+    SDL_memcpy(&rcas_constants[4], region, sizeof(region));
+    SDL_PushGPUFragmentUniformData(command_buffer, 0, rcas_constants, sizeof(rcas_constants));
+}
+
 // Records the RGB and EASU passes for a target of target_width x target_height, unless the EASU output
 // is already current, as on a redraw for the overlay alone. Leaves no output when FSR 1 does not apply
 // or a texture cannot be created, and the present pass then draws bilinear.
@@ -856,24 +1297,12 @@ static void render_record_fsr_passes(RenderContext* context, SDL_GPUCommandBuffe
         return;
     }
 
-    SDL_GPURenderPass* render_pass = render_begin_overwrite_pass(command_buffer, context->fsr_rgb_texture);
-    const SDL_GPUViewport rgb_viewport = {0.0f, 0.0f, (float)context->fsr_rgb_texture_width,
-                                          (float)context->fsr_rgb_texture_height, 0.0f, 1.0f};
-    const SDL_GPUTextureSamplerBinding plane_bindings[2] = {
-        {context->luma_texture, context->bilinear_sampler},
-        {context->chroma_texture, context->bilinear_sampler},
-    };
-    SDL_BindGPUGraphicsPipeline(render_pass, context->video_pipeline);
-    SDL_SetGPUViewport(render_pass, &rgb_viewport);
-    SDL_BindGPUFragmentSamplers(render_pass, 0, plane_bindings, 2);
-    SDL_PushGPUFragmentUniformData(command_buffer, 0, color, sizeof(*color));
-    SDL_DrawGPUPrimitives(render_pass, 3, 1, 0, 0);
-    SDL_EndGPURenderPass(render_pass);
+    render_record_rgb_pass(context, command_buffer, color);
 
     Uint32 easu_constants[16];
     render_compute_easu_constants((float)context->fsr_rgb_texture_width, (float)context->fsr_rgb_texture_height,
                                   fit_rect.w, fit_rect.h, easu_constants);
-    render_pass = render_begin_overwrite_pass(command_buffer, context->fsr_easu_texture);
+    SDL_GPURenderPass* render_pass = render_begin_overwrite_pass(command_buffer, context->fsr_easu_texture);
     // At the texture's origin, so the shader's pixel position is the output position.
     const SDL_GPUViewport easu_viewport = {0.0f, 0.0f, fit_rect.w, fit_rect.h, 0.0f, 1.0f};
     // Clamp to edge matters, filtering does not: EASU reads with gathers.
@@ -894,17 +1323,78 @@ static void render_record_fsr_passes(RenderContext* context, SDL_GPUCommandBuffe
 static void render_draw_rcas(RenderContext* context, SDL_GPUCommandBuffer* command_buffer, SDL_GPURenderPass* render_pass,
                              const SDL_FRect* fit_rect, const RenderScaling* scaling)
 {
-    // AMD's FsrRcasCon: sharpness in stops to a linear factor. Then the region RCAS reads.
-    const float stops = SDL_clamp(scaling->sharpness_stops, 0.0f, RENDER_FSR_SHARPNESS_MAX_STOPS);
-    Uint32 rcas_constants[8] = {0};
-    rcas_constants[0] = render_float_bits(SDL_powf(2.0f, -stops));
-    const Sint32 region[4] = {(Sint32)fit_rect->x, (Sint32)fit_rect->y, (Sint32)context->fsr_output_width - 1,
-                              (Sint32)context->fsr_output_height - 1};
-    SDL_memcpy(&rcas_constants[4], region, sizeof(region));
     const SDL_GPUTextureSamplerBinding easu_binding = {context->fsr_easu_texture, context->bilinear_sampler};
     SDL_BindGPUGraphicsPipeline(render_pass, context->rcas_pipeline);
     SDL_BindGPUFragmentSamplers(render_pass, 0, &easu_binding, 1);
-    SDL_PushGPUFragmentUniformData(command_buffer, 0, rcas_constants, sizeof(rcas_constants));
+    render_push_rcas_constants(command_buffer, scaling->sharpness_stops, (Sint32)fit_rect->x, (Sint32)fit_rect->y,
+                               context->fsr_output_width, context->fsr_output_height);
+    SDL_DrawGPUPrimitives(render_pass, 3, 1, 0, 0);
+}
+
+// Sharpen without FSR 1: true when it applies to a frame drawn into fit_width x fit_height.
+static bool render_uses_sharpen(const RenderContext* context, const RenderScaling* scaling, float fit_width, float fit_height)
+{
+    return context->has_video && scaling != NULL && scaling->sharpen && context->rcas_pipeline != NULL &&
+           context->rgb_pipeline != NULL &&
+           !render_uses_fsr(scaling, context->luma_texture_width, context->luma_texture_height, fit_width, fit_height);
+}
+
+// Records the RGB pass and RCAS at the frame's own size into the EASU texture, unless that output is
+// current. Sharpening at the source size keeps its strength the same at every window size, and the
+// present pass then scales the result bilinear like the unsharpened frame.
+// Ceiling: one extra full-frame pass over bilinear (RGB, then RCAS), well under 0.1 ms at 720p on a
+// desktop GPU. Upgrade: RCAS straight into the window when the fit rectangle is 1:1.
+static void render_record_sharpen_passes(RenderContext* context, SDL_GPUCommandBuffer* command_buffer, Uint32 target_width,
+                                         Uint32 target_height, const RenderColorConversion* color, const RenderScaling* scaling)
+{
+    const SDL_FRect fit_rect = render_compute_fit_rect(context->luma_texture_width, context->luma_texture_height,
+                                                       (int)target_width, (int)target_height);
+    if (!render_uses_sharpen(context, scaling, fit_rect.w, fit_rect.h))
+    {
+        context->has_sharpen_output = false;
+        return;
+    }
+    if (context->has_sharpen_output && context->sharpen_output_stops == scaling->sharpness_stops &&
+        render_color_conversion_equals(&context->sharpen_output_color, color))
+    {
+        return;
+    }
+    context->has_sharpen_output = false;
+    const Uint32 frame_width = (Uint32)context->luma_texture_width;
+    const Uint32 frame_height = (Uint32)context->luma_texture_height;
+    if (!render_ensure_fsr_textures(context, frame_width, frame_height))
+    {
+        return;
+    }
+    render_record_rgb_pass(context, command_buffer, color);
+
+    SDL_GPURenderPass* render_pass = render_begin_overwrite_pass(command_buffer, context->fsr_easu_texture);
+    const SDL_GPUViewport viewport = {0.0f, 0.0f, (float)frame_width, (float)frame_height, 0.0f, 1.0f};
+    const SDL_GPUTextureSamplerBinding rgb_binding = {context->fsr_rgb_texture, context->bilinear_sampler};
+    SDL_BindGPUGraphicsPipeline(render_pass, context->rcas_pipeline);
+    SDL_SetGPUViewport(render_pass, &viewport);
+    SDL_BindGPUFragmentSamplers(render_pass, 0, &rgb_binding, 1);
+    render_push_rcas_constants(command_buffer, scaling->sharpness_stops, 0, 0, frame_width, frame_height);
+    SDL_DrawGPUPrimitives(render_pass, 3, 1, 0, 0);
+    SDL_EndGPURenderPass(render_pass);
+
+    context->has_sharpen_output = true;
+    context->sharpen_output_stops = scaling->sharpness_stops;
+    context->sharpen_output_color = *color;
+    // The EASU texture now holds the sharpened frame, not an EASU output.
+    context->fsr_output_width = 0;
+    context->fsr_output_height = 0;
+}
+
+// Draws the sharpened frame from the top left of the EASU texture into the fit rectangle.
+static void render_draw_sharpened(RenderContext* context, SDL_GPUCommandBuffer* command_buffer, SDL_GPURenderPass* render_pass)
+{
+    const float uv_scale[4] = {(float)context->luma_texture_width / (float)context->fsr_easu_texture_width,
+                               (float)context->luma_texture_height / (float)context->fsr_easu_texture_height, 0.0f, 0.0f};
+    const SDL_GPUTextureSamplerBinding binding = {context->fsr_easu_texture, context->bilinear_sampler};
+    SDL_BindGPUGraphicsPipeline(render_pass, context->rgb_pipeline);
+    SDL_BindGPUFragmentSamplers(render_pass, 0, &binding, 1);
+    SDL_PushGPUFragmentUniformData(command_buffer, 0, uv_scale, sizeof(uv_scale));
     SDL_DrawGPUPrimitives(render_pass, 3, 1, 0, 0);
 }
 
@@ -929,11 +1419,15 @@ static void render_draw_scene(RenderContext* context, SDL_GPUCommandBuffer* comm
         {
             render_draw_rcas(context, command_buffer, render_pass, &fit_rect, scaling);
         }
+        else if (context->has_sharpen_output && render_uses_sharpen(context, scaling, fit_rect.w, fit_rect.h))
+        {
+            render_draw_sharpened(context, command_buffer, render_pass);
+        }
         else
         {
             const SDL_GPUTextureSamplerBinding sampler_bindings[2] = {
-                {context->luma_texture, context->bilinear_sampler},
-                {context->chroma_texture, context->bilinear_sampler},
+                {context->video_planes[RENDER_PLANE_LUMA], context->bilinear_sampler},
+                {context->video_planes[RENDER_PLANE_CHROMA], context->bilinear_sampler},
             };
             SDL_BindGPUGraphicsPipeline(render_pass, context->video_pipeline);
             SDL_BindGPUFragmentSamplers(render_pass, 0, sampler_bindings, 2);
@@ -1104,8 +1598,13 @@ RenderResult render_frame(RenderContext* context, const CaptureFrame* new_frame,
     if (new_frame != NULL)
     {
         context->has_video = render_upload_frame(context, command_buffer, new_frame);
+        if (context->has_video)
+        {
+            render_run_cleanup(context, command_buffer, new_frame, scaling);
+        }
         context->fsr_output_width = 0; // The EASU output shows the previous frame.
         context->fsr_output_height = 0;
+        context->has_sharpen_output = false;
     }
     if (overlay != NULL && overlay->prepare != NULL)
     {
@@ -1113,6 +1612,7 @@ RenderResult render_frame(RenderContext* context, const CaptureFrame* new_frame,
     }
     // A screenshot this frame has the swapchain's size, so it reuses the same EASU output.
     render_record_fsr_passes(context, command_buffer, swapchain_width, swapchain_height, color, scaling);
+    render_record_sharpen_passes(context, command_buffer, swapchain_width, swapchain_height, color, scaling);
 
     SDL_GPURenderPass* render_pass = render_begin_cleared_pass(command_buffer, swapchain_texture);
     render_draw_scene(context, command_buffer, render_pass, swapchain_width, swapchain_height, color, scaling, overlay);

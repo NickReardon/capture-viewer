@@ -60,7 +60,7 @@ cmake --build --preset linux-debug
 
 The `ci-*` presets build without the Linux desktop feature, so their SDL has no window or audio backend. They exist for compiling and unit tests.
 
-**Shaders** are compiled offline. After editing `shaders/present.hlsl`, run `tools/compile_shaders.sh` with DXC on `PATH` (or `DXC=/path/to/dxc`) and commit the regenerated `src/present_shaders.h`.
+**Shaders** are compiled offline. After editing a file in `shaders/`, run `tools/compile_shaders.sh spirv` with a DXC that has SPIR-V codegen and `tools/compile_shaders.sh dxil` with one that signs DXIL (the Windows SDK's, from Git Bash), then commit the regenerated `src/present_shaders_spirv.h` and `src/present_shaders_dxil.h`. See the script's header for details.
 
 ## Using it
 

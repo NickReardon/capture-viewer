@@ -31,6 +31,18 @@ typedef enum ColorMatrix
     COLOR_MATRIX_BT2020
 } ColorMatrix;
 
+// How the frame's pixels were compressed before they reached us. Deblocking (render.h) only applies
+// to JPEG sources.
+typedef enum CaptureCompression
+{
+    CAPTURE_COMPRESSION_NONE = 0,
+    CAPTURE_COMPRESSION_JPEG,         // Our MJPEG decode. The quantization tables come from the packet.
+    CAPTURE_COMPRESSION_JPEG_ASSUMED  // NV12 the OS likely decoded from MJPEG, or a packet without usable
+                                      // tables. The quantization tables are a typical quality-75 pair.
+} CaptureCompression;
+
+#define CAPTURE_JPEG_BLOCK_COEFFICIENTS 64
+
 // One decoded frame in semi-planar layout: a full-resolution luma plane and an interleaved
 // Cb/Cr plane at chroma resolution. NV12 arrives this way, YUY2, UYVY and planar MJPEG output are
 // converted to it on the capture thread so the GPU path has one layout.
@@ -46,6 +58,11 @@ typedef struct CaptureFrame
     int chroma_height;
     ColorRange reported_range;
     ColorMatrix reported_matrix;
+    CaptureCompression compression;
+    // JPEG quantization steps in natural (row-major) order, for the luma and the chroma components.
+    // Meaningful only when compression is not NONE.
+    Uint16 luma_quantization[CAPTURE_JPEG_BLOCK_COEFFICIENTS];
+    Uint16 chroma_quantization[CAPTURE_JPEG_BLOCK_COEFFICIENTS];
     Uint64 device_timestamp_ns;
     Uint64 acquired_ticks_ns;
     Uint64 ready_ticks_ns;
@@ -107,6 +124,16 @@ bool capture_frame_reserve(CaptureFrame* frame, int width, int height, int chrom
 void capture_convert_nv12(CaptureFrame* frame, const Uint8* pixels, int pitch, int width, int height);
 void capture_convert_packed_422(CaptureFrame* frame, const Uint8* pixels, int pitch, int width, int height, bool luma_first);
 
+// JPEG quantization tables of one packet: the luma table and the first chroma component's table, in
+// natural (row-major) order. A grayscale packet gives its one table for both. False when the packet
+// has no frame header before its scan, or names a table it does not define.
+bool capture_parse_jpeg_quantization(const Uint8* data, size_t size, Uint16 out_luma[CAPTURE_JPEG_BLOCK_COEFFICIENTS],
+                                     Uint16 out_chroma[CAPTURE_JPEG_BLOCK_COEFFICIENTS]);
+// The JPEG standard's example tables scaled to quality 75 (IJG scaling), close to what the Genki
+// ShadowCast sends. Used when the real tables are unknown.
+void capture_default_jpeg_quantization(Uint16 out_luma[CAPTURE_JPEG_BLOCK_COEFFICIENTS],
+                                       Uint16 out_chroma[CAPTURE_JPEG_BLOCK_COEFFICIENTS]);
+
 // CPU-side reads of a frame the main thread holds (its pool slot), for range detection and the
 // eyedropper. Coordinates are luma pixels and are clamped to the frame.
 typedef struct CaptureSample
@@ -164,6 +191,7 @@ typedef struct CaptureRequest
 {
     SDL_CameraID camera_id;
     SDL_CameraSpec spec;
+    bool is_likely_decoded; // NV12 the OS likely decodes from MJPEG (capture_is_mode_likely_decoded).
 } CaptureRequest;
 
 typedef struct MjpegDecoder MjpegDecoder;
@@ -249,6 +277,7 @@ typedef struct CaptureContext
     // Capture thread only.
     SDL_Camera* camera;
     SDL_CameraSpec active_spec;
+    bool active_is_likely_decoded;
     MjpegDecoder* mjpeg_decoder;
     Uint64 next_sequence;
     // Replay playback, capture thread only.
@@ -267,7 +296,9 @@ typedef struct CaptureContext
 bool capture_start(CaptureContext* context, Uint32 wake_event_type, const CaptureReplaySource* replay_source);
 void capture_stop(CaptureContext* context);
 // Returns false when an earlier command is still pending. The caller retries on a later frame.
-bool capture_request_open(CaptureContext* context, SDL_CameraID camera_id, const SDL_CameraSpec* spec);
+// is_likely_decoded marks NV12 frames of this mode as JPEG_ASSUMED.
+bool capture_request_open(CaptureContext* context, SDL_CameraID camera_id, const SDL_CameraSpec* spec,
+                          bool is_likely_decoded);
 bool capture_request_close(CaptureContext* context);
 CaptureFrame* capture_take_latest_frame(CaptureContext* context);
 bool capture_has_mjpeg_support(void);
