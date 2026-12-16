@@ -17,5 +17,6 @@ race:libLLVM.so
 # once a drawn-to color target has been released: the full-window screenshot texture at shutdown. The
 # SDL frames are not instrumented, so the report shows our caller instead. render.c (render_destroy_device)
 # explains why this frame names exactly those SDL calls. Our code takes no locks.
-# Ceiling: hides any other lock cycle inside SDL's device teardown. Upgrade: drop once SDL fixes the order.
+# Ceiling: hides any other lock cycle inside SDL's device teardown. Upgrade: drop once an SDL release fixes
+# the order (fix: take disposeLock first in VULKAN_INTERNAL_RemoveFramebuffersContainingView). Tracked in #40.
 deadlock:render_shutdown

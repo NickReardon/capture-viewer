@@ -325,7 +325,7 @@ cleanup:
 // releases (render_ensure_window_capture growing, render_save_screenshot) are not covered, and CI runs
 // neither under ThreadSanitizer.
 // Ceiling: relies on Debug builds keeping this function out of line. Upgrade: drop it and the
-// suppression once SDL orders those locks consistently.
+// suppression once an SDL release orders those locks consistently (issue #40).
 static void render_destroy_device(RenderContext* context)
 {
     SDL_ReleaseWindowFromGPUDevice(context->device, context->window);
