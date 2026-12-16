@@ -9,11 +9,13 @@
 #include <SDL3/SDL_audio.h>
 #include <SDL3/SDL_camera.h>
 #include <SDL3/SDL_gpu.h>
+#include <SDL3/SDL_time.h>
 
 #include <stdbool.h>
 
 #define DEVICE_NAME_CAPACITY 128
 #define PROFILE_NAME_CAPACITY 64
+#define SCREENSHOT_FOLDER_CAPACITY 512
 
 // One-shot profile actions from the overlay. settings_store_apply_changes performs and clears them.
 typedef enum ProfileRequest
@@ -35,6 +37,7 @@ typedef struct Settings
     ColorMatrix matrix_override;        // UNKNOWN = automatic (ADR 0008).
     bool overlay_visible;
     bool fullscreen;
+    char screenshot_folder[SCREENSHOT_FOLDER_CAPACITY]; // Empty = settings_default_screenshot_folder.
     // Profiles (issue #11). manual_mode, the two overrides and audio_delay_ms above are the live copy
     // of the active profile's values.
     int active_profile_index;                 // -1 = none. Index into SettingsStore.profiles.
@@ -45,6 +48,13 @@ typedef struct Settings
 } Settings;
 
 void settings_set_defaults(Settings* settings);
+
+// Screenshots (issue #14). The default folder is "Capture Viewer" in the user's Pictures folder, or in
+// the app's preferences folder where the OS has no Pictures folder. Returns false when neither exists.
+bool settings_default_screenshot_folder(char* out_folder, size_t out_folder_size);
+// <folder>/capture-viewer_YYYY-MM-DD_HH-MM-SS-mmm.png in local time. Milliseconds keep two presses in
+// one second apart. Returns false when the result does not fit.
+bool settings_screenshot_file_path(const char* folder, const SDL_DateTime* time, char* out_path, size_t out_path_size);
 
 typedef struct CameraEntry
 {
@@ -220,6 +230,7 @@ typedef struct CommandLineOptions
     bool undo_range_switch; // Test: undo an automatic switch to full range 1 s after it happens.
     float run_seconds;  // 0 = until closed.
     char screenshot_path[COMMAND_LINE_PATH_CAPACITY];
+    char window_screenshot_path[COMMAND_LINE_PATH_CAPACITY]; // --screenshot-window, video plus overlay.
     float screenshot_after_seconds;
     char dump_yuv_path[COMMAND_LINE_PATH_CAPACITY];
     char replay_path[COMMAND_LINE_PATH_CAPACITY]; // Empty = live device.
@@ -263,3 +274,7 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
 // Shown for a few seconds after range detection switches to full range while the overlay is hidden.
 // Takes no input.
 void settings_draw_range_hint(void);
+
+// Screenshot result in the bottom right corner: one line of text, no inputs. The caller decides how long
+// it shows and calls it between igNewFrame and igRender.
+void settings_draw_screenshot_notice(const char* text);

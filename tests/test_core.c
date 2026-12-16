@@ -295,7 +295,8 @@ static void test_command_line(void)
 
     char* full_arguments[] = {"capture_viewer", "--device", "ShadowCast", "--mode", "1280x720@59.94:mjpeg", "--range",
                               "full", "--matrix", "709", "--audio-delay", "40", "--no-overlay", "--run-seconds", "10",
-                              "--screenshot", "out.png", "--screenshot-after", "2", "--dump-yuv", "planes"};
+                              "--screenshot", "out.png", "--screenshot-after", "2", "--dump-yuv", "planes",
+                              "--screenshot-window", "window.png"};
     EXPECT_TRUE(settings_parse_command_line((int)SDL_arraysize(full_arguments), full_arguments, &options, error_message,
                                             sizeof(error_message)));
     EXPECT_TRUE(SDL_strcmp(options.device_name, "ShadowCast") == 0);
@@ -307,6 +308,7 @@ static void test_command_line(void)
     EXPECT_NEAR(options.run_seconds, 10.0, 1e-6);
     EXPECT_NEAR(options.screenshot_after_seconds, 2.0, 1e-6);
     EXPECT_TRUE(SDL_strcmp(options.screenshot_path, "out.png") == 0 && SDL_strcmp(options.dump_yuv_path, "planes") == 0);
+    EXPECT_TRUE(SDL_strcmp(options.window_screenshot_path, "window.png") == 0);
 
     char* defaults[] = {"capture_viewer"};
     EXPECT_TRUE(settings_parse_command_line(1, defaults, &options, error_message, sizeof(error_message)));
@@ -358,6 +360,33 @@ static void test_command_line(void)
     EXPECT_TRUE(settings_match_mode_request(&camera, &request) == 2);
     settings_parse_mode_request("640x480", &request);
     EXPECT_TRUE(settings_match_mode_request(&camera, &request) == -1);
+}
+
+static void test_screenshot_file_path(void)
+{
+    SDL_DateTime time;
+    SDL_zero(time);
+    time.year = 2026;
+    time.month = 3;
+    time.day = 7;
+    time.hour = 9;
+    time.minute = 5;
+    time.second = 4;
+    time.nanosecond = 42999999;
+    char path[128];
+#ifdef SDL_PLATFORM_WINDOWS
+    const char* expected = "shots\\capture-viewer_2026-03-07_09-05-04-042.png";
+#else
+    const char* expected = "shots/capture-viewer_2026-03-07_09-05-04-042.png";
+#endif
+    EXPECT_TRUE(settings_screenshot_file_path("shots", &time, path, sizeof(path)) && SDL_strcmp(path, expected) == 0);
+    // An existing trailing separator of either kind is kept, not doubled.
+    EXPECT_TRUE(settings_screenshot_file_path("shots/", &time, path, sizeof(path)) &&
+                SDL_strcmp(path, "shots/capture-viewer_2026-03-07_09-05-04-042.png") == 0);
+    EXPECT_TRUE(settings_screenshot_file_path("C:\\shots\\", &time, path, sizeof(path)) &&
+                SDL_strcmp(path, "C:\\shots\\capture-viewer_2026-03-07_09-05-04-042.png") == 0);
+    char small[16];
+    EXPECT_TRUE(!settings_screenshot_file_path("shots", &time, small, sizeof(small)));
 }
 
 static void test_device_name_matching(void)
@@ -414,6 +443,7 @@ static void test_settings_round_trip(void)
     SDL_strlcpy(store.audio_output_name, "Speakers", sizeof(store.audio_output_name));
     settings.audio_input_follows_camera = false;
     settings.overlay_visible = false;
+    SDL_strlcpy(settings.screenshot_folder, "D:/Shots", sizeof(settings.screenshot_folder));
     settings.profile_request = PROFILE_REQUEST_NONE;
     // Two profiles through the public path: a device switch, an edit (creates one), save as new.
     SDL_CameraSpec modes[] = {make_spec(SDL_PIXELFORMAT_NV12, 1920, 1080, 60), make_spec(SDL_PIXELFORMAT_MJPG, 3840, 2160, 30)};
@@ -455,6 +485,7 @@ static void test_settings_round_trip(void)
     EXPECT_TRUE(SDL_strcmp(loaded_store.video_device_name, "Cam Link 4K") == 0);
     EXPECT_TRUE(SDL_strcmp(loaded_store.audio_output_name, "Speakers") == 0);
     EXPECT_TRUE(!loaded.audio_input_follows_camera && !loaded.overlay_visible);
+    EXPECT_TRUE(SDL_strcmp(loaded.screenshot_folder, "D:/Shots") == 0);
     EXPECT_TRUE(loaded_store.use_counter == saved_counter);
     EXPECT_TRUE(loaded_store.profile_count == 2);
     if (loaded_store.profile_count == 2)
@@ -1079,6 +1110,7 @@ int main(int argc, char* argv[])
     test_audio_queue_policy();
     test_mode_picker();
     test_command_line();
+    test_screenshot_file_path();
     test_device_name_matching();
     test_settings_round_trip();
     test_settings_corrupt_and_interrupted_files();

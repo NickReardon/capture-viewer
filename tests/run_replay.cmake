@@ -1,9 +1,18 @@
 # Runs the app on a replay file for a few seconds and checks its summary line.
 # Usage: cmake -DAPP=<capture_viewer> -DREPLAY_FILE=<file.avi> -DFRAME_RATE=<fps> -DSECONDS=<s> -P run_replay.cmake
+# With -DWINDOW_SCREENSHOT=<file.png> it instead runs with the overlay shown, saves a full-window
+# screenshot SECONDS after the mode opens, and checks that the file was written at window size.
 # Prints the app's output, so CTest's SKIP_REGULAR_EXPRESSION can mark a machine without a GPU as skipped.
 
+if(DEFINED WINDOW_SCREENSHOT)
+    file(REMOVE "${WINDOW_SCREENSHOT}")
+    set(app_arguments --screenshot-window "${WINDOW_SCREENSHOT}" --screenshot-after ${SECONDS})
+else()
+    set(app_arguments --run-seconds ${SECONDS} --no-overlay)
+endif()
+
 execute_process(
-    COMMAND "${APP}" --replay "${REPLAY_FILE}" --run-seconds ${SECONDS} --no-overlay
+    COMMAND "${APP}" --replay "${REPLAY_FILE}" ${app_arguments}
     OUTPUT_VARIABLE app_output
     ERROR_VARIABLE app_output
     RESULT_VARIABLE app_result
@@ -13,6 +22,22 @@ message("${app_output}")
 
 if(app_output MATCHES "SDL_CreateGPUDevice failed")
     message("No GPU device on this machine, skipping")
+    return()
+endif()
+if(DEFINED WINDOW_SCREENSHOT)
+    if(NOT app_result EQUAL 0)
+        message(FATAL_ERROR "Window screenshot run failed with exit code ${app_result}")
+    endif()
+    if(NOT app_output MATCHES "Window screenshot saved: [^\n]* \\(([0-9]+)x([0-9]+)\\)" OR NOT EXISTS "${WINDOW_SCREENSHOT}")
+        message(FATAL_ERROR "No window screenshot written to ${WINDOW_SCREENSHOT}")
+    endif()
+    set(width ${CMAKE_MATCH_1})
+    set(height ${CMAKE_MATCH_2})
+    # The window is 1280x720 in points. Display scaling can make it larger in pixels, never smaller.
+    if(width LESS 1280 OR height LESS 720)
+        message(FATAL_ERROR "Window screenshot is ${width}x${height}, expected at least 1280x720")
+    endif()
+    message("Window screenshot run passed: ${width}x${height} ${WINDOW_SCREENSHOT}")
     return()
 endif()
 if(NOT app_output MATCHES "summary [^\n]* frames=([0-9]+) [^\n]* skipped=([0-9]+) [^\n]* audio=([a-z]+) exit=([0-9]+)")
