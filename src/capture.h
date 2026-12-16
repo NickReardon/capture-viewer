@@ -107,6 +107,41 @@ bool capture_frame_reserve(CaptureFrame* frame, int width, int height, int chrom
 void capture_convert_nv12(CaptureFrame* frame, const Uint8* pixels, int pitch, int width, int height);
 void capture_convert_packed_422(CaptureFrame* frame, const Uint8* pixels, int pitch, int width, int height, bool luma_first);
 
+// CPU-side reads of a frame the main thread holds (its pool slot), for range detection and the
+// eyedropper. Coordinates are luma pixels and are clamped to the frame.
+typedef struct CaptureSample
+{
+    Uint8 luma;
+    Uint8 blue_difference;
+    Uint8 red_difference;
+} CaptureSample;
+
+CaptureSample capture_frame_sample(const CaptureFrame* frame, int x, int y);
+
+// Automatic range detection (ADR 0008). Fed the main thread's frames for a few seconds after a mode
+// opens, it sets found_full_range when sampled luma clearly leaves 16-235. The caller decides what to
+// do with that.
+typedef struct CaptureRangeDetector
+{
+    Uint64 first_frame_ns;    // 0 = no frame yet since the last reset.
+    int evidence_frame_count; // Frames with clear full-range values.
+    // For the log line that reports the verdict.
+    int sampled_frame_count;
+    int flat_frame_count;
+    int outside_frame_count;   // Non-flat frames with at least one sample outside.
+    int darkest_luma;
+    int brightest_luma;
+    int peak_outside_permille; // Largest share of one frame's samples outside, in tenths of a percent.
+    bool is_finished;
+    bool found_full_range;
+} CaptureRangeDetector;
+
+#define CAPTURE_RANGE_DETECTION_NS (5 * SDL_NS_PER_SECOND)
+
+void capture_range_detector_reset(CaptureRangeDetector* detector);
+// Returns true only on the call that first sets found_full_range.
+bool capture_range_detector_add_frame(CaptureRangeDetector* detector, const CaptureFrame* frame, Uint64 now_ns);
+
 typedef enum CaptureCommand
 {
     CAPTURE_COMMAND_NONE = 0,

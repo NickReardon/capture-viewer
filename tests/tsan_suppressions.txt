@@ -1,4 +1,4 @@
-# ThreadSanitizer suppressions for the full-app replay test. Third-party code only, never our own.
+# ThreadSanitizer suppressions for the full-app replay tests. Third-party code only, never our own.
 #
 # lavapipe (Mesa's software Vulkan driver, used where CI has no GPU) is not built with TSan. It syncs its
 # worker threads with futexes TSan cannot see, so TSan reports races on its own fence mutexes and
@@ -6,3 +6,17 @@
 # Ceiling: hides real races inside lavapipe too, and only matches while Mesa ships lavapipe under this
 # library name. Upgrade: run the full-app test on a GPU runner, or on a TSan-built Mesa, and drop this.
 race:libvulkan_lvp.so
+
+# llvmpipe worker threads (created by lavapipe) JIT-compile shaders through Mesa's LLVM, which is not
+# built with TSan either. Seen on CI 2026-12-15 (libLLVM.so.22.1, PR 34): two llvmpipe threads racing in
+# llvm::StringMapImpl::LookupBucketFor under MCJIT, each holding its own JIT mutex. No app frames.
+# Same ceiling and upgrade as above.
+race:libLLVM.so
+
+# SDL 3.4.8's Vulkan backend takes its dispose and framebuffer cache locks in both orders, on one thread,
+# once a drawn-to color target has been released: the full-window screenshot texture at shutdown. The
+# SDL frames are not instrumented, so the report shows our caller instead. render.c (render_destroy_device)
+# explains why this frame names exactly those SDL calls. Our code takes no locks.
+# Ceiling: hides any other lock cycle inside SDL's device teardown. Upgrade: drop once an SDL release fixes
+# the order (fix: take disposeLock first in VULKAN_INTERNAL_RemoveFramebuffersContainingView). Tracked in #40.
+deadlock:render_shutdown

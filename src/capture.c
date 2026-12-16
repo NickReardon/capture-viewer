@@ -344,6 +344,129 @@ void capture_convert_packed_422(CaptureFrame* frame, const Uint8* pixels, int pi
     }
 }
 
+// CPU sampling and range detection (ADR 0008)
+
+CaptureSample capture_frame_sample(const CaptureFrame* frame, int x, int y)
+{
+    CaptureSample sample;
+    SDL_zero(sample);
+    if (frame->width <= 0 || frame->height <= 0 || frame->chroma_width <= 0 || frame->chroma_height <= 0)
+    {
+        return sample;
+    }
+    x = SDL_clamp(x, 0, frame->width - 1);
+    y = SDL_clamp(y, 0, frame->height - 1);
+    const int chroma_x = (int)((Sint64)x * frame->chroma_width / frame->width);
+    const int chroma_y = (int)((Sint64)y * frame->chroma_height / frame->height);
+    const Uint8* chroma = frame->chroma_plane + ((size_t)chroma_y * (size_t)frame->chroma_width + (size_t)chroma_x) * 2;
+    sample.luma = frame->luma_plane[(size_t)y * (size_t)frame->width + (size_t)x];
+    sample.blue_difference = chroma[0];
+    sample.red_difference = chroma[1];
+    return sample;
+}
+
+// A 64x36 grid is 2304 reads per frame for 5 s, negligible next to the frame's upload. Dense enough that
+// a small share of extreme pixels, such as a HUD's black outlines, still lands on several samples.
+// Ceiling: only the first 5 s after a mode opens are sampled, so a source that shows no deep black or
+// bright white in that window is not switched. Upgrade: rerun on scene changes, or a longer window.
+#define RANGE_GRID_COLUMNS 64
+#define RANGE_GRID_ROWS 36
+// Clearly outside limited range: 8 levels past 16 and 235, beyond codec noise around limited black and white.
+#define RANGE_FULL_BLACK_MAXIMUM 7
+#define RANGE_FULL_WHITE_MINIMUM 248
+// A frame is evidence when at least 0.3% of its samples (7 of 2304) are outside. Limited range video
+// has no values that far out, so a few samples are enough. Measured on the ShadowCast (YUY2, Windows):
+// full range game content reached 0-255 with only 0.6-1.0% of samples outside, below an earlier 1% bar.
+// A flat frame, such as a black no-signal screen, is never evidence: its level says nothing about how the
+// device encodes black.
+#define RANGE_EVIDENCE_SAMPLE_PERMILLE 3
+#define RANGE_FLAT_FRAME_SPREAD 16
+#define RANGE_EVIDENCE_FRAMES_NEEDED 10
+
+void capture_range_detector_reset(CaptureRangeDetector* detector)
+{
+    SDL_zerop(detector);
+    detector->darkest_luma = 255;
+}
+
+static void capture_range_detector_log_verdict(const CaptureRangeDetector* detector, const char* verdict)
+{
+    LOG_INFO(LOG_CHANNEL_DIAGNOSTICS,
+             "Range detection %s: %d frames sampled (%d flat), %d of %d evidence frames needed, luma %d-%d, "
+             "%d frames with any sample outside, peak %d.%d%% of samples at or below %d or at or above %d "
+             "(evidence needs %d.%d%%)",
+             verdict, detector->sampled_frame_count, detector->flat_frame_count, detector->evidence_frame_count,
+             RANGE_EVIDENCE_FRAMES_NEEDED, detector->sampled_frame_count > 0 ? detector->darkest_luma : 0,
+             detector->brightest_luma, detector->outside_frame_count, detector->peak_outside_permille / 10,
+             detector->peak_outside_permille % 10, RANGE_FULL_BLACK_MAXIMUM, RANGE_FULL_WHITE_MINIMUM,
+             RANGE_EVIDENCE_SAMPLE_PERMILLE / 10, RANGE_EVIDENCE_SAMPLE_PERMILLE % 10);
+}
+
+bool capture_range_detector_add_frame(CaptureRangeDetector* detector, const CaptureFrame* frame, Uint64 now_ns)
+{
+    if (detector->is_finished)
+    {
+        return false;
+    }
+    if (detector->first_frame_ns == 0)
+    {
+        detector->first_frame_ns = now_ns;
+    }
+    if (now_ns - detector->first_frame_ns > CAPTURE_RANGE_DETECTION_NS)
+    {
+        detector->is_finished = true;
+        capture_range_detector_log_verdict(detector, "finished, range stays limited");
+        return false;
+    }
+
+    int outside_count = 0;
+    int darkest = 255;
+    int brightest = 0;
+    for (int row = 0; row < RANGE_GRID_ROWS; ++row)
+    {
+        // Cell centers, so the grid never sits on the frame's edge rows, which some devices pad.
+        const int y = (int)(((Sint64)row * 2 + 1) * frame->height / ((Sint64)RANGE_GRID_ROWS * 2));
+        for (int column = 0; column < RANGE_GRID_COLUMNS; ++column)
+        {
+            const int x = (int)(((Sint64)column * 2 + 1) * frame->width / ((Sint64)RANGE_GRID_COLUMNS * 2));
+            const int luma = capture_frame_sample(frame, x, y).luma;
+            darkest = SDL_min(darkest, luma);
+            brightest = SDL_max(brightest, luma);
+            if (luma <= RANGE_FULL_BLACK_MAXIMUM || luma >= RANGE_FULL_WHITE_MINIMUM)
+            {
+                ++outside_count;
+            }
+        }
+    }
+    const int sample_count = RANGE_GRID_COLUMNS * RANGE_GRID_ROWS;
+    ++detector->sampled_frame_count;
+    detector->darkest_luma = SDL_min(detector->darkest_luma, darkest);
+    detector->brightest_luma = SDL_max(detector->brightest_luma, brightest);
+    if (brightest - darkest < RANGE_FLAT_FRAME_SPREAD)
+    {
+        ++detector->flat_frame_count;
+        return false;
+    }
+    detector->peak_outside_permille = SDL_max(detector->peak_outside_permille, outside_count * 1000 / sample_count);
+    if (outside_count > 0)
+    {
+        ++detector->outside_frame_count;
+    }
+    if (outside_count * 1000 < sample_count * RANGE_EVIDENCE_SAMPLE_PERMILLE)
+    {
+        return false;
+    }
+    ++detector->evidence_frame_count;
+    if (detector->evidence_frame_count < RANGE_EVIDENCE_FRAMES_NEEDED)
+    {
+        return false;
+    }
+    detector->is_finished = true;
+    detector->found_full_range = true;
+    capture_range_detector_log_verdict(detector, "found full range");
+    return true;
+}
+
 // MJPEG decode
 
 #if CAPTURE_VIEWER_HAS_FFMPEG

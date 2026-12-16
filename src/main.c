@@ -83,22 +83,35 @@ typedef struct App
     ColorRange last_reported_range;
     ColorMatrix last_reported_matrix;
     int last_frame_height;
+    ColorRange quirk_range;   // For the open device and format. UNKNOWN = no entry sets it.
+    ColorMatrix quirk_matrix;
+    SDL_CameraID range_switch_undone_id;          // Device whose automatic switch was undone this session.
+    DeviceQuirks quirks;
+    CaptureRangeDetector range_detector;          // Reset each time a mode opens.
+    Uint64 range_switch_hint_until_ns;            // Hidden-overlay hint shows until then.
     FrameStatistics statistics;
     AutoModeProbe auto_probe;
     // Corner notice after every mode open: resolution, frame rate and format.
     char mode_notice[112];
     Uint64 mode_notice_until_ns; // 0 = not shown.
+    bool range_switched_by_detection;             // Range override is Full because detection set it.
+    bool range_switch_hint_logged;
     bool window_needs_redraw;
     bool camera_catalog_dirty;
     bool audio_catalog_dirty;
     bool imgui_ready;
     bool running;
+    // Corner notice for screenshot results (issue #14).
+    char screenshot_notice[COMMAND_LINE_PATH_CAPACITY + 64];
+    Uint64 screenshot_notice_until_ns; // 0 = not shown.
 
     // Command line test run.
     const CommandLineOptions* options;
     bool command_line_applied;
     bool is_test_run;
     bool screenshot_done;
+    bool window_screenshot_requested;
+    bool window_screenshot_done;
     Uint64 started_ns;
     Uint64 capture_opened_ns;
     int exit_code;
@@ -271,9 +284,13 @@ static void app_select_default_devices(App* app)
 
 static void app_resolve_color(const App* app, ColorRange* out_range, ColorMatrix* out_matrix)
 {
-    // ADR 0008 order: user override, then reported value, then limited range and BT.709 for HD, BT.601 for SD.
-    // Ceiling: no quirks file yet. Upgrade: per-device quirks entries between override and reported value.
+    // ADR 0008 order: user override, then quirks entry, then reported value, then limited range and
+    // BT.709 for HD, BT.601 for SD.
     ColorRange range = app->settings.range_override;
+    if (range == COLOR_RANGE_UNKNOWN)
+    {
+        range = app->quirk_range;
+    }
     if (range == COLOR_RANGE_UNKNOWN)
     {
         range = app->last_reported_range;
@@ -283,6 +300,10 @@ static void app_resolve_color(const App* app, ColorRange* out_range, ColorMatrix
         range = COLOR_RANGE_LIMITED;
     }
     ColorMatrix matrix = app->settings.matrix_override;
+    if (matrix == COLOR_MATRIX_UNKNOWN)
+    {
+        matrix = app->quirk_matrix;
+    }
     if (matrix == COLOR_MATRIX_UNKNOWN)
     {
         matrix = app->last_reported_matrix;
@@ -295,12 +316,88 @@ static void app_resolve_color(const App* app, ColorRange* out_range, ColorMatrix
     *out_matrix = matrix;
 }
 
+// How long the hidden-overlay hint stays up after an automatic switch.
+#define RANGE_SWITCH_HINT_NS (10 * SDL_NS_PER_SECOND)
+
+// Automatic range detection (ADR 0008). Runs only while Range is Auto and resolves to limited. When it
+// finds full range values it sets the Range override to Full, which the profile keeps, so detection
+// stops for that device. Undo returns Range to Auto and stops detection for the device this session.
+static void app_detect_range(App* app, const CaptureFrame* frame)
+{
+    CaptureRangeDetector* detector = &app->range_detector;
+    if (detector->is_finished)
+    {
+        return;
+    }
+    ColorRange range;
+    ColorMatrix matrix;
+    app_resolve_color(app, &range, &matrix);
+    const char* skip_reason = NULL;
+    if (app->settings.range_override != COLOR_RANGE_UNKNOWN)
+    {
+        skip_reason = "Range is set by hand";
+    }
+    else if (app->settings.camera_id == app->range_switch_undone_id)
+    {
+        skip_reason = "the automatic switch was undone for this device";
+    }
+    else if (range != COLOR_RANGE_LIMITED)
+    {
+        skip_reason = app->quirk_range != COLOR_RANGE_UNKNOWN ? "the quirks file sets the range"
+                                                              : "the device reports full range";
+    }
+    if (skip_reason != NULL)
+    {
+        detector->is_finished = true;
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Range detection skipped for %s: %s", app->active_mode, skip_reason);
+        return;
+    }
+    if (detector->first_frame_ns == 0)
+    {
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Range detection started for %s: range resolves to limited, sampling for %d s",
+                 app->active_mode, (int)(CAPTURE_RANGE_DETECTION_NS / SDL_NS_PER_SECOND));
+    }
+    const Uint64 now_ns = SDL_GetTicksNS();
+    if (capture_range_detector_add_frame(detector, frame, now_ns))
+    {
+        // Goes through settings_apply_changes like an overlay edit, so the profile records it.
+        app->settings.range_override = COLOR_RANGE_FULL;
+        app->range_switched_by_detection = true;
+        app->range_switch_hint_until_ns = now_ns + RANGE_SWITCH_HINT_NS;
+        app->range_switch_hint_logged = false;
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Range detection switched %s to full range", app->active_mode);
+    }
+}
+
+static void app_load_quirks(App* app)
+{
+    const char* folder = SDL_GetBasePath();
+    if (folder == NULL)
+    {
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "No executable folder (%s), quirks file not read", SDL_GetError());
+        return;
+    }
+    char path[SETTINGS_PATH_CAPACITY];
+    SDL_snprintf(path, sizeof(path), "%s%s", folder, DEVICE_QUIRKS_FILE_NAME);
+    device_quirks_load(&app->quirks, path);
+}
+
 // Settings diff (ADR 0005). Every side effect of a settings change happens here.
 
 static void settings_apply_changes(App* app)
 {
     Settings* settings = &app->settings;
     const Settings* previous = &app->settings_previous;
+
+    // Before the profile diff, so the profile records Range going back to Auto.
+    if (settings->range_switch_undone)
+    {
+        settings->range_switch_undone = false;
+        settings->range_override = COLOR_RANGE_UNKNOWN;
+        app->range_switched_by_detection = false;
+        app->range_switch_undone_id = settings->camera_id;
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Automatic switch to full range undone, detection off for this device this session");
+    }
 
     // Profiles first: a device switch or profile pick fills the per-device fields that the rest reads.
     if (app->store.path[0] != '\0')
@@ -402,6 +499,15 @@ static void settings_apply_changes(App* app)
 
     if (settings->range_override != previous->range_override || settings->matrix_override != previous->matrix_override)
     {
+        // Any other change to Range, or a device switch that loads a profile, ends the Undo offer.
+        if (settings->range_override != COLOR_RANGE_FULL || previous->range_override != COLOR_RANGE_UNKNOWN ||
+            settings->camera_id != previous->camera_id)
+        {
+            app->range_switched_by_detection = false;
+        }
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Color override: range %s, matrix %s%s", settings_range_token(settings->range_override),
+                 settings_matrix_token(settings->matrix_override),
+                 app->range_switched_by_detection ? " (set by range detection)" : "");
         app->window_needs_redraw = true;
     }
 
@@ -477,7 +583,7 @@ static void app_probe_auto_mode(App* app, const CaptureFrame* frame)
 }
 
 // Shown on every open: startup, a manual pick, an Auto demotion or a reopen. --screenshot renders the
-// video alone, so the notice never appears in saved images.
+// video alone, so it never appears there. F12 and --screenshot-window capture it like the overlay.
 static void app_show_mode_notice(App* app)
 {
     SDL_snprintf(app->mode_notice, sizeof(app->mode_notice), "%s%s", app->active_mode,
@@ -485,6 +591,24 @@ static void app_show_mode_notice(App* app)
     app->mode_notice_until_ns = SDL_GetTicksNS() + MODE_NOTICE_NS;
     app->window_needs_redraw = true;
     LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Mode notice shown: %s", app->mode_notice);
+}
+
+static void app_on_mode_opened(App* app)
+{
+    const CameraEntry* camera = device_catalog_find_camera(&app->catalog, app->settings.camera_id);
+    app->quirk_range = COLOR_RANGE_UNKNOWN;
+    app->quirk_matrix = COLOR_MATRIX_UNKNOWN;
+    if (camera != NULL)
+    {
+        device_quirks_find_color(&app->quirks, camera->name, app->requested_spec.format, &app->quirk_range,
+                                 &app->quirk_matrix);
+    }
+    if (app->quirk_range != COLOR_RANGE_UNKNOWN || app->quirk_matrix != COLOR_MATRIX_UNKNOWN)
+    {
+        LOG_INFO(LOG_CHANNEL_DEVICE, "Quirks for %s: range %s, matrix %s", app->active_mode,
+                 settings_range_token(app->quirk_range), settings_matrix_token(app->quirk_matrix));
+    }
+    capture_range_detector_reset(&app->range_detector);
 }
 
 static void app_handle_capture_event(App* app, Sint32 code)
@@ -501,6 +625,7 @@ static void app_handle_capture_event(App* app, Sint32 code)
         app->capture_opened_ns = SDL_GetTicksNS();
         app_start_auto_probe(app);
         app_show_mode_notice(app);
+        app_on_mode_opened(app);
         break;
     case CAPTURE_EVENT_OPEN_FAILED:
         app->capture_state = "Open failed, see log";
@@ -527,6 +652,85 @@ static void app_handle_capture_event(App* app, Sint32 code)
     }
 }
 
+// Screenshots (issue #14)
+
+#define SCREENSHOT_NOTICE_NS (4 * SDL_NS_PER_SECOND)
+
+static void app_show_screenshot_notice(App* app, const char* text)
+{
+    SDL_strlcpy(app->screenshot_notice, text, sizeof(app->screenshot_notice));
+    app->screenshot_notice_until_ns = SDL_GetTicksNS() + SCREENSHOT_NOTICE_NS;
+    app->window_needs_redraw = true;
+}
+
+static void app_request_hotkey_screenshot(App* app)
+{
+    char folder[SCREENSHOT_FOLDER_CAPACITY];
+    if (app->settings.screenshot_folder[0] != '\0')
+    {
+        SDL_strlcpy(folder, app->settings.screenshot_folder, sizeof(folder));
+    }
+    else if (!settings_default_screenshot_folder(folder, sizeof(folder)))
+    {
+        LOG_ERROR(LOG_CHANNEL_DIAGNOSTICS, "Screenshot: no default folder, set one in the overlay");
+        app_show_screenshot_notice(app, "Screenshot failed: no folder, set one in the overlay");
+        return;
+    }
+    // Creates missing parents too, and succeeds when the folder exists.
+    if (!SDL_CreateDirectory(folder))
+    {
+        LOG_ERROR(LOG_CHANNEL_DIAGNOSTICS, "Screenshot: creating folder %s failed: %s", folder, SDL_GetError());
+        app_show_screenshot_notice(app, "Screenshot failed: cannot create the folder, see log");
+        return;
+    }
+    SDL_Time now = 0;
+    SDL_DateTime local_time;
+    char path[SCREENSHOT_FOLDER_CAPACITY + 64];
+    if (!SDL_GetCurrentTime(&now) || !SDL_TimeToDateTime(now, &local_time, true) ||
+        !settings_screenshot_file_path(folder, &local_time, path, sizeof(path)))
+    {
+        LOG_ERROR(LOG_CHANNEL_DIAGNOSTICS, "Screenshot: building the file name failed: %s", SDL_GetError());
+        app_show_screenshot_notice(app, "Screenshot failed, see log");
+        return;
+    }
+    if (render_request_window_screenshot(&app->render, path))
+    {
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Screenshot requested: %s", path);
+        app->window_needs_redraw = true;
+    }
+}
+
+// Reports a finished window screenshot, from F12 or --screenshot-window.
+static void app_poll_window_screenshot(App* app)
+{
+    char path[COMMAND_LINE_PATH_CAPACITY + SCREENSHOT_FOLDER_CAPACITY];
+    const RenderScreenshotStatus status = render_poll_window_screenshot(&app->render, path, sizeof(path));
+    if (status != RENDER_SCREENSHOT_SAVED && status != RENDER_SCREENSHOT_FAILED)
+    {
+        return;
+    }
+    char notice[sizeof(app->screenshot_notice)];
+    if (status == RENDER_SCREENSHOT_SAVED)
+    {
+        SDL_snprintf(notice, sizeof(notice), "Saved %s", path);
+    }
+    else
+    {
+        SDL_snprintf(notice, sizeof(notice), "Screenshot failed, see log (%s)", path);
+    }
+    app_show_screenshot_notice(app, notice);
+    if (app->window_screenshot_requested && !app->window_screenshot_done &&
+        SDL_strcmp(path, app->options->window_screenshot_path) == 0)
+    {
+        app->window_screenshot_done = true;
+        if (status == RENDER_SCREENSHOT_FAILED)
+        {
+            app->exit_code = 4;
+            app->running = false;
+        }
+    }
+}
+
 static void app_handle_key(App* app, const SDL_KeyboardEvent* key)
 {
     if (key->repeat)
@@ -540,6 +744,10 @@ static void app_handle_key(App* app, const SDL_KeyboardEvent* key)
     else if (key->key == SDLK_F11 || (key->key == SDLK_RETURN && (key->mod & SDL_KMOD_ALT) != 0))
     {
         app->settings.fullscreen = !app->settings.fullscreen;
+    }
+    else if (key->key == SDLK_F12)
+    {
+        app_request_hotkey_screenshot(app);
     }
 }
 
@@ -748,7 +956,16 @@ static bool app_draw(App* app)
 
     const RenderOverlay overlay = {app_overlay_prepare, app_overlay_draw};
     const bool draw_mode_notice = app->mode_notice_until_ns != 0 && SDL_GetTicksNS() < app->mode_notice_until_ns;
-    const bool draw_overlay = app->settings.overlay_visible || draw_mode_notice;
+    // Kept out of scripted screenshots so they show only the picture.
+    const bool draw_range_hint = !app->settings.overlay_visible && app->range_switched_by_detection &&
+                                 SDL_GetTicksNS() < app->range_switch_hint_until_ns && app->options->screenshot_path[0] == '\0';
+    if (draw_range_hint && !app->range_switch_hint_logged)
+    {
+        app->range_switch_hint_logged = true;
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Range switch hint shown while the overlay is hidden");
+    }
+    const bool draw_screenshot_notice = app->screenshot_notice_until_ns != 0;
+    const bool draw_overlay = app->settings.overlay_visible || draw_range_hint || draw_screenshot_notice || draw_mode_notice;
     if (draw_overlay)
     {
         ui_backend_new_frame();
@@ -778,11 +995,20 @@ static bool app_draw(App* app)
         status.audio_state = audio_is_open(&app->audio) ? "Playing" : "Off (no input selected or open failed)";
         status.effective_range = range;
         status.effective_matrix = matrix;
+        status.range_switched_by_detection = app->range_switched_by_detection;
         settings_draw_overlay(&app->settings, &app->catalog, app->store.path[0] != '\0' ? &app->store : NULL, &status);
+    }
+    if (draw_range_hint)
+    {
+        settings_draw_range_hint();
     }
     if (draw_mode_notice)
     {
-        settings_draw_mode_notice(app->mode_notice);
+        settings_draw_corner_notice("Mode notice", app->mode_notice, false);
+    }
+    if (draw_screenshot_notice)
+    {
+        settings_draw_corner_notice("Screenshot notice", app->screenshot_notice, true);
     }
     if (draw_overlay)
     {
@@ -840,6 +1066,7 @@ static void app_shutdown(App* app)
         settings_store_save(&app->store, &app->settings);
     }
     settings_store_free(&app->store);
+    device_quirks_free(&app->quirks);
     audio_close(&app->audio);
     capture_stop(&app->capture);
     // After audio_close and capture_stop, so neither thread still uses its audio stream.
@@ -897,6 +1124,7 @@ static bool app_init(App* app)
         goto failed;
     }
 
+    app_load_quirks(app);
     settings_set_defaults(&app->settings);
     if (!app->persistence_enabled)
     {
@@ -1057,13 +1285,25 @@ static void app_advance_test_run(App* app, const CaptureFrame* presented_frame)
             app->running = false;
             return;
         }
-        if (options->run_seconds <= options->screenshot_after_seconds)
-        {
-            app->running = false;
-            return;
-        }
     }
-    if (options->run_seconds > 0.0f && seconds_since_open >= (double)options->run_seconds)
+    if (options->window_screenshot_path[0] != '\0' && !app->window_screenshot_requested &&
+        seconds_since_open >= (double)options->screenshot_after_seconds)
+    {
+        // Refused only while an F12 screenshot is in progress. The next iteration asks again.
+        app->window_screenshot_requested = render_request_window_screenshot(&app->render, options->window_screenshot_path);
+        app->window_needs_redraw = true;
+    }
+
+    const bool wants_screenshot = options->screenshot_path[0] != '\0' || options->window_screenshot_path[0] != '\0';
+    const bool screenshots_finished = (options->screenshot_path[0] == '\0' || app->screenshot_done) &&
+                                      (options->window_screenshot_path[0] == '\0' || app->window_screenshot_done);
+    if (wants_screenshot && screenshots_finished && options->run_seconds <= options->screenshot_after_seconds)
+    {
+        app->running = false;
+        return;
+    }
+    // A run that ends before its window screenshot is saved waits for it.
+    if (options->run_seconds > 0.0f && seconds_since_open >= (double)options->run_seconds && screenshots_finished)
     {
         app->running = false;
     }
@@ -1158,6 +1398,11 @@ static void app_run(App* app)
         {
             timeout_ms = 1;
         }
+        else if (app->render.window_screenshot != NULL)
+        {
+            // Polls the screenshot's download fence and save thread.
+            timeout_ms = 5;
+        }
         else if (app->settings.overlay_visible && !is_minimized)
         {
             timeout_ms = 16;
@@ -1185,14 +1430,28 @@ static void app_run(App* app)
             app->last_reported_range = latest_frame->reported_range;
             app->last_reported_matrix = latest_frame->reported_matrix;
             app->last_frame_height = latest_frame->height;
+            app_detect_range(app, latest_frame);
+        }
+        if (app->options->undo_range_switch && app->range_switched_by_detection &&
+            SDL_GetTicksNS() + RANGE_SWITCH_HINT_NS >= app->range_switch_hint_until_ns + SDL_NS_PER_SECOND)
+        {
+            // Same path as the overlay's Undo button.
+            app->settings.range_switch_undone = true;
         }
 
         settings_apply_changes(app);
         settings_store_save_if_due(&app->store, &app->settings, SDL_GetTicksNS());
+        app_poll_window_screenshot(app);
         if (app->mode_notice_until_ns != 0 && SDL_GetTicksNS() >= app->mode_notice_until_ns)
         {
             // One more draw takes the notice off, even when no frames arrive.
             app->mode_notice_until_ns = 0;
+            app->window_needs_redraw = true;
+        }
+        if (app->screenshot_notice_until_ns != 0 && SDL_GetTicksNS() >= app->screenshot_notice_until_ns)
+        {
+            // One more draw takes the notice off, even when no frames arrive.
+            app->screenshot_notice_until_ns = 0;
             app->window_needs_redraw = true;
         }
 
@@ -1253,7 +1512,8 @@ int main(int argc, char* argv[])
     // Ceiling: any option turns persistence off, including future ones that should not. Upgrade: a list of
     // options that preset Settings, checked here.
     app.persistence_enabled = argc <= 1;
-    app.is_test_run = options.run_seconds > 0.0f || options.screenshot_path[0] != '\0';
+    app.is_test_run =
+        options.run_seconds > 0.0f || options.screenshot_path[0] != '\0' || options.window_screenshot_path[0] != '\0';
     if (options.replay_path[0] != '\0')
     {
         if (!capture_replay_source_load(options.replay_path, options.replay_end, &app.replay_source))

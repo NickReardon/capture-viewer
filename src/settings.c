@@ -23,6 +23,44 @@ void settings_set_defaults(Settings* settings)
     settings->active_profile_index = -1;
 }
 
+bool settings_default_screenshot_folder(char* out_folder, size_t out_folder_size)
+{
+    // Resolved once: the overlay asks every frame and SDL_GetPrefPath creates its folder on each call.
+    static char default_folder[SCREENSHOT_FOLDER_CAPACITY];
+    static bool is_resolved = false;
+    if (!is_resolved)
+    {
+        is_resolved = true;
+        const char* pictures = SDL_GetUserFolder(SDL_FOLDER_PICTURES);
+        char* preferences = pictures == NULL ? SDL_GetPrefPath(NULL, "capture-viewer") : NULL;
+        // SDL ends both folders with a separator.
+        const int length = pictures != NULL      ? SDL_snprintf(default_folder, sizeof(default_folder), "%sCapture Viewer", pictures)
+                           : preferences != NULL ? SDL_snprintf(default_folder, sizeof(default_folder), "%sscreenshots", preferences)
+                                                 : -1;
+        SDL_free(preferences);
+        if (length <= 0 || (size_t)length >= sizeof(default_folder))
+        {
+            default_folder[0] = '\0';
+        }
+    }
+    return SDL_strlcpy(out_folder, default_folder, out_folder_size) < out_folder_size && default_folder[0] != '\0';
+}
+
+bool settings_screenshot_file_path(const char* folder, const SDL_DateTime* time, char* out_path, size_t out_path_size)
+{
+    const size_t folder_length = SDL_strlen(folder);
+    const bool has_separator = folder_length > 0 && (folder[folder_length - 1] == '/' || folder[folder_length - 1] == '\\');
+#ifdef SDL_PLATFORM_WINDOWS
+    const char* separator = has_separator ? "" : "\\";
+#else
+    const char* separator = has_separator ? "" : "/";
+#endif
+    const int length = SDL_snprintf(out_path, out_path_size, "%s%scapture-viewer_%04d-%02d-%02d_%02d-%02d-%02d-%03d.png",
+                                    folder, separator, time->year, time->month, time->day, time->hour, time->minute,
+                                    time->second, time->nanosecond / 1000000);
+    return length > 0 && (size_t)length < out_path_size;
+}
+
 // Device catalog
 
 static void device_catalog_free_cameras(DeviceCatalog* catalog)
@@ -437,9 +475,12 @@ const char* const command_line_usage =
     "  --matrix auto|601|709|2020   Color matrix override\n"
     "  --audio-delay <ms>           Audio delay, 0-500\n"
     "  --no-overlay                 Start with the overlay hidden\n"
+    "  --undo-range-switch          Test: undo an automatic switch to full range 1 s after it happens\n"
     "  --run-seconds <s>            Run for <s> seconds after the mode opens, print a summary line, exit\n"
     "  --screenshot <file.png>      Save one frame at source resolution, then exit unless --run-seconds is longer\n"
-    "  --screenshot-after <s>       Seconds after the mode opens before the screenshot (default 3)\n"
+    "  --screenshot-window <file.png> Save what the window shows, video and overlay, at window size, then exit\n"
+    "                               unless --run-seconds is longer\n"
+    "  --screenshot-after <s>       Seconds after the mode opens before either screenshot (default 3)\n"
     "  --dump-yuv <prefix>          With --screenshot, also write the raw luma and CbCr planes\n"
     "  --help                       Show this text\n"
     "Exit codes: 0 ok, 1 startup failure, 2 bad arguments or no matching device or mode,\n"
@@ -588,7 +629,7 @@ static bool settings_option_takes_value(const char* argument)
 {
     static const char* const options_with_values[] = {
         "--device", "--mode", "--range", "--matrix", "--audio-delay", "--run-seconds",
-        "--screenshot", "--screenshot-after", "--dump-yuv", "--input-frame", "--replay", "--replay-end",
+        "--screenshot", "--screenshot-window", "--screenshot-after", "--dump-yuv", "--input-frame", "--replay", "--replay-end",
     };
     for (size_t option_index = 0; option_index < SDL_arraysize(options_with_values); ++option_index)
     {
@@ -631,6 +672,10 @@ bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_
         else if (SDL_strcmp(argument, "--no-overlay") == 0)
         {
             out_options->hide_overlay = true;
+        }
+        else if (SDL_strcmp(argument, "--undo-range-switch") == 0)
+        {
+            out_options->undo_range_switch = true;
         }
         else if (SDL_strcmp(argument, "--device") == 0)
         {
@@ -689,6 +734,11 @@ bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_
         {
             is_valid = SDL_strlcpy(out_options->screenshot_path, value, sizeof(out_options->screenshot_path)) <
                        sizeof(out_options->screenshot_path);
+        }
+        else if (SDL_strcmp(argument, "--screenshot-window") == 0)
+        {
+            is_valid = SDL_strlcpy(out_options->window_screenshot_path, value, sizeof(out_options->window_screenshot_path)) <
+                       sizeof(out_options->window_screenshot_path);
         }
         else if (SDL_strcmp(argument, "--screenshot-after") == 0)
         {
@@ -1081,7 +1131,8 @@ void settings_store_apply_changes(SettingsStore* store, Settings* settings, cons
         settings_store_record_device_names(store, settings, previous, catalog, camera, now_ns);
     }
     if (settings->audio_input_follows_camera != previous->audio_input_follows_camera ||
-        settings->overlay_visible != previous->overlay_visible)
+        settings->overlay_visible != previous->overlay_visible ||
+        SDL_strcmp(settings->screenshot_folder, previous->screenshot_folder) != 0)
     {
         settings_store_mark_dirty(store, now_ns);
     }
@@ -1308,6 +1359,7 @@ static char* settings_store_to_json(const SettingsStore* store, const Settings* 
         cJSON_AddStringToObject(root, "audio_input", store->audio_input_name) != NULL &&
         cJSON_AddStringToObject(root, "audio_output", store->audio_output_name) != NULL &&
         cJSON_AddBoolToObject(root, "overlay_visible", settings->overlay_visible) != NULL &&
+        cJSON_AddStringToObject(root, "screenshot_folder", settings->screenshot_folder) != NULL &&
         cJSON_AddNumberToObject(root, "profile_use_counter", (double)store->use_counter) != NULL;
     cJSON* profiles = built ? cJSON_AddArrayToObject(root, "profiles") : NULL;
     if (profiles == NULL)
@@ -1523,6 +1575,7 @@ static bool settings_store_from_json(SettingsStore* store, Settings* settings, c
     settings_json_read_string(root, "audio_input", store->audio_input_name, sizeof(store->audio_input_name));
     settings_json_read_string(root, "audio_output", store->audio_output_name, sizeof(store->audio_output_name));
     settings_json_read_bool(root, "overlay_visible", &settings->overlay_visible);
+    settings_json_read_string(root, "screenshot_folder", settings->screenshot_folder, sizeof(settings->screenshot_folder));
     double counter = 0.0;
     if (settings_json_read_number(root, "profile_use_counter", 0.0, 9007199254740992.0, &counter))
     {
@@ -1681,6 +1734,135 @@ void settings_store_save_if_due(SettingsStore* store, const Settings* settings, 
     if (store->path[0] != '\0' && store->is_dirty && now_ns - store->last_change_ns >= SETTINGS_SAVE_DELAY_NS)
     {
         settings_store_save(store, settings);
+    }
+}
+
+// Device quirks
+
+static bool device_quirks_read_entry(const cJSON* object, int entry_index, DeviceQuirk* out_quirk)
+{
+    SDL_zerop(out_quirk);
+    const cJSON* device = cJSON_GetObjectItemCaseSensitive(object, "device");
+    const cJSON* format = cJSON_GetObjectItemCaseSensitive(object, "format");
+    const cJSON* range = cJSON_GetObjectItemCaseSensitive(object, "range");
+    const cJSON* matrix = cJSON_GetObjectItemCaseSensitive(object, "matrix");
+    if (!cJSON_IsObject(object) || !cJSON_IsString(device) || device->valuestring[0] == '\0')
+    {
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "Quirks entry %d has no device name, ignored", entry_index);
+        return false;
+    }
+    SDL_strlcpy(out_quirk->device_name, device->valuestring, sizeof(out_quirk->device_name));
+    // "auto" is not a quirk, so only limited, full and a named matrix count as set.
+    const bool format_valid = format == NULL || (cJSON_IsString(format) && settings_parse_format(format->valuestring, &out_quirk->format));
+    const bool range_valid = range == NULL || (cJSON_IsString(range) && settings_parse_range_token(range->valuestring, &out_quirk->range) &&
+                                               out_quirk->range != COLOR_RANGE_UNKNOWN);
+    const bool matrix_valid = matrix == NULL || (cJSON_IsString(matrix) && settings_parse_matrix_token(matrix->valuestring, &out_quirk->matrix) &&
+                                                 out_quirk->matrix != COLOR_MATRIX_UNKNOWN);
+    if (!format_valid || !range_valid || !matrix_valid)
+    {
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "Quirks entry %d ('%s') has an unknown format, range or matrix, ignored", entry_index,
+                    out_quirk->device_name);
+        return false;
+    }
+    if (out_quirk->range == COLOR_RANGE_UNKNOWN && out_quirk->matrix == COLOR_MATRIX_UNKNOWN)
+    {
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "Quirks entry %d ('%s') sets nothing, ignored", entry_index, out_quirk->device_name);
+        return false;
+    }
+    return true;
+}
+
+bool device_quirks_parse(DeviceQuirks* quirks, const char* text, size_t length)
+{
+    bool parsed = false;
+    SDL_zerop(quirks);
+    cJSON* root = cJSON_ParseWithLength(text, length);
+    if (root == NULL || !cJSON_IsObject(root))
+    {
+        goto cleanup;
+    }
+    parsed = true;
+    const cJSON* devices = cJSON_GetObjectItemCaseSensitive(root, "devices");
+    if (!cJSON_IsArray(devices))
+    {
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "Quirks file has no 'devices' array");
+        goto cleanup;
+    }
+    const int entry_count = cJSON_GetArraySize(devices);
+    if (entry_count == 0)
+    {
+        goto cleanup;
+    }
+    quirks->entries = (DeviceQuirk*)SDL_calloc((size_t)entry_count, sizeof(DeviceQuirk));
+    if (quirks->entries == NULL)
+    {
+        LOG_ERROR(LOG_CHANNEL_DEVICE, "Out of memory for %d quirks entries", entry_count);
+        goto cleanup;
+    }
+    int entry_index = 0;
+    const cJSON* entry = NULL;
+    cJSON_ArrayForEach(entry, devices)
+    {
+        if (device_quirks_read_entry(entry, entry_index, &quirks->entries[quirks->count]))
+        {
+            ++quirks->count;
+        }
+        ++entry_index;
+    }
+
+cleanup:
+    cJSON_Delete(root);
+    return parsed;
+}
+
+bool device_quirks_load(DeviceQuirks* quirks, const char* path)
+{
+    SDL_zerop(quirks);
+    size_t length = 0;
+    char* text = (char*)SDL_LoadFile(path, &length);
+    if (text == NULL)
+    {
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "No quirks file at %s (%s), using reported device values", path, SDL_GetError());
+        return false;
+    }
+    const bool parsed = device_quirks_parse(quirks, text, length);
+    SDL_free(text);
+    if (!parsed)
+    {
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "Quirks file %s is not a JSON object, ignored", path);
+        return false;
+    }
+    LOG_INFO(LOG_CHANNEL_DEVICE, "Loaded %d quirks entries from %s", quirks->count, path);
+    return true;
+}
+
+void device_quirks_free(DeviceQuirks* quirks)
+{
+    SDL_free(quirks->entries);
+    SDL_zerop(quirks);
+}
+
+void device_quirks_find_color(const DeviceQuirks* quirks, const char* device_name, SDL_PixelFormat format,
+                              ColorRange* out_range, ColorMatrix* out_matrix)
+{
+    *out_range = COLOR_RANGE_UNKNOWN;
+    *out_matrix = COLOR_MATRIX_UNKNOWN;
+    for (int entry_index = 0; entry_index < quirks->count; ++entry_index)
+    {
+        const DeviceQuirk* quirk = &quirks->entries[entry_index];
+        if (!device_name_contains(device_name, quirk->device_name) ||
+            (quirk->format != SDL_PIXELFORMAT_UNKNOWN && quirk->format != format))
+        {
+            continue;
+        }
+        if (*out_range == COLOR_RANGE_UNKNOWN)
+        {
+            *out_range = quirk->range;
+        }
+        if (*out_matrix == COLOR_MATRIX_UNKNOWN)
+        {
+            *out_matrix = quirk->matrix;
+        }
     }
 }
 
@@ -2081,6 +2263,17 @@ static void overlay_draw_color_controls(Settings* settings)
     }
 }
 
+static void overlay_draw_range_switch_notice(Settings* settings)
+{
+    const ImVec4_c notice_color = {0.45f, 0.8f, 1.0f, 1.0f};
+    igTextColored(notice_color, "Switched to full range: this device's levels go outside 16-235.");
+    igSameLine(0.0f, -1.0f);
+    if (igSmallButton("Undo"))
+    {
+        settings->range_switch_undone = true;
+    }
+}
+
 static void overlay_draw_status(const OverlayStatus* status)
 {
     igText("Capture: %s", status->capture_state);
@@ -2105,18 +2298,30 @@ static void overlay_draw_status(const OverlayStatus* status)
     igText("Audio: %s", status->audio_state);
 }
 
-void settings_draw_mode_notice(const char* text)
+static void overlay_draw_screenshot_controls(Settings* settings)
 {
-    // Top right, so it never covers the settings overlay at the top left.
+    char default_folder[SCREENSHOT_FOLDER_CAPACITY];
+    if (!settings_default_screenshot_folder(default_folder, sizeof(default_folder)))
+    {
+        default_folder[0] = '\0';
+    }
+    igInputTextWithHint("Folder", default_folder, settings->screenshot_folder, sizeof(settings->screenshot_folder), 0, NULL,
+                        NULL);
+    igTextDisabled("F12 saves what the window shows, this overlay included. Empty uses the default folder.");
+}
+
+void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom)
+{
+    // Right side, so a notice never covers the settings overlay or the range hint at the top left.
     const ImGuiIO* io = igGetIO_Nil();
-    const ImVec2_c position = {io->DisplaySize.x - 12.0f, 12.0f};
-    const ImVec2_c pivot = {1.0f, 0.0f};
+    const ImVec2_c position = {io->DisplaySize.x - 12.0f, at_bottom ? io->DisplaySize.y - 12.0f : 12.0f};
+    const ImVec2_c pivot = {1.0f, at_bottom ? 1.0f : 0.0f};
     igSetNextWindowPos(position, ImGuiCond_Always, pivot);
     igSetNextWindowBgAlpha(0.75f);
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                                    ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing |
                                    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav;
-    if (igBegin("Mode notice", NULL, flags))
+    if (igBegin(window_id, NULL, flags))
     {
         igTextUnformatted(text, NULL);
     }
@@ -2137,12 +2342,33 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
         igSeparatorText("Audio");
         overlay_draw_audio_controls(settings, catalog);
         igSeparatorText("Color");
+        if (status->range_switched_by_detection)
+        {
+            overlay_draw_range_switch_notice(settings);
+        }
         overlay_draw_color_controls(settings);
+        igSeparatorText("Screenshots");
+        overlay_draw_screenshot_controls(settings);
         igSeparatorText("Status");
         overlay_draw_status(status);
         igSeparator();
-        igTextDisabled("F1 hide this overlay   F11 or Alt+Enter fullscreen");
+        igTextDisabled("F1 hide this overlay   F11 or Alt+Enter fullscreen   F12 screenshot");
         igPopItemWidth();
+    }
+    igEnd();
+}
+
+void settings_draw_range_hint(void)
+{
+    const ImVec2_c position = {12.0f, 12.0f};
+    igSetNextWindowPos(position, ImGuiCond_Always, overlay_zero_size);
+    igSetNextWindowBgAlpha(0.75f);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                   ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing |
+                                   ImGuiWindowFlags_NoSavedSettings;
+    if (igBegin("Range hint", NULL, flags))
+    {
+        igText("Switched to full range. Press F1, then Undo, to go back.");
     }
     igEnd();
 }

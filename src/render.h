@@ -9,6 +9,7 @@
 #include <SDL3/SDL_video.h>
 
 #include <stdbool.h>
+#include <stddef.h>
 
 typedef struct RenderColorConversion
 {
@@ -16,6 +17,9 @@ typedef struct RenderColorConversion
     float green_row[4];
     float blue_row[4];
 } RenderColorConversion;
+
+// One full-window screenshot in progress. Defined in render.c.
+typedef struct RenderWindowScreenshot RenderWindowScreenshot;
 
 typedef struct RenderContext
 {
@@ -33,6 +37,14 @@ typedef struct RenderContext
     int chroma_texture_height;
     SDL_GPUPresentMode present_mode;
     bool has_video;
+    // Full-window screenshot (issue #14). Created on the first request, grown with the window, kept
+    // until shutdown.
+    SDL_GPUTexture* window_capture_texture;
+    Uint32 window_capture_texture_width;
+    Uint32 window_capture_texture_height;
+    SDL_GPUTransferBuffer* window_capture_buffer;
+    Uint32 window_capture_buffer_size;
+    RenderWindowScreenshot* window_screenshot; // NULL = none in progress.
 } RenderContext;
 
 typedef enum RenderResult
@@ -63,6 +75,23 @@ void render_clear_video(RenderContext* context);
 // reads it back and saves it as PNG. Waits on the GPU, so it is for testing only and never runs in
 // the normal present path (ADR 0003).
 bool render_save_screenshot(RenderContext* context, const RenderColorConversion* color, const char* path);
+
+typedef enum RenderScreenshotStatus
+{
+    RENDER_SCREENSHOT_IDLE,
+    RENDER_SCREENSHOT_IN_PROGRESS,
+    RENDER_SCREENSHOT_SAVED,
+    RENDER_SCREENSHOT_FAILED
+} RenderScreenshotStatus;
+
+// Saves what the window shows, video and overlay, on the next presented frame. That frame draws
+// everything a second time into an offscreen texture and downloads it, because swapchain textures
+// cannot be read back. No step waits: render_poll_window_screenshot checks the download fence on
+// later frames and a worker thread writes the PNG (ADR 0003). Returns false while another is in progress.
+bool render_request_window_screenshot(RenderContext* context, const char* path);
+// Call once per loop iteration. Returns SAVED or FAILED exactly once per request, with its path in
+// out_path, IN_PROGRESS until then, and IDLE when nothing was requested.
+RenderScreenshotStatus render_poll_window_screenshot(RenderContext* context, char* out_path, size_t out_path_size);
 
 // Pure helpers, exposed for tests.
 SDL_FRect render_compute_fit_rect(int source_width, int source_height, int target_width, int target_height);

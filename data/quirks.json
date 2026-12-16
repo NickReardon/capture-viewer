@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "devices": [
+    {
+      "device": "ShadowCast",
+      "format": "YUY2",
+      "range": "full",
+      "source": "Genki ShadowCast (original), Windows, PR 18 testing: YUY2 modes are flagged limited range but luma spans 0-255. MJPEG modes report full range correctly."
+    }
+  ]
+}
