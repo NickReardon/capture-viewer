@@ -535,6 +535,14 @@ static void settings_apply_changes(App* app)
         app->window_needs_redraw = true; // app_update_cursor follows the change.
     }
 
+    if (settings->scaling.filter != previous->scaling.filter ||
+        settings->scaling.sharpness_stops != previous->scaling.sharpness_stops)
+    {
+        LOG_INFO(LOG_CHANNEL_RENDER, "Upscale filter: %s, sharpness %.2f stops", render_filter_name(settings->scaling.filter),
+                 (double)settings->scaling.sharpness_stops);
+        app->window_needs_redraw = true;
+    }
+
     if (settings->range_override != previous->range_override || settings->matrix_override != previous->matrix_override)
     {
         // Any other change to Range, or a device switch that loads a profile, ends the Undo offer.
@@ -1100,7 +1108,8 @@ static bool app_draw(App* app)
 
     RenderColorConversion color;
     render_compute_color_conversion(matrix, range, &color);
-    const RenderResult result = render_frame(&app->render, app->pending_frame, &color, draw_overlay ? &overlay : NULL);
+    const RenderResult result =
+        render_frame(&app->render, app->pending_frame, &color, &app->settings.scaling, draw_overlay ? &overlay : NULL);
     if (result == RENDER_RESULT_SWAPCHAIN_BUSY)
     {
         return true;
@@ -1302,6 +1311,10 @@ static void app_apply_command_line(App* app)
     if (options->hide_overlay)
     {
         settings->overlay_visible = false;
+    }
+    if (options->has_filter)
+    {
+        settings->scaling.filter = options->filter;
     }
 }
 

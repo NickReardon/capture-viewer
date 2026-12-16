@@ -5,6 +5,7 @@
 #pragma once
 
 #include "capture.h"
+#include "render.h"
 
 #include <SDL3/SDL_audio.h>
 #include <SDL3/SDL_camera.h>
@@ -38,6 +39,7 @@ typedef struct Settings
     bool overlay_visible;
     bool fullscreen;                    // F11 and Alt+Enter toggle this.
     bool exclusive_fullscreen;          // Kind used when fullscreen: false = borderless, true = exclusive.
+    RenderScaling scaling;              // Upscale filter and FSR 1 sharpness (ADR 0007). Global, not per profile.
     char screenshot_folder[SCREENSHOT_FOLDER_CAPACITY]; // Empty = settings_default_screenshot_folder.
     // Profiles (issue #11). manual_mode, the two overrides and audio_delay_ms above are the live copy
     // of the active profile's values.
@@ -272,6 +274,8 @@ typedef struct CommandLineOptions
     ColorRange range;   // UNKNOWN = automatic.
     ColorMatrix matrix; // UNKNOWN = automatic.
     int audio_delay_ms; // -1 = unset.
+    bool has_filter;
+    RenderFilter filter;
     bool hide_overlay;
     bool undo_range_switch; // Test: undo an automatic switch to full range 1 s after it happens.
     float run_seconds;  // 0 = until closed.
@@ -293,6 +297,9 @@ bool settings_parse_mode_request(const char* text, ModeRequest* out_request);
 int settings_match_mode_request(const CameraEntry* camera, const ModeRequest* request);
 const char* settings_range_token(ColorRange range);
 const char* settings_matrix_token(ColorMatrix matrix);
+// Command line and settings file spelling of a filter: "bilinear" or "fsr1".
+const char* settings_filter_token(RenderFilter filter);
+bool settings_parse_filter_token(const char* text, RenderFilter* out_filter);
 
 // Read-only state shown in the overlay.
 typedef struct OverlayStatus

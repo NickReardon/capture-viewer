@@ -20,6 +20,8 @@ void settings_set_defaults(Settings* settings)
     SDL_zerop(settings);
     settings->audio_input_follows_camera = true;
     settings->overlay_visible = true;
+    settings->scaling.filter = RENDER_FILTER_BILINEAR;
+    settings->scaling.sharpness_stops = RENDER_FSR_SHARPNESS_DEFAULT_STOPS;
     settings->active_profile_index = -1;
 }
 
@@ -474,6 +476,7 @@ const char* const command_line_usage =
     "  --range auto|limited|full    Color range override\n"
     "  --matrix auto|601|709|2020   Color matrix override\n"
     "  --audio-delay <ms>           Audio delay, 0-500\n"
+    "  --filter bilinear|fsr1       Upscale filter. FSR 1 applies only when the window enlarges the frame\n"
     "  --no-overlay                 Start with the overlay hidden\n"
     "  --undo-range-switch          Test: undo an automatic switch to full range 1 s after it happens\n"
     "  --run-seconds <s>            Run for <s> seconds after the mode opens, print a summary line, exit\n"
@@ -485,6 +488,26 @@ const char* const command_line_usage =
     "  --help                       Show this text\n"
     "Exit codes: 0 ok, 1 startup failure, 2 bad arguments or no matching device or mode,\n"
     "            3 mode delivered under 80% of its frame rate, 4 no frames or screenshot failed\n";
+
+const char* settings_filter_token(RenderFilter filter)
+{
+    return filter == RENDER_FILTER_FSR1 ? "fsr1" : "bilinear";
+}
+
+bool settings_parse_filter_token(const char* text, RenderFilter* out_filter)
+{
+    if (SDL_strcasecmp(text, "fsr1") == 0)
+    {
+        *out_filter = RENDER_FILTER_FSR1;
+        return true;
+    }
+    if (SDL_strcasecmp(text, "bilinear") == 0)
+    {
+        *out_filter = RENDER_FILTER_BILINEAR;
+        return true;
+    }
+    return false;
+}
 
 static bool settings_parse_float(const char* text, float minimum, float maximum, float* out_value)
 {
@@ -628,7 +651,7 @@ const char* settings_matrix_token(ColorMatrix matrix)
 static bool settings_option_takes_value(const char* argument)
 {
     static const char* const options_with_values[] = {
-        "--device", "--mode", "--range", "--matrix", "--audio-delay", "--run-seconds",
+        "--device", "--mode", "--range", "--matrix", "--audio-delay", "--filter", "--run-seconds",
         "--screenshot", "--screenshot-window", "--screenshot-after", "--dump-yuv", "--input-frame", "--replay", "--replay-end",
     };
     for (size_t option_index = 0; option_index < SDL_arraysize(options_with_values); ++option_index)
@@ -725,6 +748,11 @@ bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_
             float delay_ms = 0.0f;
             is_valid = settings_parse_float(value, 0.0f, (float)AUDIO_MAX_DELAY_MS, &delay_ms);
             out_options->audio_delay_ms = (int)delay_ms;
+        }
+        else if (SDL_strcmp(argument, "--filter") == 0)
+        {
+            is_valid = settings_parse_filter_token(value, &out_options->filter);
+            out_options->has_filter = is_valid;
         }
         else if (SDL_strcmp(argument, "--run-seconds") == 0)
         {
@@ -1133,6 +1161,8 @@ void settings_store_apply_changes(SettingsStore* store, Settings* settings, cons
     if (settings->audio_input_follows_camera != previous->audio_input_follows_camera ||
         settings->overlay_visible != previous->overlay_visible || settings->fullscreen != previous->fullscreen ||
         settings->exclusive_fullscreen != previous->exclusive_fullscreen ||
+        settings->scaling.filter != previous->scaling.filter ||
+        settings->scaling.sharpness_stops != previous->scaling.sharpness_stops ||
         SDL_strcmp(settings->screenshot_folder, previous->screenshot_folder) != 0)
     {
         settings_store_mark_dirty(store, now_ns);
@@ -1363,6 +1393,8 @@ static char* settings_store_to_json(const SettingsStore* store, const Settings* 
         cJSON_AddBoolToObject(root, "fullscreen", settings->fullscreen) != NULL &&
         cJSON_AddBoolToObject(root, "exclusive_fullscreen", settings->exclusive_fullscreen) != NULL &&
         cJSON_AddStringToObject(root, "screenshot_folder", settings->screenshot_folder) != NULL &&
+        cJSON_AddStringToObject(root, "upscale_filter", settings_filter_token(settings->scaling.filter)) != NULL &&
+        cJSON_AddNumberToObject(root, "fsr_sharpness_stops", (double)settings->scaling.sharpness_stops) != NULL &&
         cJSON_AddNumberToObject(root, "profile_use_counter", (double)store->use_counter) != NULL;
     cJSON* profiles = built ? cJSON_AddArrayToObject(root, "profiles") : NULL;
     if (profiles == NULL)
@@ -1581,6 +1613,18 @@ static bool settings_store_from_json(SettingsStore* store, Settings* settings, c
     settings_json_read_bool(root, "fullscreen", &settings->fullscreen);
     settings_json_read_bool(root, "exclusive_fullscreen", &settings->exclusive_fullscreen);
     settings_json_read_string(root, "screenshot_folder", settings->screenshot_folder, sizeof(settings->screenshot_folder));
+    char filter_token[16] = "";
+    settings_json_read_string(root, "upscale_filter", filter_token, sizeof(filter_token));
+    if (filter_token[0] != '\0' && !settings_parse_filter_token(filter_token, &settings->scaling.filter))
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings field 'upscale_filter' is '%s', not bilinear or fsr1, ignored",
+                    filter_token);
+    }
+    double sharpness_stops = 0.0;
+    if (settings_json_read_number(root, "fsr_sharpness_stops", 0.0, (double)RENDER_FSR_SHARPNESS_MAX_STOPS, &sharpness_stops))
+    {
+        settings->scaling.sharpness_stops = (float)sharpness_stops;
+    }
     double counter = 0.0;
     if (settings_json_read_number(root, "profile_use_counter", 0.0, 9007199254740992.0, &counter))
     {
@@ -2303,6 +2347,33 @@ static void overlay_draw_status(const OverlayStatus* status)
     igText("Audio: %s", status->audio_state);
 }
 
+static void overlay_draw_scaling_controls(Settings* settings)
+{
+    if (igBeginCombo("Filter", render_filter_name(settings->scaling.filter), 0))
+    {
+        for (int filter_index = 0; filter_index < RENDER_FILTER_COUNT; ++filter_index)
+        {
+            const RenderFilter filter = (RenderFilter)filter_index;
+            if (igSelectable_Bool(render_filter_name(filter), settings->scaling.filter == filter, 0, overlay_zero_size))
+            {
+                settings->scaling.filter = filter;
+            }
+        }
+        igEndCombo();
+    }
+    if (settings->scaling.filter == RENDER_FILTER_FSR1)
+    {
+        // Stops run the other way from what a slider suggests, so the slider shows strength instead.
+        float strength = RENDER_FSR_SHARPNESS_MAX_STOPS - settings->scaling.sharpness_stops;
+        if (igSliderFloat("Sharpening", &strength, 0.0f, RENDER_FSR_SHARPNESS_MAX_STOPS, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+        {
+            settings->scaling.sharpness_stops = RENDER_FSR_SHARPNESS_MAX_STOPS - strength;
+        }
+        igTextDisabled("AMD FSR 1 sharpens edges when the window is larger than the video. At or below the video's");
+        igTextDisabled("size it draws bilinear.");
+    }
+}
+
 static void overlay_draw_screenshot_controls(Settings* settings)
 {
     char default_folder[SCREENSHOT_FOLDER_CAPACITY];
@@ -2436,6 +2507,8 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
             overlay_draw_range_switch_notice(settings);
         }
         overlay_draw_color_controls(settings);
+        igSeparatorText("Scaling");
+        overlay_draw_scaling_controls(settings);
         igSeparatorText("Window");
         overlay_draw_window_controls(settings);
         igSeparatorText("Screenshots");

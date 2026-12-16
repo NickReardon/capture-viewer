@@ -18,6 +18,23 @@ typedef struct RenderColorConversion
     float blue_row[4];
 } RenderColorConversion;
 
+// Upscale filter (ADR 0007). The slot where later upscalers (NVIDIA NIS, RTX Video) would go.
+typedef enum RenderFilter
+{
+    RENDER_FILTER_BILINEAR = 0,
+    RENDER_FILTER_FSR1, // AMD FSR 1: EASU upscale, then RCAS sharpening. Only when the frame is enlarged.
+    RENDER_FILTER_COUNT
+} RenderFilter;
+
+#define RENDER_FSR_SHARPNESS_DEFAULT_STOPS 0.2f
+#define RENDER_FSR_SHARPNESS_MAX_STOPS 2.0f
+
+typedef struct RenderScaling
+{
+    RenderFilter filter;
+    float sharpness_stops; // FSR 1 RCAS: 0 = sharpest, each stop halves the sharpening.
+} RenderScaling;
+
 // One full-window screenshot in progress. Defined in render.c.
 typedef struct RenderWindowScreenshot RenderWindowScreenshot;
 
@@ -26,6 +43,8 @@ typedef struct RenderContext
     SDL_Window* window;
     SDL_GPUDevice* device;
     SDL_GPUGraphicsPipeline* video_pipeline;
+    SDL_GPUGraphicsPipeline* easu_pipeline;
+    SDL_GPUGraphicsPipeline* rcas_pipeline;
     SDL_GPUSampler* bilinear_sampler;
     SDL_GPUTexture* luma_texture;
     SDL_GPUTexture* chroma_texture;
@@ -37,6 +56,21 @@ typedef struct RenderContext
     int chroma_texture_height;
     SDL_GPUPresentMode present_mode;
     bool has_video;
+    // FSR 1 (ADR 0007). The RGB copy of the frame at its own size, and the EASU output at the fit size.
+    // The EASU texture only grows, and may be larger than the output it holds.
+    SDL_GPUTexture* fsr_rgb_texture;
+    int fsr_rgb_texture_width;
+    int fsr_rgb_texture_height;
+    SDL_GPUTexture* fsr_easu_texture;
+    Uint32 fsr_easu_texture_width;
+    Uint32 fsr_easu_texture_height;
+    // Size of the EASU output that is current: the latest frame, color and fit size. 0 = none.
+    Uint32 fsr_output_width;
+    Uint32 fsr_output_height;
+    RenderColorConversion fsr_output_color;
+    // Output width when FSR 1 was last logged as on, 0 = logged as off. The Render channel logs only
+    // switches, not every size while the window is dragged.
+    Uint32 fsr_logged_width;
     // Full-window screenshot (issue #14). Created on the first request, grown with the window, kept
     // until shutdown.
     SDL_GPUTexture* window_capture_texture;
@@ -68,7 +102,7 @@ const char* render_present_mode_name(SDL_GPUPresentMode present_mode);
 
 // Uploads new_frame when it is not NULL, then draws the latest uploaded frame and the overlay.
 RenderResult render_frame(RenderContext* context, const CaptureFrame* new_frame, const RenderColorConversion* color,
-                          const RenderOverlay* overlay);
+                          const RenderScaling* scaling, const RenderOverlay* overlay);
 void render_clear_video(RenderContext* context);
 
 // Renders the last uploaded frame again at its source resolution, with no overlay or window scaling,
@@ -95,4 +129,12 @@ RenderScreenshotStatus render_poll_window_screenshot(RenderContext* context, cha
 
 // Pure helpers, exposed for tests.
 SDL_FRect render_compute_fit_rect(int source_width, int source_height, int target_width, int target_height);
+const char* render_filter_name(RenderFilter filter);
+// True when scaling selects FSR 1 and the fit rectangle enlarges the frame. Bilinear handles 1:1 and
+// shrinking, which EASU is not made for.
+bool render_uses_fsr(const RenderScaling* scaling, int source_width, int source_height, float fit_width, float fit_height);
+// AMD's FsrEasuCon: four uint4 constants as float bit patterns, for an input of input_width x
+// input_height pixels in a texture of the same size, enlarged to output_width x output_height.
+void render_compute_easu_constants(float input_width, float input_height, float output_width, float output_height,
+                                   Uint32 out_constants[16]);
 void render_compute_color_conversion(ColorMatrix matrix, ColorRange range, RenderColorConversion* out_conversion);
