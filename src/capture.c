@@ -1,3 +1,8 @@
+// flock and O_CLOEXEC for the device claims are BSD and POSIX 2008, hidden under -std=c17.
+#if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE // NOLINT(bugprone-reserved-identifier): a feature test macro, meant to be defined.
+#endif
+
 #include "capture.h"
 
 #include "log.h"
@@ -13,6 +18,12 @@
 #endif
 #include <windows.h>
 #include <avrt.h>
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <string.h>
+#include <sys/file.h>
+#include <unistd.h>
 #endif
 
 #if CAPTURE_VIEWER_HAS_FFMPEG
@@ -2013,3 +2024,135 @@ CaptureFrame* capture_take_latest_frame(CaptureContext* context)
 {
     return capture_frame_pool_take_latest(&context->pool);
 }
+
+// Device claims between viewer instances (issue 64)
+
+Uint64 capture_device_claim_key(const char* device_name, int same_name_index)
+{
+    // FNV-1a, 64 bit. Never 0 in practice; 0 is mapped to 1 so it can mean "nothing claimed".
+    Uint64 hash = 0xcbf29ce484222325ull;
+    for (const char* character = device_name; *character != '\0'; ++character)
+    {
+        hash = (hash ^ (Uint8)*character) * 0x100000001b3ull;
+    }
+    hash = (hash ^ 0xffu) * 0x100000001b3ull; // Separates the name from the index.
+    hash = (hash ^ (Uint32)same_name_index) * 0x100000001b3ull;
+    return hash != 0 ? hash : 1;
+}
+
+#ifdef _WIN32
+
+static void capture_claim_name(Uint64 key, char* out_name, size_t name_size)
+{
+    // The Local namespace is the user's login session, so another user's viewer never blocks this one.
+    SDL_snprintf(out_name, name_size, "Local\\capture-viewer-device-%016" SDL_PRIx64, key);
+}
+
+bool capture_claim_device(CaptureDeviceClaim* claim, Uint64 key)
+{
+    char name[64];
+    capture_claim_name(key, name, sizeof(name));
+    HANDLE mutex = CreateMutexA(NULL, FALSE, name);
+    if (mutex == NULL)
+    {
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "Claiming device %016" SDL_PRIx64 " failed (error %lu)", key, GetLastError());
+        return false;
+    }
+    // The mutex is never locked: its existence is the claim, and it lasts while any handle is open.
+    if (GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        CloseHandle(mutex);
+        return false;
+    }
+    capture_release_device_claim(claim);
+    claim->key = key;
+    claim->mutex = mutex;
+    return true;
+}
+
+void capture_release_device_claim(CaptureDeviceClaim* claim)
+{
+    if (claim->mutex != NULL)
+    {
+        CloseHandle((HANDLE)claim->mutex);
+    }
+    claim->mutex = NULL;
+    claim->key = 0;
+}
+
+bool capture_is_device_claimed(Uint64 key)
+{
+    char name[64];
+    capture_claim_name(key, name, sizeof(name));
+    HANDLE mutex = OpenMutexA(SYNCHRONIZE, FALSE, name);
+    if (mutex == NULL)
+    {
+        return false;
+    }
+    CloseHandle(mutex);
+    return true;
+}
+
+#else
+
+// Opens the lock file for key in the settings folder, creating both when missing. Returns -1 on failure.
+static int capture_open_claim_file(Uint64 key)
+{
+    char* folder = SDL_GetPrefPath(NULL, "capture-viewer");
+    if (folder == NULL)
+    {
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "No settings folder for device claims: %s", SDL_GetError());
+        return -1;
+    }
+    char path[1024];
+    SDL_snprintf(path, sizeof(path), "%sdevice-%016" SDL_PRIx64 ".lock", folder, key);
+    SDL_free(folder);
+    const int lock_file = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (lock_file < 0)
+    {
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "Opening %s failed: %s", path, strerror(errno));
+    }
+    return lock_file;
+}
+
+bool capture_claim_device(CaptureDeviceClaim* claim, Uint64 key)
+{
+    const int lock_file = capture_open_claim_file(key);
+    if (lock_file < 0)
+    {
+        return false;
+    }
+    if (flock(lock_file, LOCK_EX | LOCK_NB) != 0)
+    {
+        close(lock_file);
+        return false;
+    }
+    capture_release_device_claim(claim);
+    claim->key = key;
+    claim->lock_file = lock_file;
+    return true;
+}
+
+void capture_release_device_claim(CaptureDeviceClaim* claim)
+{
+    if (claim->key != 0)
+    {
+        close(claim->lock_file); // Closing drops the flock. The file stays for the next claim.
+    }
+    claim->lock_file = 0;
+    claim->key = 0;
+}
+
+bool capture_is_device_claimed(Uint64 key)
+{
+    const int lock_file = capture_open_claim_file(key);
+    if (lock_file < 0)
+    {
+        return false;
+    }
+    const bool is_claimed = flock(lock_file, LOCK_EX | LOCK_NB) != 0;
+    close(lock_file); // Also drops the lock this check took.
+    return is_claimed;
+}
+
+#endif
