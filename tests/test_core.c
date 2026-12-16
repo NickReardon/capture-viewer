@@ -649,6 +649,8 @@ static void test_settings_round_trip(void)
     SDL_strlcpy(store.audio_output_name, "Speakers", sizeof(store.audio_output_name));
     settings.audio_input_follows_camera = false;
     settings.overlay_visible = false;
+    settings.fullscreen = true;
+    settings.exclusive_fullscreen = true;
     SDL_strlcpy(settings.screenshot_folder, "D:/Shots", sizeof(settings.screenshot_folder));
     settings.profile_request = PROFILE_REQUEST_NONE;
     // Two profiles through the public path: a device switch, an edit (creates one), save as new.
@@ -694,6 +696,7 @@ static void test_settings_round_trip(void)
     EXPECT_TRUE(SDL_strcmp(loaded_store.video_device_name, "Cam Link 4K") == 0);
     EXPECT_TRUE(SDL_strcmp(loaded_store.audio_output_name, "Speakers") == 0);
     EXPECT_TRUE(!loaded.audio_input_follows_camera && !loaded.overlay_visible);
+    EXPECT_TRUE(loaded.fullscreen && loaded.exclusive_fullscreen);
     EXPECT_TRUE(SDL_strcmp(loaded.screenshot_folder, "D:/Shots") == 0);
     EXPECT_TRUE(loaded_store.use_counter == saved_counter);
     EXPECT_TRUE(loaded_store.profile_count == 2);
@@ -909,6 +912,11 @@ static void test_settings_profiles(void)
     settings.audio_output_id = 0;
     APPLY(true);
     EXPECT_TRUE(store.audio_output_name[0] == '\0');
+    // Window mode is global: a change marks the file dirty and leaves the profile alone.
+    store.is_dirty = false;
+    settings.exclusive_fullscreen = true;
+    APPLY(false);
+    EXPECT_TRUE(store.is_dirty && store.profiles[settings.active_profile_index].audio_delay_ms == settings.audio_delay_ms);
 #undef APPLY
 
     // Debounced save: not before the delay. The path is invalid, so the failed save clears the flag.

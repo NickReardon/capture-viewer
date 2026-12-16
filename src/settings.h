@@ -36,7 +36,8 @@ typedef struct Settings
     ColorRange range_override;          // UNKNOWN = automatic (ADR 0008).
     ColorMatrix matrix_override;        // UNKNOWN = automatic (ADR 0008).
     bool overlay_visible;
-    bool fullscreen;
+    bool fullscreen;                    // F11 and Alt+Enter toggle this.
+    bool exclusive_fullscreen;          // Kind used when fullscreen: false = borderless, true = exclusive.
     char screenshot_folder[SCREENSHOT_FOLDER_CAPACITY]; // Empty = settings_default_screenshot_folder.
     // Profiles (issue #11). manual_mode, the two overrides and audio_delay_ms above are the live copy
     // of the active profile's values.

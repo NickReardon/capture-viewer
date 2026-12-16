@@ -382,6 +382,53 @@ static void app_load_quirks(App* app)
     device_quirks_load(&app->quirks, path);
 }
 
+// Windowed, borderless fullscreen or exclusive fullscreen on the window's display (issue #42).
+// Exclusive uses the desktop resolution and refresh, so ADR 0007's display-refresh rule sees the same rate in
+// every mode. SDL_GPU presents through a flip-model swapchain in both fullscreen kinds, so on Windows exclusive
+// differs from borderless only in owning the display mode and minimizing on focus loss.
+// Ceiling: no refresh-rate matching to the capture rate. Upgrade: a mode picker, after an ADR 0009 revisit.
+static void app_apply_window_mode(App* app)
+{
+    const Settings* settings = &app->settings;
+    const SDL_DisplayMode* fullscreen_mode = NULL;
+    SDL_DisplayMode closest_mode;
+    if (settings->exclusive_fullscreen)
+    {
+        const SDL_DisplayID display = SDL_GetDisplayForWindow(app->window);
+        const SDL_DisplayMode* desktop_mode = SDL_GetDesktopDisplayMode(display);
+        if (desktop_mode != NULL && SDL_GetClosestFullscreenDisplayMode(display, desktop_mode->w, desktop_mode->h,
+                                                                        desktop_mode->refresh_rate, true, &closest_mode))
+        {
+            fullscreen_mode = &closest_mode;
+        }
+        else
+        {
+            LOG_WARNING(LOG_CHANNEL_RENDER, "No exclusive fullscreen mode (%s), using borderless", SDL_GetError());
+        }
+    }
+    if (!SDL_SetWindowFullscreenMode(app->window, fullscreen_mode))
+    {
+        LOG_WARNING(LOG_CHANNEL_RENDER, "SDL_SetWindowFullscreenMode failed: %s", SDL_GetError());
+    }
+    if (!SDL_SetWindowFullscreen(app->window, settings->fullscreen))
+    {
+        LOG_WARNING(LOG_CHANNEL_RENDER, "SDL_SetWindowFullscreen failed: %s", SDL_GetError());
+    }
+    if (!settings->fullscreen)
+    {
+        LOG_INFO(LOG_CHANNEL_RENDER, "Window mode: windowed");
+    }
+    else if (fullscreen_mode != NULL)
+    {
+        LOG_INFO(LOG_CHANNEL_RENDER, "Window mode: exclusive fullscreen %dx%d@%.2f Hz", fullscreen_mode->w,
+                 fullscreen_mode->h, (double)fullscreen_mode->refresh_rate);
+    }
+    else
+    {
+        LOG_INFO(LOG_CHANNEL_RENDER, "Window mode: borderless fullscreen");
+    }
+}
+
 // Settings diff (ADR 0005). Every side effect of a settings change happens here.
 
 static void settings_apply_changes(App* app)
@@ -474,13 +521,10 @@ static void settings_apply_changes(App* app)
         LOG_INFO(LOG_CHANNEL_AUDIO, "Audio delay %d ms", settings->audio_delay_ms);
     }
 
-    if (settings->fullscreen != previous->fullscreen)
+    if (settings->fullscreen != previous->fullscreen ||
+        (settings->fullscreen && settings->exclusive_fullscreen != previous->exclusive_fullscreen))
     {
-        // Borderless fullscreen on the window's display. Exclusive fullscreen is a later ADR (0009).
-        if (!SDL_SetWindowFullscreen(app->window, settings->fullscreen))
-        {
-            LOG_WARNING(LOG_CHANNEL_RENDER, "SDL_SetWindowFullscreen failed: %s", SDL_GetError());
-        }
+        app_apply_window_mode(app);
     }
 
     if (settings->overlay_visible != previous->overlay_visible)
@@ -1145,6 +1189,10 @@ static bool app_init(App* app)
             settings_store_init(&app->store, path);
             settings_store_load(&app->store, &app->settings);
         }
+    }
+    if (app->settings.fullscreen)
+    {
+        app_apply_window_mode(app); // Restores a saved fullscreen state.
     }
     app->settings_previous = app->settings;
     app->capture_state = "No device";
