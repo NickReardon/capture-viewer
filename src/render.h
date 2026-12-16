@@ -16,7 +16,29 @@ typedef struct RenderColorConversion
     float red_row[4];
     float green_row[4];
     float blue_row[4];
+    float gamma_row[4]; // x: exponent applied to each channel after the rows, 1 = none. yzw unused.
 } RenderColorConversion;
+
+// Picture adjustments (issue #22), per device. All are applied in display (gamma-encoded) space, in this
+// order: white balance gains, saturation, contrast and brightness, then gamma.
+typedef struct PictureAdjustments
+{
+    float red_gain; // White balance as per-channel gains, 1 = unchanged. The eyedropper sets these.
+    float green_gain;
+    float blue_gain;
+    float brightness; // Offset added to every channel, 0 = unchanged.
+    float contrast;   // Scale around mid gray, 1 = unchanged.
+    float saturation; // 0 = gray, 1 = unchanged.
+    float gamma;      // Output = input ^ (1 / gamma), so above 1 brightens the midtones. 1 = unchanged.
+} PictureAdjustments;
+
+#define PICTURE_GAIN_MIN 0.5f
+#define PICTURE_GAIN_MAX 2.0f
+#define PICTURE_BRIGHTNESS_LIMIT 0.5f
+#define PICTURE_CONTRAST_MAX 2.0f
+#define PICTURE_SATURATION_MAX 2.0f
+#define PICTURE_GAMMA_MIN 0.5f
+#define PICTURE_GAMMA_MAX 2.5f
 
 // Upscale filter (ADR 0007). The slot where later upscalers (NVIDIA NIS, RTX Video) would go.
 typedef enum RenderFilter
@@ -138,3 +160,31 @@ bool render_uses_fsr(const RenderScaling* scaling, int source_width, int source_
 void render_compute_easu_constants(float input_width, float input_height, float output_width, float output_height,
                                    Uint32 out_constants[16]);
 void render_compute_color_conversion(ColorMatrix matrix, ColorRange range, RenderColorConversion* out_conversion);
+
+void picture_adjustments_set_defaults(PictureAdjustments* adjustments);
+bool picture_adjustments_are_default(const PictureAdjustments* adjustments);
+// Clamps every value into its slider range. Values from the settings file pass through here.
+void picture_adjustments_clamp(PictureAdjustments* adjustments);
+// Folds the affine adjustments into the conversion rows and sets the gamma exponent. matrix gives the
+// luma weights saturation keeps. Leaves the conversion untouched at default values, so the output stays
+// bit-identical to no adjustment.
+void render_apply_picture_adjustments(const PictureAdjustments* adjustments, ColorMatrix matrix,
+                                      RenderColorConversion* conversion);
+// Converts one YCbCr sample (0-255) to RGB (0-1) with the conversion's rows and no gamma, clamped to 0-1.
+void render_convert_sample(const RenderColorConversion* conversion, float luma, float blue_difference,
+                           float red_difference, float out_rgb[3]);
+
+typedef enum PictureNeutralResult
+{
+    PICTURE_NEUTRAL_OK = 0,
+    PICTURE_NEUTRAL_CLIPPED, // A channel is near white, so its true level is unknown.
+    PICTURE_NEUTRAL_TOO_DARK // Too little signal: noise would decide the gains.
+} PictureNeutralResult;
+
+#define PICTURE_NEUTRAL_CLIP_LEVEL (250.0f / 255.0f)
+#define PICTURE_NEUTRAL_DARK_LUMA (40.0f / 255.0f)
+
+// Eyedropper white balance: gains that turn the RGB patch (0-1, before any adjustment) gray while
+// keeping its luma under matrix's weights, each clamped to PICTURE_GAIN_MIN..MAX. out_gains is
+// written only on PICTURE_NEUTRAL_OK.
+PictureNeutralResult picture_compute_neutral_gains(const float patch_rgb[3], ColorMatrix matrix, float out_gains[3]);

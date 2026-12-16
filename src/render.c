@@ -117,7 +117,8 @@ void render_compute_easu_constants(float input_width, float input_height, float 
     out_constants[15] = 0u;
 }
 
-void render_compute_color_conversion(ColorMatrix matrix, ColorRange range, RenderColorConversion* out_conversion)
+// Luma weights of a matrix: red, green, blue. Unknown counts as BT.709.
+static void render_matrix_luma_weights(ColorMatrix matrix, float out_weights[3])
 {
     float red_weight = 0.2126f;
     float blue_weight = 0.0722f;
@@ -131,7 +132,18 @@ void render_compute_color_conversion(ColorMatrix matrix, ColorRange range, Rende
         red_weight = 0.2627f;
         blue_weight = 0.0593f;
     }
-    const float green_weight = 1.0f - red_weight - blue_weight;
+    out_weights[0] = red_weight;
+    out_weights[1] = 1.0f - red_weight - blue_weight;
+    out_weights[2] = blue_weight;
+}
+
+void render_compute_color_conversion(ColorMatrix matrix, ColorRange range, RenderColorConversion* out_conversion)
+{
+    float weights[3];
+    render_matrix_luma_weights(matrix, weights);
+    const float red_weight = weights[0];
+    const float green_weight = weights[1];
+    const float blue_weight = weights[2];
 
     const bool is_full_range = range == COLOR_RANGE_FULL;
     const float luma_scale = is_full_range ? 1.0f : 255.0f / 219.0f;
@@ -161,6 +173,128 @@ void render_compute_color_conversion(ColorMatrix matrix, ColorRange range, Rende
     out_conversion->blue_row[1] = blue_from_blue_difference * chroma_scale;
     out_conversion->blue_row[2] = 0.0f;
     out_conversion->blue_row[3] = luma_constant - blue_from_blue_difference * chroma_scale * chroma_offset;
+
+    out_conversion->gamma_row[0] = 1.0f;
+    out_conversion->gamma_row[1] = 0.0f;
+    out_conversion->gamma_row[2] = 0.0f;
+    out_conversion->gamma_row[3] = 0.0f;
+}
+
+// Picture adjustments (issue #22)
+
+void picture_adjustments_set_defaults(PictureAdjustments* adjustments)
+{
+    adjustments->red_gain = 1.0f;
+    adjustments->green_gain = 1.0f;
+    adjustments->blue_gain = 1.0f;
+    adjustments->brightness = 0.0f;
+    adjustments->contrast = 1.0f;
+    adjustments->saturation = 1.0f;
+    adjustments->gamma = 1.0f;
+}
+
+bool picture_adjustments_are_default(const PictureAdjustments* adjustments)
+{
+    return adjustments->red_gain == 1.0f && adjustments->green_gain == 1.0f && adjustments->blue_gain == 1.0f &&
+           adjustments->brightness == 0.0f && adjustments->contrast == 1.0f && adjustments->saturation == 1.0f &&
+           adjustments->gamma == 1.0f;
+}
+
+void picture_adjustments_clamp(PictureAdjustments* adjustments)
+{
+    adjustments->red_gain = SDL_clamp(adjustments->red_gain, PICTURE_GAIN_MIN, PICTURE_GAIN_MAX);
+    adjustments->green_gain = SDL_clamp(adjustments->green_gain, PICTURE_GAIN_MIN, PICTURE_GAIN_MAX);
+    adjustments->blue_gain = SDL_clamp(adjustments->blue_gain, PICTURE_GAIN_MIN, PICTURE_GAIN_MAX);
+    adjustments->brightness = SDL_clamp(adjustments->brightness, -PICTURE_BRIGHTNESS_LIMIT, PICTURE_BRIGHTNESS_LIMIT);
+    adjustments->contrast = SDL_clamp(adjustments->contrast, 0.0f, PICTURE_CONTRAST_MAX);
+    adjustments->saturation = SDL_clamp(adjustments->saturation, 0.0f, PICTURE_SATURATION_MAX);
+    adjustments->gamma = SDL_clamp(adjustments->gamma, PICTURE_GAMMA_MIN, PICTURE_GAMMA_MAX);
+}
+
+// Ceiling: the adjustments work on gamma-encoded values, not linear light, so white balance shifts hue
+// slightly differently from a camera's. Upgrade: linearize, apply the gains, re-encode, which costs two
+// pow calls per pixel in the present shader.
+void render_apply_picture_adjustments(const PictureAdjustments* adjustments, ColorMatrix matrix,
+                                      RenderColorConversion* conversion)
+{
+    if (picture_adjustments_are_default(adjustments))
+    {
+        return;
+    }
+    float weights[3];
+    render_matrix_luma_weights(matrix, weights);
+    const float gains[3] = {adjustments->red_gain, adjustments->green_gain, adjustments->blue_gain};
+    const float saturation = adjustments->saturation;
+    const float contrast = adjustments->contrast;
+
+    // RGB -> RGB as one 3x3: contrast * saturation * gains. Saturation mixes each channel with luma:
+    // out_i = saturation * in_i + (1 - saturation) * luma.
+    float linear[3][3];
+    for (int row = 0; row < 3; ++row)
+    {
+        for (int column = 0; column < 3; ++column)
+        {
+            const float saturation_term = (1.0f - saturation) * weights[column] + (row == column ? saturation : 0.0f);
+            linear[row][column] = contrast * saturation_term * gains[column];
+        }
+    }
+    // Contrast pivots on mid gray, then brightness shifts.
+    const float offset = 0.5f * (1.0f - contrast) + adjustments->brightness;
+
+    const float* source_rows[3] = {conversion->red_row, conversion->green_row, conversion->blue_row};
+    float result[3][4];
+    for (int row = 0; row < 3; ++row)
+    {
+        for (int column = 0; column < 4; ++column)
+        {
+            result[row][column] = linear[row][0] * source_rows[0][column] + linear[row][1] * source_rows[1][column] +
+                                  linear[row][2] * source_rows[2][column];
+        }
+        result[row][3] += offset;
+    }
+    SDL_memcpy(conversion->red_row, result[0], sizeof(conversion->red_row));
+    SDL_memcpy(conversion->green_row, result[1], sizeof(conversion->green_row));
+    SDL_memcpy(conversion->blue_row, result[2], sizeof(conversion->blue_row));
+    conversion->gamma_row[0] = 1.0f / adjustments->gamma;
+}
+
+void render_convert_sample(const RenderColorConversion* conversion, float luma, float blue_difference,
+                           float red_difference, float out_rgb[3])
+{
+    const float sample[4] = {luma / 255.0f, blue_difference / 255.0f, red_difference / 255.0f, 1.0f};
+    const float* rows[3] = {conversion->red_row, conversion->green_row, conversion->blue_row};
+    for (int channel = 0; channel < 3; ++channel)
+    {
+        const float value = rows[channel][0] * sample[0] + rows[channel][1] * sample[1] + rows[channel][2] * sample[2] +
+                            rows[channel][3] * sample[3];
+        out_rgb[channel] = SDL_clamp(value, 0.0f, 1.0f);
+    }
+}
+
+PictureNeutralResult picture_compute_neutral_gains(const float patch_rgb[3], ColorMatrix matrix, float out_gains[3])
+{
+    for (int channel = 0; channel < 3; ++channel)
+    {
+        if (patch_rgb[channel] >= PICTURE_NEUTRAL_CLIP_LEVEL)
+        {
+            return PICTURE_NEUTRAL_CLIPPED;
+        }
+    }
+    float weights[3];
+    render_matrix_luma_weights(matrix, weights);
+    const float luma = weights[0] * patch_rgb[0] + weights[1] * patch_rgb[1] + weights[2] * patch_rgb[2];
+    if (luma < PICTURE_NEUTRAL_DARK_LUMA)
+    {
+        return PICTURE_NEUTRAL_TOO_DARK;
+    }
+    // Each channel scaled to the luma gives gray at the same luma. The dark check keeps every channel
+    // that matters above zero, and the clamp bounds a channel that is near zero anyway.
+    for (int channel = 0; channel < 3; ++channel)
+    {
+        const float gain = patch_rgb[channel] > 0.0f ? luma / patch_rgb[channel] : PICTURE_GAIN_MAX;
+        out_gains[channel] = SDL_clamp(gain, PICTURE_GAIN_MIN, PICTURE_GAIN_MAX);
+    }
+    return PICTURE_NEUTRAL_OK;
 }
 
 const char* render_present_mode_name(SDL_GPUPresentMode present_mode)
@@ -803,7 +937,7 @@ static bool render_color_conversion_equals(const RenderColorConversion* left, co
     for (int column = 0; column < 4; ++column)
     {
         if (left->red_row[column] != right->red_row[column] || left->green_row[column] != right->green_row[column] ||
-            left->blue_row[column] != right->blue_row[column])
+            left->blue_row[column] != right->blue_row[column] || left->gamma_row[column] != right->gamma_row[column])
         {
             return false;
         }

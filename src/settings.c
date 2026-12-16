@@ -22,6 +22,7 @@ void settings_set_defaults(Settings* settings)
     settings->overlay_visible = true;
     settings->scaling.filter = RENDER_FILTER_BILINEAR;
     settings->scaling.sharpness_stops = RENDER_FSR_SHARPNESS_DEFAULT_STOPS;
+    picture_adjustments_set_defaults(&settings->picture);
     settings->active_profile_index = -1;
 }
 
@@ -1037,6 +1038,7 @@ static int settings_store_add_profile(SettingsStore* store, const char* base_nam
     }
     DeviceProfile* profile = &store->profiles[store->profile_count];
     SDL_zerop(profile);
+    picture_adjustments_set_defaults(&profile->picture);
     const char* base = base_name[0] != '\0' ? base_name : "Profile";
     SDL_strlcpy(profile->name, base, sizeof(profile->name));
     for (int suffix = 2; settings_store_has_profile_name(store, profile->name); ++suffix)
@@ -1059,6 +1061,7 @@ static void settings_store_copy_to_profile(DeviceProfile* profile, const Setting
     profile->range_override = settings->range_override;
     profile->matrix_override = settings->matrix_override;
     profile->audio_delay_ms = settings->audio_delay_ms;
+    profile->picture = settings->picture;
 }
 
 static void settings_store_mark_used(SettingsStore* store, DeviceProfile* profile, const char* device_name)
@@ -1073,6 +1076,7 @@ static void settings_reset_device_values(Settings* settings)
     settings->range_override = COLOR_RANGE_UNKNOWN;
     settings->matrix_override = COLOR_MATRIX_UNKNOWN;
     settings->audio_delay_ms = 0;
+    picture_adjustments_set_defaults(&settings->picture);
 }
 
 static void settings_store_load_profile(SettingsStore* store, Settings* settings, const CameraEntry* camera)
@@ -1082,6 +1086,7 @@ static void settings_store_load_profile(SettingsStore* store, Settings* settings
     settings->range_override = profile->range_override;
     settings->matrix_override = profile->matrix_override;
     settings->audio_delay_ms = profile->audio_delay_ms;
+    settings->picture = profile->picture;
     SDL_strlcpy(settings->profile_name, profile->name, sizeof(settings->profile_name));
     // The file does not store the colorspace SDL reports, so match on the rest and take the device's spec.
     const SDL_CameraSpec* wanted = &profile->manual_mode;
@@ -1112,7 +1117,8 @@ static bool settings_device_values_differ(const Settings* left, const Settings* 
 {
     return SDL_memcmp(&left->manual_mode, &right->manual_mode, sizeof(SDL_CameraSpec)) != 0 ||
            left->range_override != right->range_override || left->matrix_override != right->matrix_override ||
-           left->audio_delay_ms != right->audio_delay_ms;
+           left->audio_delay_ms != right->audio_delay_ms ||
+           SDL_memcmp(&left->picture, &right->picture, sizeof(PictureAdjustments)) != 0;
 }
 
 // Empty for none, system default or a device no longer present.
@@ -1345,6 +1351,43 @@ static cJSON* settings_slow_mode_to_json(const SlowMode* slow_mode)
     return object;
 }
 
+// Picture adjustment fields as the settings file names them, in PictureAdjustments order.
+static const char* const picture_field_keys[] = {"red_gain", "green_gain", "blue_gain", "brightness",
+                                                 "contrast", "saturation", "gamma"};
+#define PICTURE_FIELD_COUNT 7
+SDL_COMPILE_TIME_ASSERT(picture_field_keys, SDL_arraysize(picture_field_keys) == PICTURE_FIELD_COUNT);
+
+static void settings_picture_fields(PictureAdjustments* picture, float* out_fields[PICTURE_FIELD_COUNT])
+{
+    out_fields[0] = &picture->red_gain;
+    out_fields[1] = &picture->green_gain;
+    out_fields[2] = &picture->blue_gain;
+    out_fields[3] = &picture->brightness;
+    out_fields[4] = &picture->contrast;
+    out_fields[5] = &picture->saturation;
+    out_fields[6] = &picture->gamma;
+}
+
+static bool settings_add_picture_to_object(cJSON* object, const PictureAdjustments* picture)
+{
+    cJSON* picture_object = cJSON_AddObjectToObject(object, "picture");
+    if (picture_object == NULL)
+    {
+        return false;
+    }
+    PictureAdjustments copy = *picture;
+    float* fields[PICTURE_FIELD_COUNT];
+    settings_picture_fields(&copy, fields);
+    for (int field_index = 0; field_index < PICTURE_FIELD_COUNT; ++field_index)
+    {
+        if (cJSON_AddNumberToObject(picture_object, picture_field_keys[field_index], (double)*fields[field_index]) == NULL)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 static cJSON* settings_profile_to_json(const DeviceProfile* profile)
 {
     cJSON* object = cJSON_CreateObject();
@@ -1357,7 +1400,8 @@ static cJSON* settings_profile_to_json(const DeviceProfile* profile)
                  cJSON_AddNumberToObject(object, "last_used", (double)profile->last_used) != NULL &&
                  cJSON_AddStringToObject(object, "range", settings_range_token(profile->range_override)) != NULL &&
                  cJSON_AddStringToObject(object, "matrix", settings_matrix_token(profile->matrix_override)) != NULL &&
-                 cJSON_AddNumberToObject(object, "audio_delay_ms", profile->audio_delay_ms) != NULL;
+                 cJSON_AddNumberToObject(object, "audio_delay_ms", profile->audio_delay_ms) != NULL &&
+                 settings_add_picture_to_object(object, &profile->picture);
     if (built && profile->manual_mode.format == SDL_PIXELFORMAT_UNKNOWN)
     {
         built = cJSON_AddNullToObject(object, "mode") != NULL; // Auto.
@@ -1482,6 +1526,32 @@ static bool settings_json_read_number(const cJSON* object, const char* key, doub
     return true;
 }
 
+// Missing fields keep their defaults, out-of-range values are clamped.
+static void settings_json_read_picture(const cJSON* object, PictureAdjustments* out_picture)
+{
+    const cJSON* picture_object = cJSON_GetObjectItemCaseSensitive(object, "picture");
+    if (picture_object == NULL)
+    {
+        return;
+    }
+    if (!cJSON_IsObject(picture_object))
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings field 'picture' is not an object, ignored");
+        return;
+    }
+    float* fields[PICTURE_FIELD_COUNT];
+    settings_picture_fields(out_picture, fields);
+    for (int field_index = 0; field_index < PICTURE_FIELD_COUNT; ++field_index)
+    {
+        double number = 0.0;
+        if (settings_json_read_number(picture_object, picture_field_keys[field_index], -1000.0, 1000.0, &number))
+        {
+            *fields[field_index] = (float)number;
+        }
+    }
+    picture_adjustments_clamp(out_picture);
+}
+
 // Reads the "mode" object. Returns false and leaves out_mode as it was when it is absent, null or invalid.
 // is_invalid tells the last two apart.
 static bool settings_json_read_mode(const cJSON* object, SDL_CameraSpec* out_mode, bool* is_invalid)
@@ -1541,6 +1611,7 @@ static void settings_json_read_profile(SettingsStore* store, const cJSON* object
     {
         profile->audio_delay_ms = (int)number;
     }
+    settings_json_read_picture(object, &profile->picture);
     char token[16] = "";
     settings_json_read_string(object, "range", token, sizeof(token));
     if (token[0] != '\0' && !settings_parse_range_token(token, &profile->range_override))
@@ -2312,6 +2383,59 @@ static void overlay_draw_color_controls(Settings* settings)
     }
 }
 
+// One picture control: a slider (Ctrl+click types a value) and a reset button.
+static void overlay_draw_picture_slider(const char* label, float* value, float minimum, float maximum, float default_value,
+                                        const char* format)
+{
+    igPushID_Str(label);
+    igSliderFloat(label, value, minimum, maximum, format, ImGuiSliderFlags_AlwaysClamp);
+    igSameLine(0.0f, -1.0f);
+    igBeginDisabled(*value == default_value);
+    if (igSmallButton("Reset"))
+    {
+        *value = default_value;
+    }
+    igEndDisabled();
+    igPopID();
+}
+
+static void overlay_draw_picture_controls(Settings* settings, const OverlayStatus* status)
+{
+    PictureAdjustments* picture = &settings->picture;
+    overlay_draw_picture_slider("Red gain", &picture->red_gain, PICTURE_GAIN_MIN, PICTURE_GAIN_MAX, 1.0f, "%.3f");
+    overlay_draw_picture_slider("Green gain", &picture->green_gain, PICTURE_GAIN_MIN, PICTURE_GAIN_MAX, 1.0f, "%.3f");
+    overlay_draw_picture_slider("Blue gain", &picture->blue_gain, PICTURE_GAIN_MIN, PICTURE_GAIN_MAX, 1.0f, "%.3f");
+    if (settings->eyedropper_active)
+    {
+        if (igButton("Cancel eyedropper (Esc)", overlay_zero_size))
+        {
+            settings->eyedropper_active = false;
+        }
+        igSameLine(0.0f, -1.0f);
+        igTextDisabled("Click something white or light gray in the picture.");
+    }
+    else if (igButton("White balance eyedropper", overlay_zero_size))
+    {
+        settings->eyedropper_active = true;
+    }
+    if (status->eyedropper_message != NULL && status->eyedropper_message[0] != '\0')
+    {
+        igTextDisabled("%s", status->eyedropper_message);
+    }
+    overlay_draw_picture_slider("Brightness", &picture->brightness, -PICTURE_BRIGHTNESS_LIMIT, PICTURE_BRIGHTNESS_LIMIT, 0.0f,
+                                "%+.3f");
+    overlay_draw_picture_slider("Contrast", &picture->contrast, 0.0f, PICTURE_CONTRAST_MAX, 1.0f, "%.3f");
+    overlay_draw_picture_slider("Saturation", &picture->saturation, 0.0f, PICTURE_SATURATION_MAX, 1.0f, "%.3f");
+    overlay_draw_picture_slider("Gamma", &picture->gamma, PICTURE_GAMMA_MIN, PICTURE_GAMMA_MAX, 1.0f, "%.3f");
+    igBeginDisabled(picture_adjustments_are_default(picture));
+    if (igButton("Reset all", overlay_zero_size))
+    {
+        picture_adjustments_set_defaults(picture);
+    }
+    igEndDisabled();
+    igTextDisabled("Saved per device. Ctrl+click a slider to type a value.");
+}
+
 static void overlay_draw_range_switch_notice(Settings* settings)
 {
     const ImVec4_c notice_color = {0.45f, 0.8f, 1.0f, 1.0f};
@@ -2507,6 +2631,11 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
             overlay_draw_range_switch_notice(settings);
         }
         overlay_draw_color_controls(settings);
+        if (device_catalog_find_camera(catalog, settings->camera_id) != NULL)
+        {
+            igSeparatorText("Picture");
+            overlay_draw_picture_controls(settings, status);
+        }
         igSeparatorText("Scaling");
         overlay_draw_scaling_controls(settings);
         igSeparatorText("Window");

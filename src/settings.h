@@ -34,6 +34,8 @@ typedef struct Settings
     SDL_AudioDeviceID audio_input_id;   // 0 = none.
     SDL_AudioDeviceID audio_output_id;  // 0 = system default.
     int audio_delay_ms;
+    PictureAdjustments picture;         // Issue #22. Live copy of the active profile's values.
+    bool eyedropper_active;             // The next click on the picture sets white balance. Esc cancels.
     ColorRange range_override;          // UNKNOWN = automatic (ADR 0008).
     ColorMatrix matrix_override;        // UNKNOWN = automatic (ADR 0008).
     bool overlay_visible;
@@ -41,7 +43,7 @@ typedef struct Settings
     bool exclusive_fullscreen;          // Kind used when fullscreen: false = borderless, true = exclusive.
     RenderScaling scaling;              // Upscale filter and FSR 1 sharpness (ADR 0007). Global, not per profile.
     char screenshot_folder[SCREENSHOT_FOLDER_CAPACITY]; // Empty = settings_default_screenshot_folder.
-    // Profiles (issue #11). manual_mode, the two overrides and audio_delay_ms above are the live copy
+    // Profiles (issue #11). manual_mode, the two overrides, audio_delay_ms and picture above are the live copy
     // of the active profile's values.
     int active_profile_index;                 // -1 = none. Index into SettingsStore.profiles.
     char profile_name[PROFILE_NAME_CAPACITY]; // Active profile's name, renamed in place.
@@ -134,6 +136,7 @@ typedef struct DeviceProfile
     ColorRange range_override;
     ColorMatrix matrix_override;
     int audio_delay_ms;
+    PictureAdjustments picture;
 } DeviceProfile;
 
 // A mode that delivered below CAPTURE_UNDER_DELIVERY_RATIO of its advertised rate in Auto (ADR 0007
@@ -321,6 +324,7 @@ typedef struct OverlayStatus
     ColorRange effective_range;
     ColorMatrix effective_matrix;
     bool range_switched_by_detection; // Range detection set Range to Full (ADR 0008). Offers Undo.
+    const char* eyedropper_message;   // Result of the last eyedropper click. Empty = none.
 } OverlayStatus;
 
 // store is NULL when persistence is off for this launch.

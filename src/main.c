@@ -82,6 +82,12 @@ typedef struct App
     char active_mode[96];
     SDL_CameraSpec requested_spec;
     const CaptureFrame* pending_frame; // Main thread's pool slot, valid until the next take.
+    // The newest taken frame, kept after it is presented for the eyedropper. Main's slot stays main's
+    // until the next take, so reading its planes is safe. NULL once the video is cleared.
+    const CaptureFrame* shown_frame;
+    char eyedropper_message[128];
+    SDL_Cursor* eyedropper_cursor;  // Crosshair, created at startup. NULL leaves the arrow.
+    bool eyedropper_cursor_shown;
     // Copied from the last frame so color resolution never reads a slot the capture thread may own.
     ColorRange last_reported_range;
     ColorMatrix last_reported_matrix;
@@ -546,6 +552,20 @@ static void settings_apply_changes(App* app)
         app->window_needs_redraw = true;
     }
 
+    if (SDL_memcmp(&settings->picture, &previous->picture, sizeof(PictureAdjustments)) != 0)
+    {
+        // Verbose: a slider drag changes it every frame.
+        LOG_VERBOSE(LOG_CHANNEL_RENDER, "Picture: gains %.3f %.3f %.3f, brightness %+.3f, contrast %.3f, saturation %.3f, gamma %.3f",
+                    (double)settings->picture.red_gain, (double)settings->picture.green_gain, (double)settings->picture.blue_gain,
+                    (double)settings->picture.brightness, (double)settings->picture.contrast,
+                    (double)settings->picture.saturation, (double)settings->picture.gamma);
+        app->window_needs_redraw = true;
+    }
+    if (settings->eyedropper_active != previous->eyedropper_active && settings->eyedropper_active)
+    {
+        app->eyedropper_message[0] = '\0';
+    }
+
     if (settings->range_override != previous->range_override || settings->matrix_override != previous->matrix_override)
     {
         // Any other change to Range, or a device switch that loads a profile, ends the Undo offer.
@@ -704,20 +724,113 @@ static void app_handle_capture_event(App* app, Sint32 code)
             app->running = false;
         }
         render_clear_video(&app->render);
+        app->shown_frame = NULL;
         app->window_needs_redraw = true;
         break;
     case CAPTURE_EVENT_CLOSED:
         render_clear_video(&app->render);
+        app->shown_frame = NULL;
         app->window_needs_redraw = true;
         break;
     case CAPTURE_EVENT_DEVICE_LOST:
         app->capture_state = "Device lost or permission denied";
         render_clear_video(&app->render);
+        app->shown_frame = NULL;
         app->window_needs_redraw = true;
         break;
     default:
         break;
     }
+}
+
+// Eyedropper white balance (issue #22)
+
+// 5x5 source pixels around the click.
+#define EYEDROPPER_PATCH_RADIUS 2
+
+static void app_set_eyedropper_message(App* app, const char* text)
+{
+    SDL_strlcpy(app->eyedropper_message, text, sizeof(app->eyedropper_message));
+    LOG_INFO(LOG_CHANNEL_RENDER, "Eyedropper: %s", text);
+    app->window_needs_redraw = true;
+}
+
+// A click while the eyedropper is on. Clicks outside the picture are ignored and keep it on, as does a
+// refused patch, so the user can pick again.
+static void app_pick_white_balance(App* app, float window_x, float window_y)
+{
+    const CaptureFrame* frame = app->shown_frame;
+    if (frame == NULL || frame->width <= 0 || frame->height <= 0)
+    {
+        app_set_eyedropper_message(app, "No picture to sample yet.");
+        return;
+    }
+    int pixel_width = 0;
+    int pixel_height = 0;
+    SDL_GetWindowSizeInPixels(app->window, &pixel_width, &pixel_height);
+    const float density = SDL_GetWindowPixelDensity(app->window);
+    const float pixel_x = window_x * (density > 0.0f ? density : 1.0f);
+    const float pixel_y = window_y * (density > 0.0f ? density : 1.0f);
+    // Ceiling: assumes the Fit layout the present pass draws today. Upgrade: share the fit mode with
+    // render once #23 adds Fill, Integer and 1:1.
+    const SDL_FRect fit_rect = render_compute_fit_rect(frame->width, frame->height, pixel_width, pixel_height);
+    if (fit_rect.w <= 0.0f || fit_rect.h <= 0.0f || pixel_x < fit_rect.x || pixel_y < fit_rect.y ||
+        pixel_x >= fit_rect.x + fit_rect.w || pixel_y >= fit_rect.y + fit_rect.h)
+    {
+        return;
+    }
+    const int center_x = (int)((pixel_x - fit_rect.x) * (float)frame->width / fit_rect.w);
+    const int center_y = (int)((pixel_y - fit_rect.y) * (float)frame->height / fit_rect.h);
+
+    int luma_sum = 0;
+    int blue_difference_sum = 0;
+    int red_difference_sum = 0;
+    int sample_count = 0;
+    for (int offset_y = -EYEDROPPER_PATCH_RADIUS; offset_y <= EYEDROPPER_PATCH_RADIUS; ++offset_y)
+    {
+        for (int offset_x = -EYEDROPPER_PATCH_RADIUS; offset_x <= EYEDROPPER_PATCH_RADIUS; ++offset_x)
+        {
+            // capture_frame_sample clamps at the frame edges.
+            const CaptureSample sample = capture_frame_sample(frame, center_x + offset_x, center_y + offset_y);
+            luma_sum += sample.luma;
+            blue_difference_sum += sample.blue_difference;
+            red_difference_sum += sample.red_difference;
+            ++sample_count;
+        }
+    }
+    // The colors the user sees before any picture adjustment.
+    ColorRange range;
+    ColorMatrix matrix;
+    app_resolve_color(app, &range, &matrix);
+    RenderColorConversion conversion;
+    render_compute_color_conversion(matrix, range, &conversion);
+    float patch_rgb[3];
+    render_convert_sample(&conversion, (float)luma_sum / (float)sample_count, (float)blue_difference_sum / (float)sample_count,
+                          (float)red_difference_sum / (float)sample_count, patch_rgb);
+
+    float gains[3];
+    char message[sizeof(app->eyedropper_message)];
+    switch (picture_compute_neutral_gains(patch_rgb, matrix, gains))
+    {
+    case PICTURE_NEUTRAL_OK:
+        app->settings.picture.red_gain = gains[0];
+        app->settings.picture.green_gain = gains[1];
+        app->settings.picture.blue_gain = gains[2];
+        app->settings.eyedropper_active = false;
+        SDL_snprintf(message, sizeof(message), "White balance from (%d, %d): gains %.3f %.3f %.3f.", center_x, center_y,
+                     (double)gains[0], (double)gains[1], (double)gains[2]);
+        break;
+    case PICTURE_NEUTRAL_CLIPPED:
+        SDL_snprintf(message, sizeof(message), "That spot is clipped (RGB %.0f %.0f %.0f). Pick a light gray instead.",
+                     (double)(patch_rgb[0] * 255.0f), (double)(patch_rgb[1] * 255.0f), (double)(patch_rgb[2] * 255.0f));
+        break;
+    case PICTURE_NEUTRAL_TOO_DARK:
+    default:
+        SDL_snprintf(message, sizeof(message), "That spot is too dark (RGB %.0f %.0f %.0f). Pick a light gray instead.",
+                     (double)(patch_rgb[0] * 255.0f), (double)(patch_rgb[1] * 255.0f), (double)(patch_rgb[2] * 255.0f));
+        break;
+    }
+    app_set_eyedropper_message(app, message);
 }
 
 // Screenshots (issue #14)
@@ -805,7 +918,11 @@ static void app_handle_key(App* app, const SDL_KeyboardEvent* key)
     {
         return;
     }
-    if (key->key == SDLK_F1)
+    if (key->key == SDLK_ESCAPE && app->settings.eyedropper_active)
+    {
+        app->settings.eyedropper_active = false;
+    }
+    else if (key->key == SDLK_F1)
     {
         app->settings.overlay_visible = !app->settings.overlay_visible;
     }
@@ -822,7 +939,7 @@ static void app_handle_key(App* app, const SDL_KeyboardEvent* key)
 #define HOVER_CONTROLS_NS ((Uint64)2500 * SDL_NS_PER_MS)
 
 // The cursor shows only with the overlay or the hover controls, so it does not sit over the game.
-static void app_update_cursor(const App* app)
+static void app_update_cursor(App* app)
 {
     const bool wants_cursor = app->settings.overlay_visible || app->hover_controls_until_ns != 0;
     if (wants_cursor && !SDL_CursorVisible())
@@ -832,6 +949,27 @@ static void app_update_cursor(const App* app)
     else if (!wants_cursor && SDL_CursorVisible())
     {
         SDL_HideCursor();
+    }
+    // The crosshair only on the switch, so ImGui's own cursors (text, resize) work the rest of the time.
+    // ImGui's backend caches the cursor it set, so it neither overrides the crosshair nor restores the
+    // arrow after it: both are done here.
+    const bool wants_crosshair = app->settings.eyedropper_active && app->eyedropper_cursor != NULL;
+    if (wants_crosshair != app->eyedropper_cursor_shown)
+    {
+        app->eyedropper_cursor_shown = wants_crosshair;
+        SDL_SetCursor(wants_crosshair ? app->eyedropper_cursor : SDL_GetDefaultCursor());
+        if (app->imgui_ready)
+        {
+            ImGuiIO* io = igGetIO_Nil();
+            if (wants_crosshair)
+            {
+                io->ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+            }
+            else
+            {
+                io->ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
+            }
+        }
     }
 }
 
@@ -865,6 +1003,16 @@ static void app_handle_event(App* app, const SDL_Event* event)
         break;
     case SDL_EVENT_KEY_DOWN:
         app_handle_key(app, &event->key);
+        break;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        if (app->settings.eyedropper_active && event->button.button == SDL_BUTTON_LEFT)
+        {
+            const bool imgui_has_input = app->imgui_ready && (app->settings.overlay_visible || app->hover_controls_until_ns != 0);
+            if (!imgui_has_input || !igGetIO_Nil()->WantCaptureMouse)
+            {
+                app_pick_white_balance(app, event->button.x, event->button.y);
+            }
+        }
         break;
     case SDL_EVENT_MOUSE_MOTION:
         if (app->hover_controls_until_ns == 0)
@@ -1095,6 +1243,7 @@ static bool app_draw(App* app)
         status.effective_range = range;
         status.effective_matrix = matrix;
         status.range_switched_by_detection = app->range_switched_by_detection;
+        status.eyedropper_message = app->eyedropper_message;
         settings_draw_overlay(&app->settings, &app->catalog, app->store.path[0] != '\0' ? &app->store : NULL, &status);
     }
     if (draw_range_hint)
@@ -1130,6 +1279,7 @@ static bool app_draw(App* app)
 
     RenderColorConversion color;
     render_compute_color_conversion(matrix, range, &color);
+    render_apply_picture_adjustments(&app->settings.picture, matrix, &color);
     const RenderResult result =
         render_frame(&app->render, app->pending_frame, &color, &app->settings.scaling, draw_overlay ? &overlay : NULL);
     if (result == RENDER_RESULT_SWAPCHAIN_BUSY)
@@ -1194,6 +1344,11 @@ static void app_shutdown(App* app)
     }
     render_shutdown(&app->render);
     device_catalog_free(&app->catalog);
+    if (app->eyedropper_cursor != NULL)
+    {
+        SDL_DestroyCursor(app->eyedropper_cursor);
+        app->eyedropper_cursor = NULL;
+    }
     if (app->window != NULL)
     {
         SDL_DestroyWindow(app->window);
@@ -1228,6 +1383,11 @@ static bool app_init(App* app)
     if (!app_init_imgui(app))
     {
         goto failed;
+    }
+    app->eyedropper_cursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_CROSSHAIR);
+    if (app->eyedropper_cursor == NULL)
+    {
+        LOG_WARNING(LOG_CHANNEL_RENDER, "No crosshair cursor (%s), the eyedropper keeps the arrow", SDL_GetError());
     }
     const Uint32 wake_event_type = SDL_RegisterEvents(1);
     const CaptureReplaySource* replay_source = app->has_replay_source ? &app->replay_source : NULL;
@@ -1396,6 +1556,7 @@ static void app_advance_test_run(App* app, const CaptureFrame* presented_frame)
         app_resolve_color(app, &range, &matrix);
         RenderColorConversion color;
         render_compute_color_conversion(matrix, range, &color);
+        render_apply_picture_adjustments(&app->settings.picture, matrix, &color);
         bool succeeded = render_save_screenshot(&app->render, &color, options->screenshot_path);
         if (options->dump_yuv_path[0] != '\0')
         {
@@ -1578,6 +1739,7 @@ static void app_run(App* app)
         {
             // An unpresented pending frame is simply replaced. The sequence gap counts it as skipped.
             app->pending_frame = latest_frame;
+            app->shown_frame = latest_frame;
             app->last_reported_range = latest_frame->reported_range;
             app->last_reported_matrix = latest_frame->reported_matrix;
             app->last_frame_height = latest_frame->height;
