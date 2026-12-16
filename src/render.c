@@ -52,16 +52,36 @@ static void render_dispatch_cleanup(RenderContext* context, SDL_GPUCommandBuffer
 
 // Pure helpers
 
-SDL_FRect render_compute_fit_rect(int source_width, int source_height, int target_width, int target_height)
+SDL_FRect render_compute_fit_rect(RenderFitMode fit_mode, int source_width, int source_height, int target_width,
+                                  int target_height)
 {
     SDL_FRect rect = {0.0f, 0.0f, (float)target_width, (float)target_height};
-    if (source_width <= 0 || source_height <= 0 || target_width <= 0 || target_height <= 0)
+    if (source_width <= 0 || source_height <= 0 || target_width <= 0 || target_height <= 0 ||
+        fit_mode == RENDER_FIT_MODE_STRETCH)
     {
         return rect;
     }
     const float scale_x = (float)target_width / (float)source_width;
     const float scale_y = (float)target_height / (float)source_height;
-    const float scale = scale_x < scale_y ? scale_x : scale_y;
+    const float fit_scale = SDL_min(scale_x, scale_y);
+    float scale = fit_scale;
+    switch (fit_mode)
+    {
+    case RENDER_FIT_MODE_FILL:
+        scale = SDL_max(scale_x, scale_y);
+        break;
+    case RENDER_FIT_MODE_NATIVE:
+        scale = 1.0f;
+        break;
+    case RENDER_FIT_MODE_INTEGER:
+        scale = fit_scale >= 1.0f ? SDL_floorf(fit_scale) : fit_scale;
+        break;
+    case RENDER_FIT_MODE_FIT:
+    case RENDER_FIT_MODE_STRETCH:
+    case RENDER_FIT_MODE_COUNT:
+    default:
+        break;
+    }
     // Whole pixels so the letterbox edges stay sharp.
     rect.w = SDL_floorf((float)source_width * scale + 0.5f);
     rect.h = SDL_floorf((float)source_height * scale + 0.5f);
@@ -70,10 +90,33 @@ SDL_FRect render_compute_fit_rect(int source_width, int source_height, int targe
     return rect;
 }
 
+const char* render_fit_mode_name(RenderFitMode fit_mode)
+{
+    switch (fit_mode)
+    {
+    case RENDER_FIT_MODE_FILL:
+        return "Fill";
+    case RENDER_FIT_MODE_STRETCH:
+        return "Stretch";
+    case RENDER_FIT_MODE_INTEGER:
+        return "Integer";
+    case RENDER_FIT_MODE_NATIVE:
+        return "1:1";
+    case RENDER_FIT_MODE_FIT:
+    case RENDER_FIT_MODE_COUNT:
+    default:
+        return "Fit";
+    }
+}
+
 const char* render_filter_name(RenderFilter filter)
 {
     switch (filter)
     {
+    case RENDER_FILTER_NEAREST:
+        return "Nearest";
+    case RENDER_FILTER_LANCZOS:
+        return "Lanczos";
     case RENDER_FILTER_FSR1:
         return "FSR 1";
     case RENDER_FILTER_BILINEAR:
@@ -102,7 +145,8 @@ const char* render_deblock_name(RenderDeblock deblock)
 
 bool render_scaling_equals(const RenderScaling* left, const RenderScaling* right)
 {
-    return left->filter == right->filter && left->sharpness_stops == right->sharpness_stops &&
+    return left->fit_mode == right->fit_mode && left->filter == right->filter &&
+           left->sharpness_stops == right->sharpness_stops &&
            left->sharpen == right->sharpen && left->deblock == right->deblock &&
            left->deblock_strength == right->deblock_strength && left->temporal_denoise == right->temporal_denoise &&
            left->temporal_strength == right->temporal_strength;
@@ -138,6 +182,18 @@ bool render_uses_fsr(const RenderScaling* scaling, int source_width, int source_
         return false;
     }
     return fit_width > (float)source_width || fit_height > (float)source_height;
+}
+
+// scaling NULL draws Fit, like the scripted screenshot.
+static RenderFitMode render_fit_mode(const RenderScaling* scaling)
+{
+    return scaling != NULL ? scaling->fit_mode : RENDER_FIT_MODE_FIT;
+}
+
+// The sampler that scales the frame into the window.
+static SDL_GPUSampler* render_video_sampler(const RenderContext* context, const RenderScaling* scaling)
+{
+    return scaling != NULL && scaling->filter == RENDER_FILTER_NEAREST ? context->nearest_sampler : context->bilinear_sampler;
 }
 
 static Uint32 render_float_bits(float value)
@@ -581,6 +637,8 @@ static bool render_create_pipelines(RenderContext* context)
                                         sizeof(fsr_rcas_fragment_dxil)};
     const RenderShaderCode rgb_code = {present_rgb_fragment_spirv, sizeof(present_rgb_fragment_spirv),
                                        present_rgb_fragment_dxil, sizeof(present_rgb_fragment_dxil)};
+    const RenderShaderCode lanczos_code = {present_lanczos_fragment_spirv, sizeof(present_lanczos_fragment_spirv),
+                                           present_lanczos_fragment_dxil, sizeof(present_lanczos_fragment_dxil)};
 
     SDL_GPUShader* vertex_shader = render_create_shader(context->device, SDL_GPU_SHADERSTAGE_VERTEX, &vertex_code, 0, 0);
     if (vertex_shader == NULL)
@@ -591,6 +649,7 @@ static bool render_create_pipelines(RenderContext* context)
     context->easu_pipeline = render_create_fullscreen_pipeline(context, vertex_shader, &easu_code, 1, "FSR 1 EASU");
     context->rcas_pipeline = render_create_fullscreen_pipeline(context, vertex_shader, &rcas_code, 1, "FSR 1 RCAS");
     context->rgb_pipeline = render_create_fullscreen_pipeline(context, vertex_shader, &rgb_code, 1, "RGB");
+    context->lanczos_pipeline = render_create_fullscreen_pipeline(context, vertex_shader, &lanczos_code, 1, "Lanczos");
     SDL_ReleaseGPUShader(context->device, vertex_shader);
     // FSR 1 is optional: without it the Filter setting falls back to bilinear.
     if (context->easu_pipeline == NULL || context->rcas_pipeline == NULL)
@@ -610,6 +669,10 @@ static bool render_create_pipelines(RenderContext* context)
     if (context->rgb_pipeline == NULL)
     {
         LOG_WARNING(LOG_CHANNEL_RENDER, "RGB pipeline unavailable, Sharpen without FSR 1 does nothing");
+    }
+    if (context->lanczos_pipeline == NULL)
+    {
+        LOG_WARNING(LOG_CHANNEL_RENDER, "Lanczos pipeline unavailable, the Lanczos filter draws bilinear");
     }
     render_create_cleanup_pipelines(context);
     return context->video_pipeline != NULL;
@@ -723,6 +786,16 @@ static bool render_warm_up(RenderContext* context)
         SDL_BindGPUGraphicsPipeline(render_pass, context->rgb_pipeline);
         SDL_BindGPUFragmentSamplers(render_pass, 0, &rgb_binding, 1);
         SDL_PushGPUFragmentUniformData(command_buffer, 0, zero_constants, sizeof(zero_constants));
+        SDL_DrawGPUPrimitives(render_pass, 3, 1, 0, 0);
+    }
+    if (context->lanczos_pipeline != NULL)
+    {
+        // A 1x1 frame, so every load stays inside the texture.
+        const SDL_GPUTextureSamplerBinding rgb_binding = {rgb, context->bilinear_sampler};
+        const float frame_size[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+        SDL_BindGPUGraphicsPipeline(render_pass, context->lanczos_pipeline);
+        SDL_BindGPUFragmentSamplers(render_pass, 0, &rgb_binding, 1);
+        SDL_PushGPUFragmentUniformData(command_buffer, 0, frame_size, sizeof(frame_size));
         SDL_DrawGPUPrimitives(render_pass, 3, 1, 0, 0);
     }
     SDL_EndGPURenderPass(render_pass);
@@ -859,7 +932,10 @@ bool render_init(RenderContext* context, SDL_Window* window)
     sampler_info.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     sampler_info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     context->bilinear_sampler = SDL_CreateGPUSampler(context->device, &sampler_info);
-    if (context->bilinear_sampler == NULL)
+    sampler_info.min_filter = SDL_GPU_FILTER_NEAREST;
+    sampler_info.mag_filter = SDL_GPU_FILTER_NEAREST;
+    context->nearest_sampler = SDL_CreateGPUSampler(context->device, &sampler_info);
+    if (context->bilinear_sampler == NULL || context->nearest_sampler == NULL)
     {
         LOG_ERROR(LOG_CHANNEL_RENDER, "SDL_CreateGPUSampler failed: %s", SDL_GetError());
         goto failed;
@@ -906,6 +982,11 @@ void render_shutdown(RenderContext* context)
     {
         SDL_ReleaseGPUTexture(context->device, context->chroma_texture);
     }
+    if (context->nearest_sampler != NULL)
+    {
+        SDL_ReleaseGPUSampler(context->device, context->nearest_sampler);
+        context->nearest_sampler = NULL;
+    }
     if (context->bilinear_sampler != NULL)
     {
         SDL_ReleaseGPUSampler(context->device, context->bilinear_sampler);
@@ -929,6 +1010,11 @@ void render_shutdown(RenderContext* context)
     if (context->rcas_pipeline != NULL)
     {
         SDL_ReleaseGPUGraphicsPipeline(context->device, context->rcas_pipeline);
+    }
+    if (context->lanczos_pipeline != NULL)
+    {
+        SDL_ReleaseGPUGraphicsPipeline(context->device, context->lanczos_pipeline);
+        context->lanczos_pipeline = NULL;
     }
     if (context->rgb_pipeline != NULL)
     {
@@ -1301,7 +1387,7 @@ static SDL_GPUTexture* render_create_intermediate_texture(RenderContext* context
 // Ceiling: either release at runtime trips SDL's lock-order inversion under ThreadSanitizer (see
 // render_destroy_device). Upgrade: create the EASU texture at the display size once, and drop the
 // note with issue #40.
-static bool render_ensure_fsr_textures(RenderContext* context, Uint32 output_width, Uint32 output_height)
+static bool render_ensure_rgb_texture(RenderContext* context)
 {
     if (context->fsr_rgb_texture == NULL || context->fsr_rgb_texture_width != context->luma_texture_width ||
         context->fsr_rgb_texture_height != context->luma_texture_height)
@@ -1318,6 +1404,15 @@ static bool render_ensure_fsr_textures(RenderContext* context, Uint32 output_wid
         {
             return false;
         }
+    }
+    return true;
+}
+
+static bool render_ensure_fsr_textures(RenderContext* context, Uint32 output_width, Uint32 output_height)
+{
+    if (!render_ensure_rgb_texture(context))
+    {
+        return false;
     }
     if (context->fsr_easu_texture == NULL || context->fsr_easu_texture_width < output_width ||
         context->fsr_easu_texture_height < output_height)
@@ -1399,8 +1494,8 @@ static void render_push_rcas_constants(SDL_GPUCommandBuffer* command_buffer, flo
 static void render_record_fsr_passes(RenderContext* context, SDL_GPUCommandBuffer* command_buffer, Uint32 target_width,
                                      Uint32 target_height, const RenderColorConversion* color, const RenderScaling* scaling)
 {
-    const SDL_FRect fit_rect = render_compute_fit_rect(context->luma_texture_width, context->luma_texture_height,
-                                                       (int)target_width, (int)target_height);
+    const SDL_FRect fit_rect = render_compute_fit_rect(render_fit_mode(scaling), context->luma_texture_width,
+                                                       context->luma_texture_height, (int)target_width, (int)target_height);
     const bool uses_fsr = context->has_video && context->easu_pipeline != NULL && render_uses_fsr(scaling, context->luma_texture_width,
                                                                 context->luma_texture_height, fit_rect.w, fit_rect.h);
     if (!uses_fsr)
@@ -1488,8 +1583,8 @@ static bool render_uses_sharpen(const RenderContext* context, const RenderScalin
 static void render_record_sharpen_passes(RenderContext* context, SDL_GPUCommandBuffer* command_buffer, Uint32 target_width,
                                          Uint32 target_height, const RenderColorConversion* color, const RenderScaling* scaling)
 {
-    const SDL_FRect fit_rect = render_compute_fit_rect(context->luma_texture_width, context->luma_texture_height,
-                                                       (int)target_width, (int)target_height);
+    const SDL_FRect fit_rect = render_compute_fit_rect(render_fit_mode(scaling), context->luma_texture_width,
+                                                       context->luma_texture_height, (int)target_width, (int)target_height);
     if (!render_uses_sharpen(context, scaling, fit_rect.w, fit_rect.h))
     {
         context->has_sharpen_output = false;
@@ -1528,14 +1623,59 @@ static void render_record_sharpen_passes(RenderContext* context, SDL_GPUCommandB
 }
 
 // Draws the sharpened frame from the top left of the EASU texture into the fit rectangle.
-static void render_draw_sharpened(RenderContext* context, SDL_GPUCommandBuffer* command_buffer, SDL_GPURenderPass* render_pass)
+static void render_draw_sharpened(RenderContext* context, SDL_GPUCommandBuffer* command_buffer, SDL_GPURenderPass* render_pass,
+                                  const RenderScaling* scaling)
 {
     const float uv_scale[4] = {(float)context->luma_texture_width / (float)context->fsr_easu_texture_width,
                                (float)context->luma_texture_height / (float)context->fsr_easu_texture_height, 0.0f, 0.0f};
-    const SDL_GPUTextureSamplerBinding binding = {context->fsr_easu_texture, context->bilinear_sampler};
+    const SDL_GPUTextureSamplerBinding binding = {context->fsr_easu_texture, render_video_sampler(context, scaling)};
     SDL_BindGPUGraphicsPipeline(render_pass, context->rgb_pipeline);
     SDL_BindGPUFragmentSamplers(render_pass, 0, &binding, 1);
     SDL_PushGPUFragmentUniformData(command_buffer, 0, uv_scale, sizeof(uv_scale));
+    SDL_DrawGPUPrimitives(render_pass, 3, 1, 0, 0);
+}
+
+static bool render_uses_lanczos(const RenderContext* context, const RenderScaling* scaling)
+{
+    return context->has_video && scaling != NULL && scaling->filter == RENDER_FILTER_LANCZOS &&
+           context->lanczos_pipeline != NULL && context->rgb_pipeline != NULL;
+}
+
+// Lanczos reads RGB: the sharpened frame when Sharpen made one, else an RGB pass of the frame, recorded
+// here unless the RGB texture already holds this frame in this color.
+static void render_record_lanczos_input(RenderContext* context, SDL_GPUCommandBuffer* command_buffer,
+                                        const RenderColorConversion* color, const RenderScaling* scaling)
+{
+    if (!render_uses_lanczos(context, scaling) || context->has_sharpen_output)
+    {
+        context->has_lanczos_input = false;
+        return;
+    }
+    if (context->has_lanczos_input && render_color_conversion_equals(&context->lanczos_input_color, color))
+    {
+        return;
+    }
+    context->has_lanczos_input = false;
+    if (!render_ensure_rgb_texture(context))
+    {
+        return;
+    }
+    render_record_rgb_pass(context, command_buffer, color);
+    context->has_lanczos_input = true;
+    context->lanczos_input_color = *color;
+}
+
+// Ceiling: 36 texel loads per output pixel, about 2 to 3 times bilinear's cost in the present pass, plus
+// the RGB pass at the frame's size. Upgrade: a separable two-pass version (12 loads) through an
+// intermediate at the output width.
+static void render_draw_lanczos(RenderContext* context, SDL_GPUCommandBuffer* command_buffer, SDL_GPURenderPass* render_pass,
+                                SDL_GPUTexture* source)
+{
+    const float frame_size[4] = {(float)context->luma_texture_width, (float)context->luma_texture_height, 0.0f, 0.0f};
+    const SDL_GPUTextureSamplerBinding binding = {source, context->bilinear_sampler}; // Load ignores the sampler.
+    SDL_BindGPUGraphicsPipeline(render_pass, context->lanczos_pipeline);
+    SDL_BindGPUFragmentSamplers(render_pass, 0, &binding, 1);
+    SDL_PushGPUFragmentUniformData(command_buffer, 0, frame_size, sizeof(frame_size));
     SDL_DrawGPUPrimitives(render_pass, 3, 1, 0, 0);
 }
 
@@ -1548,27 +1688,37 @@ static void render_draw_scene(RenderContext* context, SDL_GPUCommandBuffer* comm
 {
     if (context->has_video)
     {
-        const SDL_FRect fit_rect = render_compute_fit_rect(context->luma_texture_width, context->luma_texture_height,
-                                                           (int)target_width, (int)target_height);
+        const SDL_FRect fit_rect = render_compute_fit_rect(render_fit_mode(scaling), context->luma_texture_width,
+                                                           context->luma_texture_height, (int)target_width, (int)target_height);
         const SDL_GPUViewport viewport = {fit_rect.x, fit_rect.y, fit_rect.w, fit_rect.h, 0.0f, 1.0f};
         SDL_SetGPUViewport(render_pass, &viewport);
         const bool has_fsr_output = context->fsr_output_width == (Uint32)fit_rect.w &&
                                     context->fsr_output_height == (Uint32)fit_rect.h &&
                                     render_uses_fsr(scaling, context->luma_texture_width, context->luma_texture_height,
                                                     fit_rect.w, fit_rect.h);
+        const bool uses_lanczos = render_uses_lanczos(context, scaling);
         if (has_fsr_output)
         {
             render_draw_rcas(context, command_buffer, render_pass, &fit_rect, scaling);
         }
+        else if (uses_lanczos && context->has_sharpen_output && render_uses_sharpen(context, scaling, fit_rect.w, fit_rect.h))
+        {
+            render_draw_lanczos(context, command_buffer, render_pass, context->fsr_easu_texture);
+        }
+        else if (uses_lanczos && context->has_lanczos_input)
+        {
+            render_draw_lanczos(context, command_buffer, render_pass, context->fsr_rgb_texture);
+        }
         else if (context->has_sharpen_output && render_uses_sharpen(context, scaling, fit_rect.w, fit_rect.h))
         {
-            render_draw_sharpened(context, command_buffer, render_pass);
+            render_draw_sharpened(context, command_buffer, render_pass, scaling);
         }
         else
         {
+            SDL_GPUSampler* sampler = render_video_sampler(context, scaling);
             const SDL_GPUTextureSamplerBinding sampler_bindings[2] = {
-                {context->video_planes[RENDER_PLANE_LUMA], context->bilinear_sampler},
-                {context->video_planes[RENDER_PLANE_CHROMA], context->bilinear_sampler},
+                {context->video_planes[RENDER_PLANE_LUMA], sampler},
+                {context->video_planes[RENDER_PLANE_CHROMA], sampler},
             };
             SDL_BindGPUGraphicsPipeline(render_pass, context->video_pipeline);
             SDL_BindGPUFragmentSamplers(render_pass, 0, sampler_bindings, 2);
@@ -1746,6 +1896,7 @@ RenderResult render_frame(RenderContext* context, const CaptureFrame* new_frame,
         context->fsr_output_width = 0; // The EASU output shows the previous frame.
         context->fsr_output_height = 0;
         context->has_sharpen_output = false;
+        context->has_lanczos_input = false;
     }
     if (overlay != NULL && overlay->prepare != NULL)
     {
@@ -1754,6 +1905,7 @@ RenderResult render_frame(RenderContext* context, const CaptureFrame* new_frame,
     // A screenshot this frame has the swapchain's size, so it reuses the same EASU output.
     render_record_fsr_passes(context, command_buffer, swapchain_width, swapchain_height, color, scaling);
     render_record_sharpen_passes(context, command_buffer, swapchain_width, swapchain_height, color, scaling);
+    render_record_lanczos_input(context, command_buffer, color, scaling);
 
     SDL_GPURenderPass* render_pass = render_begin_cleared_pass(command_buffer, swapchain_texture);
     render_draw_scene(context, command_buffer, render_pass, swapchain_width, swapchain_height, color, scaling, overlay);
@@ -1803,7 +1955,7 @@ static SDL_PixelFormat render_surface_format_for(SDL_GPUTextureFormat texture_fo
     }
 }
 
-bool render_save_screenshot(RenderContext* context, const RenderColorConversion* color, const char* path)
+bool render_save_screenshot(RenderContext* context, const RenderColorConversion* color, RenderFilter filter, const char* path)
 {
     bool succeeded = false;
     SDL_GPUTexture* target = NULL;
@@ -1856,9 +2008,13 @@ bool render_save_screenshot(RenderContext* context, const RenderColorConversion*
         LOG_ERROR(LOG_CHANNEL_RENDER, "SDL_AcquireGPUCommandBuffer failed: %s", SDL_GetError());
         goto cleanup;
     }
-    // At source size the fit rectangle is the whole target.
+    // At source size every fit mode is the whole target, so only the sampler matters.
     SDL_GPURenderPass* render_pass = render_begin_cleared_pass(command_buffer, target);
-    render_draw_scene(context, command_buffer, render_pass, width, height, color, NULL, NULL);
+    RenderScaling screenshot_scaling;
+    SDL_zero(screenshot_scaling);
+    screenshot_scaling.fit_mode = RENDER_FIT_MODE_FIT;
+    screenshot_scaling.filter = filter == RENDER_FILTER_NEAREST ? RENDER_FILTER_NEAREST : RENDER_FILTER_BILINEAR;
+    render_draw_scene(context, command_buffer, render_pass, width, height, color, &screenshot_scaling, NULL);
     SDL_EndGPURenderPass(render_pass);
 
     SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(command_buffer);

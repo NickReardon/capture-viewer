@@ -480,7 +480,10 @@ const char* const command_line_usage =
     "  --range auto|limited|full    Color range override\n"
     "  --matrix auto|601|709|2020   Color matrix override\n"
     "  --audio-delay <ms>           Audio delay, 0-500\n"
-    "  --filter bilinear|fsr1       Upscale filter. FSR 1 applies only when the window enlarges the frame\n"
+    "  --filter bilinear|nearest|lanczos|fsr1\n"
+    "                               Scaling filter. FSR 1 applies only when the window enlarges the frame\n"
+    "  --fit fit|fill|stretch|integer|1:1\n"
+    "                               Where the frame goes in the window (default fit)\n"
     "  --deblock off|edge|dct-fast|dct-high\n"
     "                               Remove JPEG blocking from MJPEG and OS-decoded modes\n"
     "  --deblock-strength <x>       Deblock strength, 0.25-3 (default 1)\n"
@@ -518,22 +521,42 @@ bool settings_parse_deblock_token(const char* text, RenderDeblock* out_deblock)
     return false;
 }
 
+static const char* const settings_filter_tokens[RENDER_FILTER_COUNT] = {"bilinear", "nearest", "lanczos", "fsr1"};
+
 const char* settings_filter_token(RenderFilter filter)
 {
-    return filter == RENDER_FILTER_FSR1 ? "fsr1" : "bilinear";
+    return filter >= RENDER_FILTER_BILINEAR && filter < RENDER_FILTER_COUNT ? settings_filter_tokens[filter] : "bilinear";
 }
 
 bool settings_parse_filter_token(const char* text, RenderFilter* out_filter)
 {
-    if (SDL_strcasecmp(text, "fsr1") == 0)
+    for (int filter = 0; filter < RENDER_FILTER_COUNT; ++filter)
     {
-        *out_filter = RENDER_FILTER_FSR1;
-        return true;
+        if (SDL_strcasecmp(text, settings_filter_tokens[filter]) == 0)
+        {
+            *out_filter = (RenderFilter)filter;
+            return true;
+        }
     }
-    if (SDL_strcasecmp(text, "bilinear") == 0)
+    return false;
+}
+
+static const char* const settings_fit_mode_tokens[RENDER_FIT_MODE_COUNT] = {"fit", "fill", "stretch", "integer", "1:1"};
+
+const char* settings_fit_mode_token(RenderFitMode fit_mode)
+{
+    return fit_mode >= RENDER_FIT_MODE_FIT && fit_mode < RENDER_FIT_MODE_COUNT ? settings_fit_mode_tokens[fit_mode] : "fit";
+}
+
+bool settings_parse_fit_mode_token(const char* text, RenderFitMode* out_fit_mode)
+{
+    for (int fit_mode = 0; fit_mode < RENDER_FIT_MODE_COUNT; ++fit_mode)
     {
-        *out_filter = RENDER_FILTER_BILINEAR;
-        return true;
+        if (SDL_strcasecmp(text, settings_fit_mode_tokens[fit_mode]) == 0)
+        {
+            *out_fit_mode = (RenderFitMode)fit_mode;
+            return true;
+        }
     }
     return false;
 }
@@ -680,7 +703,7 @@ const char* settings_matrix_token(ColorMatrix matrix)
 static bool settings_option_takes_value(const char* argument)
 {
     static const char* const options_with_values[] = {
-        "--device", "--mode", "--range", "--matrix", "--audio-delay", "--filter", "--deblock", "--deblock-strength",
+        "--device", "--mode", "--range", "--matrix", "--audio-delay", "--filter", "--fit", "--deblock", "--deblock-strength",
         "--temporal-denoise", "--sharpen", "--run-seconds",
         "--screenshot", "--screenshot-window", "--screenshot-after", "--dump-yuv", "--input-frame", "--replay", "--replay-end",
     };
@@ -784,6 +807,11 @@ bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_
         {
             is_valid = settings_parse_filter_token(value, &out_options->filter);
             out_options->has_filter = is_valid;
+        }
+        else if (SDL_strcmp(argument, "--fit") == 0)
+        {
+            is_valid = settings_parse_fit_mode_token(value, &out_options->fit_mode);
+            out_options->has_fit_mode = is_valid;
         }
         else if (SDL_strcmp(argument, "--deblock") == 0)
         {
@@ -1484,6 +1512,7 @@ static char* settings_store_to_json(const SettingsStore* store, const Settings* 
         cJSON_AddBoolToObject(root, "fullscreen", settings->fullscreen) != NULL &&
         cJSON_AddBoolToObject(root, "exclusive_fullscreen", settings->exclusive_fullscreen) != NULL &&
         cJSON_AddStringToObject(root, "screenshot_folder", settings->screenshot_folder) != NULL &&
+        cJSON_AddStringToObject(root, "fit_mode", settings_fit_mode_token(settings->scaling.fit_mode)) != NULL &&
         cJSON_AddStringToObject(root, "upscale_filter", settings_filter_token(settings->scaling.filter)) != NULL &&
         cJSON_AddNumberToObject(root, "fsr_sharpness_stops", (double)settings->scaling.sharpness_stops) != NULL &&
         cJSON_AddBoolToObject(root, "sharpen", settings->scaling.sharpen) != NULL &&
@@ -1740,8 +1769,15 @@ static bool settings_store_from_json(SettingsStore* store, Settings* settings, c
     settings_json_read_string(root, "upscale_filter", filter_token, sizeof(filter_token));
     if (filter_token[0] != '\0' && !settings_parse_filter_token(filter_token, &settings->scaling.filter))
     {
-        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings field 'upscale_filter' is '%s', not bilinear or fsr1, ignored",
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings field 'upscale_filter' is '%s', not bilinear, nearest, lanczos or fsr1, ignored",
                     filter_token);
+    }
+    char fit_mode_token[16] = "";
+    settings_json_read_string(root, "fit_mode", fit_mode_token, sizeof(fit_mode_token));
+    if (fit_mode_token[0] != '\0' && !settings_parse_fit_mode_token(fit_mode_token, &settings->scaling.fit_mode))
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings field 'fit_mode' is '%s', not fit, fill, stretch, integer or 1:1, ignored",
+                    fit_mode_token);
     }
     double sharpness_stops = 0.0;
     if (settings_json_read_number(root, "fsr_sharpness_stops", 0.0, (double)RENDER_FSR_SHARPNESS_MAX_STOPS, &sharpness_stops))
@@ -2324,6 +2360,44 @@ static void overlay_draw_profile_controls(Settings* settings, const CameraEntry*
     igEndDisabled();
 }
 
+// "Help choosing settings" (ADR 0007): the trade-offs behind the mode list and the scaling options.
+static void overlay_draw_settings_help(void)
+{
+    if (igSmallButton("Help choosing settings"))
+    {
+        igOpenPopup_Str("Help choosing settings", 0);
+    }
+    if (!igBeginPopup("Help choosing settings", ImGuiWindowFlags_AlwaysAutoResize))
+    {
+        return;
+    }
+    igPushTextWrapPos(560.0f);
+    igSeparatorText("Uncompressed or compressed");
+    igTextWrapped("Uncompressed modes (NV12, YUY2) show exactly what the device sends and add no decode time. "
+                  "Compressed modes (MJPEG) fit more pixels or frames through USB, but add a few milliseconds of "
+                  "decoding and can show blocks in fine detail. NV12 that Windows decodes from MJPEG counts as "
+                  "compressed. Auto prefers uncompressed when it reaches the same frame rate.");
+    igSeparatorText("Frame rate or resolution");
+    igTextWrapped("For games, frame rate usually matters more: 1080p at 60 fps feels smoother and responds faster than "
+                  "4K at 30 fps. Auto picks the highest frame rate your display can show, then the highest resolution.");
+    igSeparatorText("Detail-heavy sources");
+    igTextWrapped("A desktop, a strategy game or small UI text can look better in a higher-resolution compressed mode "
+                  "than in a lower-resolution uncompressed one, because scaling up blurs text more than light "
+                  "compression does. Try both and keep the one that reads better.");
+    igSeparatorText("Fit and filter");
+    igTextWrapped("Fit keeps the whole picture, Fill crops it to cover the window, Stretch ignores the aspect ratio, "
+                  "Integer scales by whole numbers only, and 1:1 shows source pixels unscaled. Bilinear is smooth, "
+                  "Nearest keeps hard pixel edges for pixel-art and retro sources (exact with Integer), Lanczos is "
+                  "sharper than bilinear at a small GPU cost, and FSR 1 sharpens edges when the window is larger "
+                  "than the video.");
+    igPopTextWrapPos();
+    if (igButton("Close", overlay_zero_size))
+    {
+        igCloseCurrentPopup();
+    }
+    igEndPopup();
+}
+
 static void overlay_draw_video_controls(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
                                         int slow_mode_count)
 {
@@ -2358,6 +2432,7 @@ static void overlay_draw_video_controls(Settings* settings, const DeviceCatalog*
     }
     overlay_draw_profile_controls(settings, selected_camera, store);
     overlay_draw_mode_controls(settings, selected_camera, slow_mode_count);
+    overlay_draw_settings_help();
 }
 
 static void overlay_draw_audio_controls(Settings* settings, const DeviceCatalog* catalog)
@@ -2545,6 +2620,22 @@ static void overlay_draw_status(const OverlayStatus* status)
 
 static void overlay_draw_scaling_controls(Settings* settings)
 {
+    if (igBeginCombo("Fit", render_fit_mode_name(settings->scaling.fit_mode), 0))
+    {
+        for (int fit_index = 0; fit_index < RENDER_FIT_MODE_COUNT; ++fit_index)
+        {
+            const RenderFitMode fit_mode = (RenderFitMode)fit_index;
+            if (igSelectable_Bool(render_fit_mode_name(fit_mode), settings->scaling.fit_mode == fit_mode, 0, overlay_zero_size))
+            {
+                settings->scaling.fit_mode = fit_mode;
+            }
+        }
+        igEndCombo();
+    }
+    if (settings->scaling.fit_mode == RENDER_FIT_MODE_INTEGER && settings->scaling.filter == RENDER_FILTER_NEAREST)
+    {
+        igTextDisabled("Integer with Nearest: every source pixel becomes an exact square block.");
+    }
     if (igBeginCombo("Filter", render_filter_name(settings->scaling.filter), 0))
     {
         for (int filter_index = 0; filter_index < RENDER_FILTER_COUNT; ++filter_index)

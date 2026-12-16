@@ -567,8 +567,9 @@ static void settings_apply_changes(App* app)
     {
         const RenderScaling* scaling = &settings->scaling;
         LOG_INFO(LOG_CHANNEL_RENDER,
-                 "Picture filters: upscale %s, sharpen %s, sharpness %.2f stops, deblock %s at %.2f, temporal denoise %s at %.2f",
-                 render_filter_name(scaling->filter), scaling->sharpen ? "on" : "off", (double)scaling->sharpness_stops,
+                 "Picture filters: fit %s, upscale %s, sharpen %s, sharpness %.2f stops, deblock %s at %.2f, temporal denoise %s at %.2f",
+                 render_fit_mode_name(scaling->fit_mode), render_filter_name(scaling->filter), scaling->sharpen ? "on" : "off",
+                 (double)scaling->sharpness_stops,
                  render_deblock_name(scaling->deblock), (double)scaling->deblock_strength,
                  scaling->temporal_denoise ? "on" : "off", (double)scaling->temporal_strength);
         app->window_needs_redraw = true;
@@ -793,9 +794,9 @@ static void app_pick_white_balance(App* app, float window_x, float window_y)
     const float density = SDL_GetWindowPixelDensity(app->window);
     const float pixel_x = window_x * (density > 0.0f ? density : 1.0f);
     const float pixel_y = window_y * (density > 0.0f ? density : 1.0f);
-    // Ceiling: assumes the Fit layout the present pass draws today. Upgrade: share the fit mode with
-    // render once #23 adds Fill, Integer and 1:1.
-    const SDL_FRect fit_rect = render_compute_fit_rect(frame->width, frame->height, pixel_width, pixel_height);
+    // The same layout the present pass draws. Fill and 1:1 can place it past the window's edges.
+    const SDL_FRect fit_rect = render_compute_fit_rect(app->settings.scaling.fit_mode, frame->width, frame->height,
+                                                       pixel_width, pixel_height);
     if (fit_rect.w <= 0.0f || fit_rect.h <= 0.0f || pixel_x < fit_rect.x || pixel_y < fit_rect.y ||
         pixel_x >= fit_rect.x + fit_rect.w || pixel_y >= fit_rect.y + fit_rect.h)
     {
@@ -1520,6 +1521,10 @@ static void app_apply_command_line(App* app)
     {
         settings->scaling.filter = options->filter;
     }
+    if (options->has_fit_mode)
+    {
+        settings->scaling.fit_mode = options->fit_mode;
+    }
     if (options->has_deblock)
     {
         settings->scaling.deblock = options->deblock;
@@ -1597,7 +1602,7 @@ static void app_advance_test_run(App* app, const CaptureFrame* presented_frame)
         RenderColorConversion color;
         render_compute_color_conversion(matrix, range, &color);
         render_apply_picture_adjustments(&app->settings.picture, matrix, &color);
-        bool succeeded = render_save_screenshot(&app->render, &color, options->screenshot_path);
+        bool succeeded = render_save_screenshot(&app->render, &color, app->settings.scaling.filter, options->screenshot_path);
         if (options->dump_yuv_path[0] != '\0')
         {
             succeeded &= app_dump_frame_planes(presented_frame, options->dump_yuv_path);

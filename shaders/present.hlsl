@@ -27,7 +27,77 @@ VertexOutput VertexMain(uint VertexIndex : SV_VertexID)
 #define COMBINED_IMAGE_SAMPLER
 #endif
 
-#ifdef PRESENT_RGB
+#if defined(PRESENT_LANCZOS)
+
+// Lanczos draw: Lanczos-3 (6x6 taps) from an RGB intermediate holding the frame at its top left,
+// into the viewport. Reads with Load, so no sampler filtering is involved. The result is clamped to the
+// four nearest texels, which removes the ringing halos Lanczos puts around hard edges such as game UI.
+// Ceiling: the kernel keeps its source-pixel width when the frame is shrunk, so a downscale aliases
+// about as much as bilinear. Upgrade: widen the kernel by the shrink ratio, with more taps.
+COMBINED_IMAGE_SAMPLER Texture2D<float4> RgbTexture : register(t0, space2);
+COMBINED_IMAGE_SAMPLER SamplerState RgbSampler : register(s0, space2);
+
+cbuffer LanczosRegion : register(b0, space3)
+{
+    float4 FrameSize; // xy: frame size in texels. zw unused.
+};
+
+static const float Pi = 3.14159265;
+
+float LanczosWeight(float Distance)
+{
+    const float X = abs(Distance);
+    if (X < 1e-4)
+    {
+        return 1.0;
+    }
+    if (X >= 3.0)
+    {
+        return 0.0;
+    }
+    const float PiX = Pi * X;
+    return 3.0 * sin(PiX) * sin(PiX / 3.0) / (PiX * PiX);
+}
+
+float4 FragmentMain(VertexOutput Input) : SV_Target0
+{
+    const float2 Position = Input.TexCoord * FrameSize.xy - 0.5;
+    const float2 Base = floor(Position);
+    const float2 Fraction = Position - Base;
+    const int2 LastTexel = int2(FrameSize.xy) - 1;
+
+    float WeightsX[6];
+    float WeightsY[6];
+    [unroll] for (int Tap = 0; Tap < 6; ++Tap)
+    {
+        WeightsX[Tap] = LanczosWeight(float(Tap - 2) - Fraction.x);
+        WeightsY[Tap] = LanczosWeight(float(Tap - 2) - Fraction.y);
+    }
+
+    float3 Sum = float3(0.0, 0.0, 0.0);
+    float WeightSum = 0.0;
+    float3 NearMinimum = float3(1.0, 1.0, 1.0);
+    float3 NearMaximum = float3(0.0, 0.0, 0.0);
+    [unroll] for (int Row = 0; Row < 6; ++Row)
+    {
+        [unroll] for (int Column = 0; Column < 6; ++Column)
+        {
+            const int2 Texel = clamp(int2(Base) + int2(Column - 2, Row - 2), int2(0, 0), LastTexel);
+            const float3 Color = RgbTexture.Load(int3(Texel, 0)).rgb;
+            const float Weight = WeightsX[Column] * WeightsY[Row];
+            Sum += Color * Weight;
+            WeightSum += Weight;
+            if ((Row == 2 || Row == 3) && (Column == 2 || Column == 3))
+            {
+                NearMinimum = min(NearMinimum, Color);
+                NearMaximum = max(NearMaximum, Color);
+            }
+        }
+    }
+    return float4(clamp(Sum / WeightSum, NearMinimum, NearMaximum), 1.0);
+}
+
+#elif defined(PRESENT_RGB)
 
 // RGB draw: an RGB intermediate the size of the frame, sitting at the top left of a possibly larger
 // texture, drawn into the viewport. Used for sharpening without FSR 1, where RCAS writes that texture.
@@ -74,4 +144,4 @@ float4 FragmentMain(VertexOutput Input) : SV_Target0
     return float4(Rgb, 1.0);
 }
 
-#endif // PRESENT_RGB
+#endif // PRESENT_LANCZOS, PRESENT_RGB

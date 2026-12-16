@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Compiles the shaders to SPIR-V (Vulkan) and DXIL (D3D12) and writes src/present_shaders_spirv.h and
 # src/present_shaders_dxil.h, which src/present_shaders.h includes:
-# - shaders/present.hlsl: the vertex shader, the YCbCr present pass, and the RGB draw (PRESENT_RGB).
+# - shaders/present.hlsl: the vertex shader, the YCbCr present pass, the RGB draw (PRESENT_RGB) and the
+#   Lanczos draw (PRESENT_LANCZOS).
 # - shaders/fsr1.hlsl: the FSR 1 EASU and RCAS passes.
 # - shaders/cleanup.hlsl: the edge deblock, DCT deblock and temporal compute passes, each for one
 #   channel (luma) and two channels (chroma).
@@ -63,6 +64,7 @@ build_target() {
     compile present_vertex vs_6_0 VertexMain "$present_source"
     compile present_fragment ps_6_0 FragmentMain "$present_source"
     compile present_rgb_fragment ps_6_0 FragmentMain "$present_source" -D PRESENT_RGB
+    compile present_lanczos_fragment ps_6_0 FragmentMain "$present_source" -D PRESENT_LANCZOS
     # AMD's headers predate HLSL 2021, which rejects their vector ternaries, so they compile as HLSL 2018.
     for pass in easu rcas; do
         compile "fsr_${pass}_fragment" ps_6_0 FragmentMain "$fsr_source" -HV 2018 -D "FSR1_${pass^^}"
@@ -78,9 +80,9 @@ build_target() {
         echo "// shaders/cleanup.hlsl. Do not edit."
         echo "#pragma once"
         echo
-        for name in present_vertex present_fragment present_rgb_fragment fsr_easu_fragment fsr_rcas_fragment \
-            cleanup_edge_luma cleanup_edge_chroma cleanup_dct_luma cleanup_dct_chroma cleanup_temporal_luma \
-            cleanup_temporal_chroma; do
+        for name in present_vertex present_fragment present_rgb_fragment present_lanczos_fragment fsr_easu_fragment \
+            fsr_rcas_fragment cleanup_edge_luma cleanup_edge_chroma cleanup_dct_luma cleanup_dct_chroma \
+            cleanup_temporal_luma cleanup_temporal_chroma; do
             emit_array "${name}_$target" "$work_directory/$name.$extension"
         done
     } >"$output_file"

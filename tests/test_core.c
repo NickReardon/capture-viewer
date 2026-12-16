@@ -432,7 +432,6 @@ static void test_color_conversion(void)
     EXPECT_NEAR(rgb[2], 0.0, 0.01);
 }
 
-// Applies a conversion's rows and gamma to one YCbCr sample (0-255), as the present shader does.
 static bool float_rows_equal(const float* left, const float* right)
 {
     for (int column = 0; column < 4; ++column)
@@ -451,6 +450,7 @@ static bool color_conversions_equal(const RenderColorConversion* left, const Ren
            float_rows_equal(left->blue_row, right->blue_row) && float_rows_equal(left->gamma_row, right->gamma_row);
 }
 
+// Applies a conversion's rows and gamma to one YCbCr sample (0-255), as the present shader does.
 static void apply_conversion(const RenderColorConversion* conversion, float luma, float blue_difference, float red_difference,
                              float out_rgb[3])
 {
@@ -572,23 +572,57 @@ static void test_eyedropper_gains(void)
     EXPECT_TRUE(gains[2] == PICTURE_GAIN_MAX);
 }
 
+static void expect_rect(SDL_FRect rect, float x, float y, float w, float h)
+{
+    EXPECT_NEAR(rect.x, x, 0.0);
+    EXPECT_NEAR(rect.y, y, 0.0);
+    EXPECT_NEAR(rect.w, w, 0.0);
+    EXPECT_NEAR(rect.h, h, 0.0);
+}
+
 static void test_fit_rect(void)
 {
-    // 16:9 into a 4:3 window letterboxes top and bottom.
-    SDL_FRect rect = render_compute_fit_rect(1920, 1080, 1024, 768);
-    EXPECT_NEAR(rect.w, 1024, 0.0);
-    EXPECT_NEAR(rect.h, 576, 0.0);
-    EXPECT_NEAR(rect.x, 0, 0.0);
-    EXPECT_NEAR(rect.y, 96, 0.0);
+    // Fit: 16:9 into a 4:3 window letterboxes top and bottom.
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_FIT, 1920, 1080, 1024, 768), 0, 96, 1024, 576);
     // 16:9 into an ultrawide pillarboxes left and right, and upscales.
-    rect = render_compute_fit_rect(1920, 1080, 3440, 1440);
-    EXPECT_NEAR(rect.w, 2560, 0.0);
-    EXPECT_NEAR(rect.h, 1440, 0.0);
-    EXPECT_NEAR(rect.x, 440, 0.0);
-    EXPECT_NEAR(rect.y, 0, 0.0);
-    // Degenerate input fills the target.
-    rect = render_compute_fit_rect(0, 0, 800, 600);
-    EXPECT_NEAR(rect.w, 800, 0.0);
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_FIT, 1920, 1080, 3440, 1440), 440, 0, 2560, 1440);
+    // Degenerate input fills the target in every mode.
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_FIT, 0, 0, 800, 600), 0, 0, 800, 600);
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_NATIVE, 640, 480, 0, 0), 0, 0, 0, 0);
+
+    // Fill: covers the window, cropping the sides that overflow (centered, so negative x).
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_FILL, 1920, 1080, 1024, 768), -171, 0, 1365, 768);
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_FILL, 1920, 1080, 3440, 1440), 0, -248, 3440, 1935);
+    // Same aspect: Fill equals Fit.
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_FILL, 1280, 720, 1920, 1080), 0, 0, 1920, 1080);
+
+    // Stretch: the whole window, aspect ignored.
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_STRETCH, 1920, 1080, 1024, 768), 0, 0, 1024, 768);
+
+    // Integer: largest whole scale that fits, centered.
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_INTEGER, 640, 360, 1920, 1080), 0, 0, 1920, 1080);
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_INTEGER, 640, 360, 1900, 1080), 310, 180, 1280, 720);
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_INTEGER, 320, 240, 1280, 720), 160, 0, 960, 720);
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_INTEGER, 64, 36, 1280, 720), 0, 0, 1280, 720);
+    // Does not fit at 1x: falls back to Fit.
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_INTEGER, 1920, 1080, 1280, 720), 0, 0, 1280, 720);
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_INTEGER, 1920, 1080, 1024, 768), 0, 96, 1024, 576);
+
+    // 1:1: source pixels, centered, cropped when the window is smaller.
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_NATIVE, 640, 480, 1280, 720), 320, 120, 640, 480);
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_NATIVE, 1920, 1080, 1280, 720), -320, -180, 1920, 1080);
+    // Odd leftover: the extra pixel goes right and bottom, like Fit.
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_NATIVE, 640, 480, 641, 481), 0, 0, 640, 480);
+
+    // Tokens round trip.
+    for (int fit_index = 0; fit_index < RENDER_FIT_MODE_COUNT; ++fit_index)
+    {
+        RenderFitMode parsed = RENDER_FIT_MODE_COUNT;
+        EXPECT_TRUE(settings_parse_fit_mode_token(settings_fit_mode_token((RenderFitMode)fit_index), &parsed) &&
+                    parsed == (RenderFitMode)fit_index);
+    }
+    RenderFitMode fit_mode = RENDER_FIT_MODE_FIT;
+    EXPECT_TRUE(!settings_parse_fit_mode_token("zoom", &fit_mode) && fit_mode == RENDER_FIT_MODE_FIT);
 }
 
 static float test_bits_to_float(Uint32 bits)
@@ -631,7 +665,10 @@ static void test_fsr_scaling(void)
     EXPECT_TRUE(settings_parse_filter_token("FSR1", &filter) && filter == RENDER_FILTER_FSR1);
     EXPECT_TRUE(SDL_strcmp(settings_filter_token(filter), "fsr1") == 0);
     EXPECT_TRUE(settings_parse_filter_token("bilinear", &filter) && filter == RENDER_FILTER_BILINEAR);
-    EXPECT_TRUE(!settings_parse_filter_token("lanczos", &filter));
+    EXPECT_TRUE(settings_parse_filter_token("Nearest", &filter) && filter == RENDER_FILTER_NEAREST);
+    EXPECT_TRUE(SDL_strcmp(settings_filter_token(filter), "nearest") == 0);
+    EXPECT_TRUE(settings_parse_filter_token("lanczos", &filter) && filter == RENDER_FILTER_LANCZOS);
+    EXPECT_TRUE(!settings_parse_filter_token("bicubic", &filter));
 }
 
 static void test_cleanup_constants(void)
@@ -744,7 +781,7 @@ static void test_command_line(void)
                               "full", "--matrix", "709", "--audio-delay", "40", "--no-overlay", "--run-seconds", "10",
                               "--screenshot", "out.png", "--screenshot-after", "2", "--dump-yuv", "planes",
                               "--screenshot-window", "window.png", "--filter", "fsr1", "--deblock", "dct-fast",
-                              "--deblock-strength", "1.5", "--temporal-denoise", "0.3", "--sharpen", "0.5"};
+                              "--deblock-strength", "1.5", "--temporal-denoise", "0.3", "--sharpen", "0.5", "--fit", "1:1"};
     EXPECT_TRUE(settings_parse_command_line((int)SDL_arraysize(full_arguments), full_arguments, &options, error_message,
                                             sizeof(error_message)));
     EXPECT_TRUE(SDL_strcmp(options.device_name, "ShadowCast") == 0);
@@ -758,6 +795,7 @@ static void test_command_line(void)
     EXPECT_TRUE(SDL_strcmp(options.screenshot_path, "out.png") == 0 && SDL_strcmp(options.dump_yuv_path, "planes") == 0);
     EXPECT_TRUE(SDL_strcmp(options.window_screenshot_path, "window.png") == 0);
     EXPECT_TRUE(options.has_filter && options.filter == RENDER_FILTER_FSR1);
+    EXPECT_TRUE(options.has_fit_mode && options.fit_mode == RENDER_FIT_MODE_NATIVE);
     EXPECT_TRUE(options.has_deblock && options.deblock == RENDER_DEBLOCK_DCT_FAST);
     EXPECT_NEAR(options.deblock_strength, 1.5, 1e-6);
     EXPECT_NEAR(options.temporal_strength, 0.3, 1e-6);
@@ -765,7 +803,8 @@ static void test_command_line(void)
 
     char* defaults[] = {"capture_viewer"};
     EXPECT_TRUE(settings_parse_command_line(1, defaults, &options, error_message, sizeof(error_message)));
-    EXPECT_TRUE(!options.has_mode && options.audio_delay_ms == -1 && options.run_seconds == 0.0f && !options.has_filter);
+    EXPECT_TRUE(!options.has_mode && options.audio_delay_ms == -1 && options.run_seconds == 0.0f && !options.has_filter &&
+                !options.has_fit_mode);
     EXPECT_TRUE(!options.has_deblock && options.deblock_strength == 0.0f && options.temporal_strength == 0.0f &&
                 options.sharpen_stops < 0.0f);
     char* bad_deblock[] = {"capture_viewer", "--deblock", "strong"};
@@ -777,8 +816,10 @@ static void test_command_line(void)
     EXPECT_TRUE(!settings_parse_command_line(2, unknown, &options, error_message, sizeof(error_message)));
     char* missing_value[] = {"capture_viewer", "--mode"};
     EXPECT_TRUE(!settings_parse_command_line(2, missing_value, &options, error_message, sizeof(error_message)));
-    char* bad_filter[] = {"capture_viewer", "--filter", "lanczos"};
+    char* bad_filter[] = {"capture_viewer", "--filter", "bicubic"};
     EXPECT_TRUE(!settings_parse_command_line(3, bad_filter, &options, error_message, sizeof(error_message)));
+    char* bad_fit[] = {"capture_viewer", "--fit", "zoom"};
+    EXPECT_TRUE(!settings_parse_command_line(3, bad_fit, &options, error_message, sizeof(error_message)));
     char* bad_delay[] = {"capture_viewer", "--audio-delay", "900"};
     EXPECT_TRUE(!settings_parse_command_line(3, bad_delay, &options, error_message, sizeof(error_message)));
     char* dump_without_screenshot[] = {"capture_viewer", "--dump-yuv", "planes"};
@@ -908,6 +949,7 @@ static void test_settings_round_trip(void)
     settings.exclusive_fullscreen = true;
     SDL_strlcpy(settings.screenshot_folder, "D:/Shots", sizeof(settings.screenshot_folder));
     settings.scaling.filter = RENDER_FILTER_FSR1;
+    settings.scaling.fit_mode = RENDER_FIT_MODE_INTEGER;
     settings.scaling.sharpness_stops = 0.75f;
     settings.scaling.sharpen = true;
     settings.scaling.deblock = RENDER_DEBLOCK_DCT_HIGH;
@@ -962,7 +1004,7 @@ static void test_settings_round_trip(void)
     EXPECT_TRUE(!loaded.audio_input_follows_camera && !loaded.overlay_visible);
     EXPECT_TRUE(loaded.fullscreen && loaded.exclusive_fullscreen);
     EXPECT_TRUE(SDL_strcmp(loaded.screenshot_folder, "D:/Shots") == 0);
-    EXPECT_TRUE(loaded.scaling.filter == RENDER_FILTER_FSR1);
+    EXPECT_TRUE(loaded.scaling.filter == RENDER_FILTER_FSR1 && loaded.scaling.fit_mode == RENDER_FIT_MODE_INTEGER);
     EXPECT_NEAR(loaded.scaling.sharpness_stops, 0.75, 1e-6);
     EXPECT_TRUE(loaded.scaling.sharpen && loaded.scaling.deblock == RENDER_DEBLOCK_DCT_HIGH && loaded.scaling.temporal_denoise);
     EXPECT_NEAR(loaded.scaling.deblock_strength, 1.75, 1e-6);
