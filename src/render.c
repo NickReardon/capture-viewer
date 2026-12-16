@@ -1246,7 +1246,7 @@ static SDL_GPUTexture* render_create_intermediate_texture(RenderContext* context
 // Ceiling: either release at runtime trips SDL's lock-order inversion under ThreadSanitizer (see
 // render_destroy_device). Upgrade: create the EASU texture at the display size once, and drop the
 // note with issue #40.
-static bool render_ensure_fsr_textures(RenderContext* context, Uint32 output_width, Uint32 output_height)
+static bool render_ensure_rgb_texture(RenderContext* context)
 {
     if (context->fsr_rgb_texture == NULL || context->fsr_rgb_texture_width != context->luma_texture_width ||
         context->fsr_rgb_texture_height != context->luma_texture_height)
@@ -1263,6 +1263,15 @@ static bool render_ensure_fsr_textures(RenderContext* context, Uint32 output_wid
         {
             return false;
         }
+    }
+    return true;
+}
+
+static bool render_ensure_fsr_textures(RenderContext* context, Uint32 output_width, Uint32 output_height)
+{
+    if (!render_ensure_rgb_texture(context))
+    {
+        return false;
     }
     if (context->fsr_easu_texture == NULL || context->fsr_easu_texture_width < output_width ||
         context->fsr_easu_texture_height < output_height)
@@ -1506,7 +1515,7 @@ static void render_record_lanczos_input(RenderContext* context, SDL_GPUCommandBu
         return;
     }
     context->has_lanczos_input = false;
-    if (!render_ensure_fsr_textures(context, (Uint32)context->luma_texture_width, (Uint32)context->luma_texture_height))
+    if (!render_ensure_rgb_texture(context))
     {
         return;
     }
