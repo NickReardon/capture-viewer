@@ -248,9 +248,16 @@ void picture_adjustments_set_defaults(PictureAdjustments* adjustments)
 
 bool picture_adjustments_are_default(const PictureAdjustments* adjustments)
 {
-    return adjustments->red_gain == 1.0f && adjustments->green_gain == 1.0f && adjustments->blue_gain == 1.0f &&
-           adjustments->brightness == 0.0f && adjustments->contrast == 1.0f && adjustments->saturation == 1.0f &&
-           adjustments->gamma == 1.0f;
+    PictureAdjustments defaults;
+    picture_adjustments_set_defaults(&defaults);
+    return picture_adjustments_equal(adjustments, &defaults);
+}
+
+bool picture_adjustments_equal(const PictureAdjustments* left, const PictureAdjustments* right)
+{
+    return left->red_gain == right->red_gain && left->green_gain == right->green_gain &&
+           left->blue_gain == right->blue_gain && left->brightness == right->brightness &&
+           left->contrast == right->contrast && left->saturation == right->saturation && left->gamma == right->gamma;
 }
 
 void picture_adjustments_clamp(PictureAdjustments* adjustments)

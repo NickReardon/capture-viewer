@@ -251,6 +251,7 @@ void render_compute_color_conversion(ColorMatrix matrix, ColorRange range, Rende
 
 void picture_adjustments_set_defaults(PictureAdjustments* adjustments);
 bool picture_adjustments_are_default(const PictureAdjustments* adjustments);
+bool picture_adjustments_equal(const PictureAdjustments* left, const PictureAdjustments* right);
 // Clamps every value into its slider range. Values from the settings file pass through here.
 void picture_adjustments_clamp(PictureAdjustments* adjustments);
 // Folds the affine adjustments into the conversion rows and sets the gamma exponent. matrix gives the

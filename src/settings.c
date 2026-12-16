@@ -1166,7 +1166,7 @@ static bool settings_device_values_differ(const Settings* left, const Settings* 
     return SDL_memcmp(&left->manual_mode, &right->manual_mode, sizeof(SDL_CameraSpec)) != 0 ||
            left->range_override != right->range_override || left->matrix_override != right->matrix_override ||
            left->audio_delay_ms != right->audio_delay_ms ||
-           SDL_memcmp(&left->picture, &right->picture, sizeof(PictureAdjustments)) != 0;
+           !picture_adjustments_equal(&left->picture, &right->picture);
 }
 
 // Empty for none, system default or a device no longer present.

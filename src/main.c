@@ -574,7 +574,7 @@ static void settings_apply_changes(App* app)
         app->window_needs_redraw = true;
     }
 
-    if (SDL_memcmp(&settings->picture, &previous->picture, sizeof(PictureAdjustments)) != 0)
+    if (!picture_adjustments_equal(&settings->picture, &previous->picture))
     {
         // Verbose: a slider drag changes it every frame.
         LOG_VERBOSE(LOG_CHANNEL_RENDER, "Picture: gains %.3f %.3f %.3f, brightness %+.3f, contrast %.3f, saturation %.3f, gamma %.3f",

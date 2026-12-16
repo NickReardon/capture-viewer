@@ -433,6 +433,24 @@ static void test_color_conversion(void)
 }
 
 // Applies a conversion's rows and gamma to one YCbCr sample (0-255), as the present shader does.
+static bool float_rows_equal(const float* left, const float* right)
+{
+    for (int column = 0; column < 4; ++column)
+    {
+        if (left[column] != right[column])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool color_conversions_equal(const RenderColorConversion* left, const RenderColorConversion* right)
+{
+    return float_rows_equal(left->red_row, right->red_row) && float_rows_equal(left->green_row, right->green_row) &&
+           float_rows_equal(left->blue_row, right->blue_row) && float_rows_equal(left->gamma_row, right->gamma_row);
+}
+
 static void apply_conversion(const RenderColorConversion* conversion, float luma, float blue_difference, float red_difference,
                              float out_rgb[3])
 {
@@ -455,7 +473,7 @@ static void test_picture_adjustments(void)
     EXPECT_TRUE(picture_adjustments_are_default(&picture));
     RenderColorConversion adjusted = plain;
     render_apply_picture_adjustments(&picture, COLOR_MATRIX_BT709, &adjusted);
-    EXPECT_TRUE(SDL_memcmp(&adjusted, &plain, sizeof(plain)) == 0);
+    EXPECT_TRUE(color_conversions_equal(&adjusted, &plain));
 
     // Limited-range mid gray (126, 128, 128) and an in-gamut orange-red (100, 110, 160).
     float gray[3];
@@ -501,7 +519,7 @@ static void test_picture_adjustments(void)
     picture.gamma = 2.0f;
     adjusted = plain;
     render_apply_picture_adjustments(&picture, COLOR_MATRIX_BT709, &adjusted);
-    EXPECT_TRUE(SDL_memcmp(adjusted.red_row, plain.red_row, sizeof(plain.red_row)) == 0);
+    EXPECT_TRUE(float_rows_equal(adjusted.red_row, plain.red_row));
     EXPECT_NEAR(adjusted.gamma_row[0], 0.5, 1e-6);
 
     // Clamping brings file values into range.
