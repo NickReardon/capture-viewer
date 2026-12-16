@@ -1896,7 +1896,7 @@ static int SDLCALL capture_thread_main(void* user_data)
     CaptureContext* context = (CaptureContext*)user_data;
     LOG_INFO(LOG_CHANNEL_CAPTURE, "Capture thread started");
 #ifdef _WIN32
-    HANDLE mmcss_handle = NULL; // EXPERIMENT #62: MMCSS off
+    HANDLE mmcss_handle = SDL_getenv("EXPERIMENT_62_NEVER_SET") != NULL ? capture_register_thread_with_mmcss() : NULL;
 #endif
     for (;;)
     {
@@ -1968,7 +1968,7 @@ bool capture_start(CaptureContext* context, Uint32 wake_event_type, const Captur
     context->replay_source = replay_source;
     capture_frame_pool_init(&context->pool);
     atomic_store(&context->command, CAPTURE_COMMAND_NONE);
-    // EXPERIMENT #62: throttling opt-out off
+    if (SDL_getenv("EXPERIMENT_62_NEVER_SET") != NULL) { capture_opt_out_of_power_throttling(); }
     context->thread = SDL_CreateThread(capture_thread_main, "capture", context);
     if (context->thread == NULL)
     {
