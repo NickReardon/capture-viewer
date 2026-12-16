@@ -175,6 +175,15 @@ if(BUILD_TESTING)
         ENVIRONMENT "${replay_run_environment}"
         SKIP_REGULAR_EXPRESSION "No GPU device on this machine"
     )
+    # The same with FSR 1: the 64x36 replay enlarged into the 1280x720 window runs all three passes.
+    add_test(NAME capture_viewer_replay_run_fsr1
+        COMMAND ${CMAKE_COMMAND} -DAPP=$<TARGET_FILE:capture_viewer>
+            -DREPLAY_FILE=${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replay_nv12_64x36_30fps_tone.avi
+            -DFRAME_RATE=30 -DSECONDS=${replay_run_seconds} -DFILTER=fsr1 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_replay.cmake)
+    set_tests_properties(capture_viewer_replay_run_fsr1 PROPERTIES
+        ENVIRONMENT "${replay_run_environment}"
+        SKIP_REGULAR_EXPRESSION "No GPU device on this machine"
+    )
     # Full-window screenshot with the overlay shown (issue #14): second draw, download, save thread.
     add_test(NAME capture_viewer_window_screenshot
         COMMAND ${CMAKE_COMMAND} -DAPP=$<TARGET_FILE:capture_viewer>

@@ -451,6 +451,45 @@ static void test_fit_rect(void)
     EXPECT_NEAR(rect.w, 800, 0.0);
 }
 
+static float test_bits_to_float(Uint32 bits)
+{
+    float value;
+    SDL_memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+static void test_fsr_scaling(void)
+{
+    // FSR 1 only when the fit rectangle enlarges the frame, never for bilinear or a missing frame.
+    const RenderScaling fsr = {RENDER_FILTER_FSR1, RENDER_FSR_SHARPNESS_DEFAULT_STOPS};
+    const RenderScaling bilinear = {RENDER_FILTER_BILINEAR, RENDER_FSR_SHARPNESS_DEFAULT_STOPS};
+    EXPECT_TRUE(render_uses_fsr(&fsr, 1280, 720, 2560.0f, 1440.0f));
+    EXPECT_TRUE(render_uses_fsr(&fsr, 1280, 720, 1281.0f, 721.0f));
+    EXPECT_TRUE(!render_uses_fsr(&fsr, 1280, 720, 1280.0f, 720.0f));
+    EXPECT_TRUE(!render_uses_fsr(&fsr, 1920, 1080, 1280.0f, 720.0f));
+    EXPECT_TRUE(!render_uses_fsr(&bilinear, 1280, 720, 2560.0f, 1440.0f));
+    EXPECT_TRUE(!render_uses_fsr(NULL, 1280, 720, 2560.0f, 1440.0f));
+    EXPECT_TRUE(!render_uses_fsr(&fsr, 0, 0, 2560.0f, 1440.0f));
+
+    // AMD's FsrEasuCon for 720p to 1440p, worked by hand.
+    Uint32 constants[16];
+    render_compute_easu_constants(1280.0f, 720.0f, 2560.0f, 1440.0f, constants);
+    const double expected[14] = {0.5,           0.5,          -0.25,         -0.25,         1.0 / 1280.0, 1.0 / 720.0,
+                                 1.0 / 1280.0,  -1.0 / 720.0, -1.0 / 1280.0, 2.0 / 720.0,   1.0 / 1280.0, 2.0 / 720.0,
+                                 0.0,           4.0 / 720.0};
+    for (int constant_index = 0; constant_index < 14; ++constant_index)
+    {
+        EXPECT_NEAR(test_bits_to_float(constants[constant_index]), expected[constant_index], 1e-9);
+    }
+    EXPECT_TRUE(constants[14] == 0u && constants[15] == 0u);
+
+    RenderFilter filter = RENDER_FILTER_BILINEAR;
+    EXPECT_TRUE(settings_parse_filter_token("FSR1", &filter) && filter == RENDER_FILTER_FSR1);
+    EXPECT_TRUE(SDL_strcmp(settings_filter_token(filter), "fsr1") == 0);
+    EXPECT_TRUE(settings_parse_filter_token("bilinear", &filter) && filter == RENDER_FILTER_BILINEAR);
+    EXPECT_TRUE(!settings_parse_filter_token("lanczos", &filter));
+}
+
 static void test_audio_queue_policy(void)
 {
     const int bytes_per_frame = 8; // F32 stereo.
@@ -502,7 +541,7 @@ static void test_command_line(void)
     char* full_arguments[] = {"capture_viewer", "--device", "ShadowCast", "--mode", "1280x720@59.94:mjpeg", "--range",
                               "full", "--matrix", "709", "--audio-delay", "40", "--no-overlay", "--run-seconds", "10",
                               "--screenshot", "out.png", "--screenshot-after", "2", "--dump-yuv", "planes",
-                              "--screenshot-window", "window.png"};
+                              "--screenshot-window", "window.png", "--filter", "fsr1"};
     EXPECT_TRUE(settings_parse_command_line((int)SDL_arraysize(full_arguments), full_arguments, &options, error_message,
                                             sizeof(error_message)));
     EXPECT_TRUE(SDL_strcmp(options.device_name, "ShadowCast") == 0);
@@ -515,15 +554,18 @@ static void test_command_line(void)
     EXPECT_NEAR(options.screenshot_after_seconds, 2.0, 1e-6);
     EXPECT_TRUE(SDL_strcmp(options.screenshot_path, "out.png") == 0 && SDL_strcmp(options.dump_yuv_path, "planes") == 0);
     EXPECT_TRUE(SDL_strcmp(options.window_screenshot_path, "window.png") == 0);
+    EXPECT_TRUE(options.has_filter && options.filter == RENDER_FILTER_FSR1);
 
     char* defaults[] = {"capture_viewer"};
     EXPECT_TRUE(settings_parse_command_line(1, defaults, &options, error_message, sizeof(error_message)));
-    EXPECT_TRUE(!options.has_mode && options.audio_delay_ms == -1 && options.run_seconds == 0.0f);
+    EXPECT_TRUE(!options.has_mode && options.audio_delay_ms == -1 && options.run_seconds == 0.0f && !options.has_filter);
 
     char* unknown[] = {"capture_viewer", "--bogus"};
     EXPECT_TRUE(!settings_parse_command_line(2, unknown, &options, error_message, sizeof(error_message)));
     char* missing_value[] = {"capture_viewer", "--mode"};
     EXPECT_TRUE(!settings_parse_command_line(2, missing_value, &options, error_message, sizeof(error_message)));
+    char* bad_filter[] = {"capture_viewer", "--filter", "lanczos"};
+    EXPECT_TRUE(!settings_parse_command_line(3, bad_filter, &options, error_message, sizeof(error_message)));
     char* bad_delay[] = {"capture_viewer", "--audio-delay", "900"};
     EXPECT_TRUE(!settings_parse_command_line(3, bad_delay, &options, error_message, sizeof(error_message)));
     char* dump_without_screenshot[] = {"capture_viewer", "--dump-yuv", "planes"};
@@ -650,6 +692,8 @@ static void test_settings_round_trip(void)
     settings.audio_input_follows_camera = false;
     settings.overlay_visible = false;
     SDL_strlcpy(settings.screenshot_folder, "D:/Shots", sizeof(settings.screenshot_folder));
+    settings.scaling.filter = RENDER_FILTER_FSR1;
+    settings.scaling.sharpness_stops = 0.75f;
     settings.profile_request = PROFILE_REQUEST_NONE;
     // Two profiles through the public path: a device switch, an edit (creates one), save as new.
     SDL_CameraSpec modes[] = {make_spec(SDL_PIXELFORMAT_NV12, 1920, 1080, 60), make_spec(SDL_PIXELFORMAT_MJPG, 3840, 2160, 30)};
@@ -695,6 +739,8 @@ static void test_settings_round_trip(void)
     EXPECT_TRUE(SDL_strcmp(loaded_store.audio_output_name, "Speakers") == 0);
     EXPECT_TRUE(!loaded.audio_input_follows_camera && !loaded.overlay_visible);
     EXPECT_TRUE(SDL_strcmp(loaded.screenshot_folder, "D:/Shots") == 0);
+    EXPECT_TRUE(loaded.scaling.filter == RENDER_FILTER_FSR1);
+    EXPECT_NEAR(loaded.scaling.sharpness_stops, 0.75, 1e-6);
     EXPECT_TRUE(loaded_store.use_counter == saved_counter);
     EXPECT_TRUE(loaded_store.profile_count == 2);
     // Matched without the colorspace SDL reports, which the file does not keep.
@@ -1323,6 +1369,7 @@ int main(int argc, char* argv[])
     test_range_detection();
     test_color_conversion();
     test_fit_rect();
+    test_fsr_scaling();
     test_audio_queue_policy();
     test_mode_picker();
     test_command_line();
