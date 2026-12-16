@@ -1078,6 +1078,27 @@ static void test_replay_timing_helpers(void)
     EXPECT_TRUE(capture_replay_audio_bytes_at(&source, 10 * SDL_NS_PER_SECOND) == 96000);
 }
 
+// Issue #55: the ShadowCast pads 1080p60 with 4-byte start-then-end-of-image packets between real frames.
+static void test_mjpeg_empty_packets(void)
+{
+    const Uint8 empty[] = {0xFF, 0xD8, 0xFF, 0xD9};
+    EXPECT_TRUE(!capture_mjpeg_packet_has_scan(empty, sizeof(empty)));
+    // Headers but no scan, with a fill byte before the end-of-image marker.
+    const Uint8 headers_only[] = {0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xFF, 0xD9};
+    EXPECT_TRUE(!capture_mjpeg_packet_has_scan(headers_only, sizeof(headers_only)));
+    // A real frame's header walk reaches start-of-scan, also through a restart-interval segment.
+    const Uint8 with_scan[] = {0xFF, 0xD8, 0xFF, 0xDD, 0x00, 0x04, 0x00, 0x10, 0xFF, 0xDA, 0x00, 0x02, 0x12, 0xFF, 0xD9};
+    EXPECT_TRUE(capture_mjpeg_packet_has_scan(with_scan, sizeof(with_scan)));
+    // Malformed or cut-short packets go to the decoder, which reports them.
+    const Uint8 not_jpeg[] = {0x00, 0x00, 0xFF, 0xD9};
+    EXPECT_TRUE(capture_mjpeg_packet_has_scan(not_jpeg, sizeof(not_jpeg)));
+    const Uint8 cut_short[] = {0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00};
+    EXPECT_TRUE(capture_mjpeg_packet_has_scan(cut_short, sizeof(cut_short)));
+    const Uint8 bad_length[] = {0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x01, 0xFF, 0xD9};
+    EXPECT_TRUE(capture_mjpeg_packet_has_scan(bad_length, sizeof(bad_length)));
+    EXPECT_TRUE(capture_mjpeg_packet_has_scan(empty, 2));
+}
+
 static void test_replay_avi_load(void)
 {
     // Files from tools/generate_test_frames.sh: 0.5 s of testsrc2 at 64x36.
@@ -1389,6 +1410,7 @@ int main(int argc, char* argv[])
     test_device_quirks();
     test_replay_still();
     test_replay_timing_helpers();
+    test_mjpeg_empty_packets();
     test_replay_avi_load();
     if (SDL_Init(SDL_INIT_EVENTS))
     {

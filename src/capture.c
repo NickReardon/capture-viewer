@@ -1324,6 +1324,7 @@ static bool capture_open_device(CaptureContext* context, const CaptureRequest* r
     LOG_INFO(LOG_CHANNEL_CAPTURE, "Opening camera %u (%s) as %s", (unsigned)request->camera_id,
              camera_name != NULL ? camera_name : "unnamed", mode_description);
 
+    context->has_logged_empty_packet = false;
     if (request->spec.format == SDL_PIXELFORMAT_MJPG)
     {
         context->mjpeg_decoder = mjpeg_decoder_create();
@@ -1397,6 +1398,17 @@ static bool capture_fill_slot(CaptureContext* context, const Uint8* pixels, int 
         capture_color_from_colorspace(colorspace, frame);
         return true;
     case SDL_PIXELFORMAT_MJPG:
+        if (!capture_mjpeg_packet_has_scan(pixels, (size_t)pitch_or_size))
+        {
+            // Not an error: the device repeats its last frame. Counted so Auto sees the real frame rate.
+            ++context->empty_packet_count;
+            if (!context->has_logged_empty_packet)
+            {
+                context->has_logged_empty_packet = true;
+                LOG_INFO(LOG_CHANNEL_DECODE, "Skipping empty MJPEG packets: the device sends fewer real frames than its mode's rate");
+            }
+            return false;
+        }
         return mjpeg_decoder_decode(context->mjpeg_decoder, pixels, (size_t)pitch_or_size, frame);
     default:
         return false;
@@ -1409,6 +1421,7 @@ static void capture_publish(CaptureContext* context, CaptureFrame* frame, Uint64
     frame->acquired_ticks_ns = acquired_ticks_ns;
     frame->ready_ticks_ns = SDL_GetTicksNS();
     frame->sequence = ++context->next_sequence;
+    frame->empty_packet_total = context->empty_packet_count;
     capture_frame_pool_publish(&context->pool);
     capture_post_event(context, CAPTURE_EVENT_FRAME_READY);
 }
@@ -1445,6 +1458,52 @@ bool capture_replay_raw_pitch(SDL_PixelFormat format, int width, int height, Uin
     }
     *out_pitch = (int)(frame_size / (Uint32)row_count);
     return true;
+}
+
+bool capture_mjpeg_packet_has_scan(const Uint8* data, size_t size)
+{
+    if (size < 4 || data[0] != 0xFF || data[1] != 0xD8)
+    {
+        return true; // No start-of-image marker, so the decoder reports it.
+    }
+    size_t offset = 2;
+    while (offset + 1 < size)
+    {
+        if (data[offset] != 0xFF)
+        {
+            return true; // Malformed header, so the decoder reports it.
+        }
+        const Uint8 marker = data[offset + 1];
+        if (marker == 0xFF)
+        {
+            ++offset; // Fill byte before a marker.
+            continue;
+        }
+        if (marker == 0xDA)
+        {
+            return true; // Start of scan.
+        }
+        if (marker == 0xD9)
+        {
+            return false; // End of image before any scan.
+        }
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7))
+        {
+            offset += 2; // Markers without a length field.
+            continue;
+        }
+        if (offset + 3 >= size)
+        {
+            return true; // Headers cut short, so the decoder reports it.
+        }
+        const size_t segment_length = ((size_t)data[offset + 2] << 8) | (size_t)data[offset + 3];
+        if (segment_length < 2)
+        {
+            return true;
+        }
+        offset += 2 + segment_length;
+    }
+    return true; // Headers cut short, so the decoder reports it.
 }
 
 static bool capture_replay_read(CaptureContext* context, const CaptureReplayChunk* chunk, Uint32 offset, Uint32 size)

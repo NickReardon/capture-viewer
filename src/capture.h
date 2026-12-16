@@ -50,6 +50,9 @@ typedef struct CaptureFrame
     Uint64 acquired_ticks_ns;
     Uint64 ready_ticks_ns;
     Uint64 sequence;
+    // Empty MJPEG packets skipped since the capture thread started, counted like sequence. A device that
+    // pads its real frames with empty packets delivers sequence / (sequence + this) of its mode's rate.
+    Uint64 empty_packet_total;
 } CaptureFrame;
 
 #define CAPTURE_FRAME_POOL_SIZE 3
@@ -228,6 +231,10 @@ Uint64 capture_replay_frame_time_ns(const SDL_CameraSpec* spec, int frame_index)
 Uint64 capture_replay_audio_bytes_at(const CaptureReplaySource* source, Uint64 media_time_ns);
 // Row pitch of a raw NV12, YUY2 or UYVY frame of frame_size bytes. False when the size does not fit.
 bool capture_replay_raw_pitch(SDL_PixelFormat format, int width, int height, Uint32 frame_size, int* out_pitch);
+// False when an MJPEG packet reaches its end-of-image marker before any image scan, such as the 4-byte
+// start-then-end-of-image packets the Genki ShadowCast sends between real frames at 1080p60 (issue #55).
+// Anything malformed counts as having a scan, so the decoder still reports it.
+bool capture_mjpeg_packet_has_scan(const Uint8* data, size_t size);
 
 typedef struct CaptureContext
 {
@@ -251,6 +258,8 @@ typedef struct CaptureContext
     SDL_CameraSpec active_spec;
     MjpegDecoder* mjpeg_decoder;
     Uint64 next_sequence;
+    Uint64 empty_packet_count;     // Since the thread started.
+    bool has_logged_empty_packet;  // Since the last open.
     // Replay playback, capture thread only.
     bool is_replay_open;
     SDL_IOStream* replay_file;
