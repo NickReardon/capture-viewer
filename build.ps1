@@ -87,19 +87,19 @@ $env:VCPKG_ROOT = $resolvedVcpkgRoot
 Write-Host "Using vcpkg at $resolvedVcpkgRoot"
 
 $preset = "windows-$($Config.ToLower())"
-$configureArguments = @('--preset', $preset)
 
-# Pin the Visual Studio Ninja: another ninja.exe earlier on PATH (msys64) can crash under MSVC.
+# Put the Visual Studio Ninja first on PATH: another ninja.exe (msys64) can crash under MSVC.
+# PATH, not -DCMAKE_MAKE_PROGRAM, because CMake drops -D values when it resets an old cache.
 if ($visualStudioPath) {
-    $visualStudioNinja = Join-Path $visualStudioPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe'
-    if (Test-Path $visualStudioNinja) {
-        $configureArguments += "-DCMAKE_MAKE_PROGRAM=$visualStudioNinja"
+    $visualStudioNinjaFolder = Join-Path $visualStudioPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja'
+    if (Test-Path (Join-Path $visualStudioNinjaFolder 'ninja.exe')) {
+        $env:PATH = "$visualStudioNinjaFolder;$env:PATH"
     }
 }
 
 Push-Location $PSScriptRoot
 try {
-    cmake @configureArguments
+    cmake --preset $preset
     Assert-ExitCode 'Configure'
     cmake --build --preset $preset
     Assert-ExitCode 'Build'
