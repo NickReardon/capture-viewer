@@ -432,6 +432,146 @@ static void test_color_conversion(void)
     EXPECT_NEAR(rgb[2], 0.0, 0.01);
 }
 
+static bool float_rows_equal(const float* left, const float* right)
+{
+    for (int column = 0; column < 4; ++column)
+    {
+        if (left[column] != right[column])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool color_conversions_equal(const RenderColorConversion* left, const RenderColorConversion* right)
+{
+    return float_rows_equal(left->red_row, right->red_row) && float_rows_equal(left->green_row, right->green_row) &&
+           float_rows_equal(left->blue_row, right->blue_row) && float_rows_equal(left->gamma_row, right->gamma_row);
+}
+
+// Applies a conversion's rows and gamma to one YCbCr sample (0-255), as the present shader does.
+static void apply_conversion(const RenderColorConversion* conversion, float luma, float blue_difference, float red_difference,
+                             float out_rgb[3])
+{
+    render_convert_sample(conversion, luma, blue_difference, red_difference, out_rgb);
+    for (int channel = 0; channel < 3; ++channel)
+    {
+        out_rgb[channel] = SDL_powf(out_rgb[channel], conversion->gamma_row[0]);
+    }
+}
+
+static void test_picture_adjustments(void)
+{
+    RenderColorConversion plain;
+    render_compute_color_conversion(COLOR_MATRIX_BT709, COLOR_RANGE_LIMITED, &plain);
+    EXPECT_TRUE(plain.gamma_row[0] == 1.0f);
+
+    // Defaults leave the conversion bit-identical.
+    PictureAdjustments picture;
+    picture_adjustments_set_defaults(&picture);
+    EXPECT_TRUE(picture_adjustments_are_default(&picture));
+    RenderColorConversion adjusted = plain;
+    render_apply_picture_adjustments(&picture, COLOR_MATRIX_BT709, &adjusted);
+    EXPECT_TRUE(color_conversions_equal(&adjusted, &plain));
+
+    // Limited-range mid gray (126, 128, 128) and an in-gamut orange-red (100, 110, 160).
+    float gray[3];
+    float orange[3];
+    render_convert_sample(&plain, 126.0f, 128.0f, 128.0f, gray);
+    render_convert_sample(&plain, 100.0f, 110.0f, 160.0f, orange);
+
+    // A red gain scales only red.
+    picture.red_gain = 1.5f;
+    adjusted = plain;
+    render_apply_picture_adjustments(&picture, COLOR_MATRIX_BT709, &adjusted);
+    float result[3];
+    apply_conversion(&adjusted, 126.0f, 128.0f, 128.0f, result);
+    EXPECT_NEAR(result[0], gray[0] * 1.5f, 1e-4);
+    EXPECT_NEAR(result[1], gray[1], 1e-4);
+    EXPECT_NEAR(result[2], gray[2], 1e-4);
+
+    // Saturation 0 turns orange-red into gray at its BT.709 luma.
+    picture_adjustments_set_defaults(&picture);
+    picture.saturation = 0.0f;
+    adjusted = plain;
+    render_apply_picture_adjustments(&picture, COLOR_MATRIX_BT709, &adjusted);
+    apply_conversion(&adjusted, 100.0f, 110.0f, 160.0f, result);
+    const float orange_luma = 0.2126f * orange[0] + 0.7152f * orange[1] + 0.0722f * orange[2];
+    EXPECT_NEAR(result[0], orange_luma, 1e-4);
+    EXPECT_NEAR(result[1], orange_luma, 1e-4);
+    EXPECT_NEAR(result[2], orange_luma, 1e-4);
+    // Saturation leaves gray alone.
+    apply_conversion(&adjusted, 126.0f, 128.0f, 128.0f, result);
+    EXPECT_NEAR(result[1], gray[1], 1e-4);
+
+    // Contrast pivots on mid gray, brightness adds.
+    picture_adjustments_set_defaults(&picture);
+    picture.contrast = 2.0f;
+    picture.brightness = 0.1f;
+    adjusted = plain;
+    render_apply_picture_adjustments(&picture, COLOR_MATRIX_BT709, &adjusted);
+    apply_conversion(&adjusted, 126.0f, 128.0f, 128.0f, result);
+    EXPECT_NEAR(result[1], (gray[1] - 0.5f) * 2.0f + 0.5f + 0.1f, 1e-4);
+
+    // Gamma 2 sets the exponent to 1/2 and leaves the rows alone.
+    picture_adjustments_set_defaults(&picture);
+    picture.gamma = 2.0f;
+    adjusted = plain;
+    render_apply_picture_adjustments(&picture, COLOR_MATRIX_BT709, &adjusted);
+    EXPECT_TRUE(float_rows_equal(adjusted.red_row, plain.red_row));
+    EXPECT_NEAR(adjusted.gamma_row[0], 0.5, 1e-6);
+
+    // Clamping brings file values into range.
+    picture.red_gain = 9.0f;
+    picture.contrast = -1.0f;
+    picture.gamma = 0.0f;
+    picture_adjustments_clamp(&picture);
+    EXPECT_TRUE(picture.red_gain == PICTURE_GAIN_MAX && picture.contrast == 0.0f && picture.gamma == PICTURE_GAMMA_MIN);
+}
+
+static void test_eyedropper_gains(void)
+{
+    // A yellow-tinted light gray, as the ShadowCast shows white: gains make it neutral at the same luma.
+    const float tinted[3] = {200.0f / 255.0f, 195.0f / 255.0f, 160.0f / 255.0f};
+    float gains[3] = {0.0f, 0.0f, 0.0f};
+    EXPECT_TRUE(picture_compute_neutral_gains(tinted, COLOR_MATRIX_BT709, gains) == PICTURE_NEUTRAL_OK);
+    const float corrected[3] = {tinted[0] * gains[0], tinted[1] * gains[1], tinted[2] * gains[2]};
+    const float luma_before = 0.2126f * tinted[0] + 0.7152f * tinted[1] + 0.0722f * tinted[2];
+    const float luma_after = 0.2126f * corrected[0] + 0.7152f * corrected[1] + 0.0722f * corrected[2];
+    // Within 1 level of 255.
+    EXPECT_NEAR(corrected[0] * 255.0f, corrected[1] * 255.0f, 1.0);
+    EXPECT_NEAR(corrected[2] * 255.0f, corrected[1] * 255.0f, 1.0);
+    EXPECT_NEAR(luma_after * 255.0f, luma_before * 255.0f, 1.0);
+
+    // Through the real path: the gains in the conversion make the patch's YCbCr come out gray.
+    RenderColorConversion conversion;
+    render_compute_color_conversion(COLOR_MATRIX_BT709, COLOR_RANGE_LIMITED, &conversion);
+    float patch[3];
+    render_convert_sample(&conversion, 170.0f, 110.0f, 135.0f, patch);
+    EXPECT_TRUE(picture_compute_neutral_gains(patch, COLOR_MATRIX_BT709, gains) == PICTURE_NEUTRAL_OK);
+    PictureAdjustments picture;
+    picture_adjustments_set_defaults(&picture);
+    picture.red_gain = gains[0];
+    picture.green_gain = gains[1];
+    picture.blue_gain = gains[2];
+    render_apply_picture_adjustments(&picture, COLOR_MATRIX_BT709, &conversion);
+    float neutral[3];
+    render_convert_sample(&conversion, 170.0f, 110.0f, 135.0f, neutral);
+    EXPECT_NEAR(neutral[0] * 255.0f, neutral[1] * 255.0f, 1.0);
+    EXPECT_NEAR(neutral[2] * 255.0f, neutral[1] * 255.0f, 1.0);
+
+    // Refused: a channel at 250 or above, or luma under 40.
+    const float clipped[3] = {252.0f / 255.0f, 240.0f / 255.0f, 230.0f / 255.0f};
+    EXPECT_TRUE(picture_compute_neutral_gains(clipped, COLOR_MATRIX_BT709, gains) == PICTURE_NEUTRAL_CLIPPED);
+    const float dark[3] = {35.0f / 255.0f, 38.0f / 255.0f, 30.0f / 255.0f};
+    EXPECT_TRUE(picture_compute_neutral_gains(dark, COLOR_MATRIX_BT709, gains) == PICTURE_NEUTRAL_TOO_DARK);
+    // An extreme tint is clamped to the gain range.
+    const float blue_starved[3] = {200.0f / 255.0f, 200.0f / 255.0f, 20.0f / 255.0f};
+    EXPECT_TRUE(picture_compute_neutral_gains(blue_starved, COLOR_MATRIX_BT709, gains) == PICTURE_NEUTRAL_OK);
+    EXPECT_TRUE(gains[2] == PICTURE_GAIN_MAX);
+}
+
 static void expect_rect(SDL_FRect rect, float x, float y, float w, float h)
 {
     EXPECT_NEAR(rect.x, x, 0.0);
@@ -839,6 +979,8 @@ static void test_settings_round_trip(void)
     settings.range_override = COLOR_RANGE_FULL;
     settings.matrix_override = COLOR_MATRIX_BT601;
     settings.audio_delay_ms = 120;
+    settings.picture.red_gain = 0.875f;
+    settings.picture.gamma = 1.25f;
     settings_store_apply_changes(&store, &settings, &previous, &catalog, false, 0);
     previous = settings;
     settings.profile_request = PROFILE_REQUEST_SAVE_AS_NEW;
@@ -885,6 +1027,7 @@ static void test_settings_round_trip(void)
                     first->manual_mode.framerate_denominator == 1);
         EXPECT_TRUE(first->range_override == COLOR_RANGE_FULL && first->matrix_override == COLOR_MATRIX_BT601);
         EXPECT_TRUE(first->audio_delay_ms == 120 && second->audio_delay_ms == 120);
+        EXPECT_TRUE(first->picture.red_gain == 0.875f && first->picture.gamma == 1.25f && first->picture.blue_gain == 1.0f);
         EXPECT_TRUE(second->last_used > first->last_used);
     }
     // Applying a loaded profile takes the device's own spec, so the mode matches what the catalog offers.
@@ -1032,13 +1175,19 @@ static void test_settings_profiles(void)
     APPLY(true);
     EXPECT_TRUE(store.profiles[1].audio_delay_ms == 140 && store.profiles[0].audio_delay_ms == 80);
 
+    settings.picture.saturation = 1.5f;
+    APPLY(true);
+    EXPECT_TRUE(store.profiles[1].picture.saturation == 1.5f && store.profiles[0].picture.saturation == 1.0f);
+
     // Switching away and back applies the most recently used profile for that device.
     settings.camera_id = 2;
     APPLY(true);
     EXPECT_TRUE(settings.active_profile_index == -1 && settings.audio_delay_ms == 0 && settings.manual_mode.format == 0);
+    EXPECT_TRUE(picture_adjustments_are_default(&settings.picture));
     settings.camera_id = 1;
     APPLY(true);
     EXPECT_TRUE(settings.active_profile_index == 1 && settings.audio_delay_ms == 140);
+    EXPECT_TRUE(settings.picture.saturation == 1.5f);
     EXPECT_TRUE(SDL_strcmp(settings.profile_name, "Console 2") == 0);
 
     // Picking the other profile loads it and makes it the most recent for this device.
@@ -1588,6 +1737,8 @@ int main(int argc, char* argv[])
     test_frame_sample();
     test_range_detection();
     test_color_conversion();
+    test_picture_adjustments();
+    test_eyedropper_gains();
     test_fit_rect();
     test_fsr_scaling();
     test_cleanup_constants();
