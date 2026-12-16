@@ -254,5 +254,21 @@ if(BUILD_TESTING)
             ENVIRONMENT "${replay_run_environment}"
             SKIP_REGULAR_EXPRESSION "No GPU device on this machine"
         )
+        # EXPERIMENT for #62, not for merge: repeats print their summary by failing on purpose.
+        foreach(repeat 1 2 3 4 5)
+            add_test(NAME experiment_cleanup_${repeat}
+                COMMAND ${CMAKE_COMMAND} -DAPP=$<TARGET_FILE:capture_viewer>
+                    -DREPLAY_FILE=${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replay_mjpeg_64x36_60fps.avi
+                    -DFRAME_RATE=60 -DSECONDS=${replay_run_seconds} -DAUDIO=off -DEXPERIMENT=cleanup
+                    "-DEXTRA_ARGUMENTS=--deblock;edge;--temporal-denoise;0.5"
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_replay.cmake)
+            set_tests_properties(experiment_cleanup_${repeat} PROPERTIES ENVIRONMENT "${replay_run_environment}")
+            add_test(NAME experiment_plain_${repeat}
+                COMMAND ${CMAKE_COMMAND} -DAPP=$<TARGET_FILE:capture_viewer>
+                    -DREPLAY_FILE=${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replay_mjpeg_64x36_60fps.avi
+                    -DFRAME_RATE=60 -DSECONDS=${replay_run_seconds} -DAUDIO=off -DEXPERIMENT=plain
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_replay.cmake)
+            set_tests_properties(experiment_plain_${repeat} PROPERTIES ENVIRONMENT "${replay_run_environment}")
+        endforeach()
     endif()
 endif()
