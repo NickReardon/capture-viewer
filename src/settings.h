@@ -5,6 +5,7 @@
 #pragma once
 
 #include "capture.h"
+#include "render.h"
 
 #include <SDL3/SDL_audio.h>
 #include <SDL3/SDL_camera.h>
@@ -36,7 +37,9 @@ typedef struct Settings
     ColorRange range_override;          // UNKNOWN = automatic (ADR 0008).
     ColorMatrix matrix_override;        // UNKNOWN = automatic (ADR 0008).
     bool overlay_visible;
-    bool fullscreen;
+    bool fullscreen;                    // F11 and Alt+Enter toggle this.
+    bool exclusive_fullscreen;          // Kind used when fullscreen: false = borderless, true = exclusive.
+    RenderScaling scaling;              // Upscale filter and FSR 1 sharpness (ADR 0007). Global, not per profile.
     char screenshot_folder[SCREENSHOT_FOLDER_CAPACITY]; // Empty = settings_default_screenshot_folder.
     // Profiles (issue #11). manual_mode, the two overrides and audio_delay_ms above are the live copy
     // of the active profile's values.
@@ -271,6 +274,8 @@ typedef struct CommandLineOptions
     ColorRange range;   // UNKNOWN = automatic.
     ColorMatrix matrix; // UNKNOWN = automatic.
     int audio_delay_ms; // -1 = unset.
+    bool has_filter;
+    RenderFilter filter;
     bool hide_overlay;
     bool undo_range_switch; // Test: undo an automatic switch to full range 1 s after it happens.
     float run_seconds;  // 0 = until closed.
@@ -292,6 +297,9 @@ bool settings_parse_mode_request(const char* text, ModeRequest* out_request);
 int settings_match_mode_request(const CameraEntry* camera, const ModeRequest* request);
 const char* settings_range_token(ColorRange range);
 const char* settings_matrix_token(ColorMatrix matrix);
+// Command line and settings file spelling of a filter: "bilinear" or "fsr1".
+const char* settings_filter_token(RenderFilter filter);
+bool settings_parse_filter_token(const char* text, RenderFilter* out_filter);
 
 // Read-only state shown in the overlay.
 typedef struct OverlayStatus
@@ -325,4 +333,25 @@ void settings_draw_range_hint(void);
 // A small window in the top or bottom right corner with one line of text and no inputs: the mode notice at
 // the top, the screenshot result at the bottom. window_id must differ per notice. The caller decides how
 // long it shows and calls it between igNewFrame and igRender.
-void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom);
+// top_offset moves a top notice down, below the hover controls while they show.
+void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom, float top_offset);
+
+// Hover controls (issue #49): a small bar in the top right corner that shows while the mouse moves. Overlay and
+// fullscreen buttons edit settings directly. The rest are actions for the caller.
+typedef enum HoverControlsAction
+{
+    HOVER_CONTROLS_ACTION_NONE,
+    HOVER_CONTROLS_ACTION_SCREENSHOT,
+    HOVER_CONTROLS_ACTION_MINIMIZE,
+    HOVER_CONTROLS_ACTION_QUIT
+} HoverControlsAction;
+
+typedef struct HoverControlsResult
+{
+    HoverControlsAction action;
+    bool is_hovered; // The mouse is over the bar, so it stays up.
+    float height;    // Bar height in ImGui units, for notices below it.
+} HoverControlsResult;
+
+// Minimize and Exit show only in fullscreen, where the window has no title bar.
+HoverControlsResult settings_draw_hover_controls(Settings* settings);

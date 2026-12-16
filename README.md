@@ -64,7 +64,7 @@ The `ci-*` presets build without the Linux desktop feature, so their SDL has no 
 
 ## Using it
 
-The overlay opens on start. Pick the video device and, if the audio input was not matched automatically, the capture card's audio input. Raise **Audio delay** until sound lines up with the picture. **F1** hides the overlay and the cursor, **F11** or **Alt+Enter** toggles borderless fullscreen.
+The overlay opens on start. Pick the video device and, if the audio input was not matched automatically, the capture card's audio input. Raise **Audio delay** until sound lines up with the picture. **F1** hides the overlay and the cursor, **F11** or **Alt+Enter** toggles fullscreen. **Window** in the overlay picks windowed, borderless fullscreen or exclusive fullscreen, and the choice is saved. Exclusive fullscreen keeps the desktop resolution and refresh rate and minimizes when another app takes focus.
 
 Mode, color and audio delay are saved in a **profile**. The first change on a device creates one named after it, and switching to a device applies the profile last used with it. With several profiles, pick one under **Profile**: green marks profiles used with this device, yellow ones from a device with a similar name. Settings are saved to `settings.json` in `%APPDATA%\capture-viewer\` on Windows and `~/.local/share/capture-viewer/` on Linux. A damaged file is kept as `settings.json.bak` and the app starts with defaults. Launches with command line options neither read nor write it.
 

@@ -20,6 +20,8 @@ void settings_set_defaults(Settings* settings)
     SDL_zerop(settings);
     settings->audio_input_follows_camera = true;
     settings->overlay_visible = true;
+    settings->scaling.filter = RENDER_FILTER_BILINEAR;
+    settings->scaling.sharpness_stops = RENDER_FSR_SHARPNESS_DEFAULT_STOPS;
     settings->active_profile_index = -1;
 }
 
@@ -474,6 +476,7 @@ const char* const command_line_usage =
     "  --range auto|limited|full    Color range override\n"
     "  --matrix auto|601|709|2020   Color matrix override\n"
     "  --audio-delay <ms>           Audio delay, 0-500\n"
+    "  --filter bilinear|fsr1       Upscale filter. FSR 1 applies only when the window enlarges the frame\n"
     "  --no-overlay                 Start with the overlay hidden\n"
     "  --undo-range-switch          Test: undo an automatic switch to full range 1 s after it happens\n"
     "  --run-seconds <s>            Run for <s> seconds after the mode opens, print a summary line, exit\n"
@@ -485,6 +488,26 @@ const char* const command_line_usage =
     "  --help                       Show this text\n"
     "Exit codes: 0 ok, 1 startup failure, 2 bad arguments or no matching device or mode,\n"
     "            3 mode delivered under 80% of its frame rate, 4 no frames or screenshot failed\n";
+
+const char* settings_filter_token(RenderFilter filter)
+{
+    return filter == RENDER_FILTER_FSR1 ? "fsr1" : "bilinear";
+}
+
+bool settings_parse_filter_token(const char* text, RenderFilter* out_filter)
+{
+    if (SDL_strcasecmp(text, "fsr1") == 0)
+    {
+        *out_filter = RENDER_FILTER_FSR1;
+        return true;
+    }
+    if (SDL_strcasecmp(text, "bilinear") == 0)
+    {
+        *out_filter = RENDER_FILTER_BILINEAR;
+        return true;
+    }
+    return false;
+}
 
 static bool settings_parse_float(const char* text, float minimum, float maximum, float* out_value)
 {
@@ -628,7 +651,7 @@ const char* settings_matrix_token(ColorMatrix matrix)
 static bool settings_option_takes_value(const char* argument)
 {
     static const char* const options_with_values[] = {
-        "--device", "--mode", "--range", "--matrix", "--audio-delay", "--run-seconds",
+        "--device", "--mode", "--range", "--matrix", "--audio-delay", "--filter", "--run-seconds",
         "--screenshot", "--screenshot-window", "--screenshot-after", "--dump-yuv", "--input-frame", "--replay", "--replay-end",
     };
     for (size_t option_index = 0; option_index < SDL_arraysize(options_with_values); ++option_index)
@@ -725,6 +748,11 @@ bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_
             float delay_ms = 0.0f;
             is_valid = settings_parse_float(value, 0.0f, (float)AUDIO_MAX_DELAY_MS, &delay_ms);
             out_options->audio_delay_ms = (int)delay_ms;
+        }
+        else if (SDL_strcmp(argument, "--filter") == 0)
+        {
+            is_valid = settings_parse_filter_token(value, &out_options->filter);
+            out_options->has_filter = is_valid;
         }
         else if (SDL_strcmp(argument, "--run-seconds") == 0)
         {
@@ -1131,7 +1159,10 @@ void settings_store_apply_changes(SettingsStore* store, Settings* settings, cons
         settings_store_record_device_names(store, settings, previous, catalog, camera, now_ns);
     }
     if (settings->audio_input_follows_camera != previous->audio_input_follows_camera ||
-        settings->overlay_visible != previous->overlay_visible ||
+        settings->overlay_visible != previous->overlay_visible || settings->fullscreen != previous->fullscreen ||
+        settings->exclusive_fullscreen != previous->exclusive_fullscreen ||
+        settings->scaling.filter != previous->scaling.filter ||
+        settings->scaling.sharpness_stops != previous->scaling.sharpness_stops ||
         SDL_strcmp(settings->screenshot_folder, previous->screenshot_folder) != 0)
     {
         settings_store_mark_dirty(store, now_ns);
@@ -1359,7 +1390,11 @@ static char* settings_store_to_json(const SettingsStore* store, const Settings* 
         cJSON_AddStringToObject(root, "audio_input", store->audio_input_name) != NULL &&
         cJSON_AddStringToObject(root, "audio_output", store->audio_output_name) != NULL &&
         cJSON_AddBoolToObject(root, "overlay_visible", settings->overlay_visible) != NULL &&
+        cJSON_AddBoolToObject(root, "fullscreen", settings->fullscreen) != NULL &&
+        cJSON_AddBoolToObject(root, "exclusive_fullscreen", settings->exclusive_fullscreen) != NULL &&
         cJSON_AddStringToObject(root, "screenshot_folder", settings->screenshot_folder) != NULL &&
+        cJSON_AddStringToObject(root, "upscale_filter", settings_filter_token(settings->scaling.filter)) != NULL &&
+        cJSON_AddNumberToObject(root, "fsr_sharpness_stops", (double)settings->scaling.sharpness_stops) != NULL &&
         cJSON_AddNumberToObject(root, "profile_use_counter", (double)store->use_counter) != NULL;
     cJSON* profiles = built ? cJSON_AddArrayToObject(root, "profiles") : NULL;
     if (profiles == NULL)
@@ -1575,7 +1610,21 @@ static bool settings_store_from_json(SettingsStore* store, Settings* settings, c
     settings_json_read_string(root, "audio_input", store->audio_input_name, sizeof(store->audio_input_name));
     settings_json_read_string(root, "audio_output", store->audio_output_name, sizeof(store->audio_output_name));
     settings_json_read_bool(root, "overlay_visible", &settings->overlay_visible);
+    settings_json_read_bool(root, "fullscreen", &settings->fullscreen);
+    settings_json_read_bool(root, "exclusive_fullscreen", &settings->exclusive_fullscreen);
     settings_json_read_string(root, "screenshot_folder", settings->screenshot_folder, sizeof(settings->screenshot_folder));
+    char filter_token[16] = "";
+    settings_json_read_string(root, "upscale_filter", filter_token, sizeof(filter_token));
+    if (filter_token[0] != '\0' && !settings_parse_filter_token(filter_token, &settings->scaling.filter))
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings field 'upscale_filter' is '%s', not bilinear or fsr1, ignored",
+                    filter_token);
+    }
+    double sharpness_stops = 0.0;
+    if (settings_json_read_number(root, "fsr_sharpness_stops", 0.0, (double)RENDER_FSR_SHARPNESS_MAX_STOPS, &sharpness_stops))
+    {
+        settings->scaling.sharpness_stops = (float)sharpness_stops;
+    }
     double counter = 0.0;
     if (settings_json_read_number(root, "profile_use_counter", 0.0, 9007199254740992.0, &counter))
     {
@@ -2298,6 +2347,33 @@ static void overlay_draw_status(const OverlayStatus* status)
     igText("Audio: %s", status->audio_state);
 }
 
+static void overlay_draw_scaling_controls(Settings* settings)
+{
+    if (igBeginCombo("Filter", render_filter_name(settings->scaling.filter), 0))
+    {
+        for (int filter_index = 0; filter_index < RENDER_FILTER_COUNT; ++filter_index)
+        {
+            const RenderFilter filter = (RenderFilter)filter_index;
+            if (igSelectable_Bool(render_filter_name(filter), settings->scaling.filter == filter, 0, overlay_zero_size))
+            {
+                settings->scaling.filter = filter;
+            }
+        }
+        igEndCombo();
+    }
+    if (settings->scaling.filter == RENDER_FILTER_FSR1)
+    {
+        // Stops run the other way from what a slider suggests, so the slider shows strength instead.
+        float strength = RENDER_FSR_SHARPNESS_MAX_STOPS - settings->scaling.sharpness_stops;
+        if (igSliderFloat("Sharpening", &strength, 0.0f, RENDER_FSR_SHARPNESS_MAX_STOPS, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+        {
+            settings->scaling.sharpness_stops = RENDER_FSR_SHARPNESS_MAX_STOPS - strength;
+        }
+        igTextDisabled("AMD FSR 1 sharpens edges when the window is larger than the video. At or below the video's");
+        igTextDisabled("size it draws bilinear.");
+    }
+}
+
 static void overlay_draw_screenshot_controls(Settings* settings)
 {
     char default_folder[SCREENSHOT_FOLDER_CAPACITY];
@@ -2310,11 +2386,37 @@ static void overlay_draw_screenshot_controls(Settings* settings)
     igTextDisabled("F12 saves what the window shows, this overlay included. Empty uses the default folder.");
 }
 
-void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom)
+static void overlay_draw_window_controls(Settings* settings)
+{
+    static const char* const mode_names[] = {"Windowed", "Borderless fullscreen", "Exclusive fullscreen"};
+    const int selected = !settings->fullscreen ? 0 : settings->exclusive_fullscreen ? 2 : 1;
+    if (igBeginCombo("Window", mode_names[selected], 0))
+    {
+        for (int mode_index = 0; mode_index < (int)SDL_arraysize(mode_names); ++mode_index)
+        {
+            if (igSelectable_Bool(mode_names[mode_index], mode_index == selected, 0, overlay_zero_size))
+            {
+                settings->fullscreen = mode_index != 0;
+                // Windowed keeps the last fullscreen kind, so F11 returns to it.
+                if (mode_index != 0)
+                {
+                    settings->exclusive_fullscreen = mode_index == 2;
+                }
+            }
+        }
+        igEndCombo();
+    }
+    if (selected == 2)
+    {
+        igTextDisabled("Exclusive minimizes when another app takes focus.");
+    }
+}
+
+void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom, float top_offset)
 {
     // Right side, so a notice never covers the settings overlay or the range hint at the top left.
     const ImGuiIO* io = igGetIO_Nil();
-    const ImVec2_c position = {io->DisplaySize.x - 12.0f, at_bottom ? io->DisplaySize.y - 12.0f : 12.0f};
+    const ImVec2_c position = {io->DisplaySize.x - 12.0f, at_bottom ? io->DisplaySize.y - 12.0f : 12.0f + top_offset};
     const ImVec2_c pivot = {1.0f, at_bottom ? 1.0f : 0.0f};
     igSetNextWindowPos(position, ImGuiCond_Always, pivot);
     igSetNextWindowBgAlpha(0.75f);
@@ -2326,6 +2428,64 @@ void settings_draw_corner_notice(const char* window_id, const char* text, bool a
         igTextUnformatted(text, NULL);
     }
     igEnd();
+}
+
+// One button with a hotkey tooltip. Returns true when clicked.
+static bool hover_controls_button(const char* label, const char* tooltip)
+{
+    igSameLine(0.0f, -1.0f);
+    const bool clicked = igButton(label, overlay_zero_size);
+    if (igIsItemHovered(0))
+    {
+        igSetTooltip("%s", tooltip);
+    }
+    return clicked;
+}
+
+HoverControlsResult settings_draw_hover_controls(Settings* settings)
+{
+    HoverControlsResult result = {HOVER_CONTROLS_ACTION_NONE, false, 0.0f};
+    const ImGuiIO* io = igGetIO_Nil();
+    const ImVec2_c position = {io->DisplaySize.x - 12.0f, 12.0f};
+    const ImVec2_c pivot = {1.0f, 0.0f};
+    igSetNextWindowPos(position, ImGuiCond_Always, pivot);
+    igSetNextWindowBgAlpha(0.75f);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                   ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings |
+                                   ImGuiWindowFlags_NoNav;
+    if (igBegin("Hover controls", NULL, flags))
+    {
+        // The first button starts the row, the helper puts the rest on the same line.
+        if (igButton(settings->overlay_visible ? "Hide settings" : "Settings", overlay_zero_size))
+        {
+            settings->overlay_visible = !settings->overlay_visible;
+        }
+        if (igIsItemHovered(0))
+        {
+            igSetTooltip("F1");
+        }
+        if (hover_controls_button("Screenshot", "F12"))
+        {
+            result.action = HOVER_CONTROLS_ACTION_SCREENSHOT;
+        }
+        if (hover_controls_button(settings->fullscreen ? "Windowed" : "Fullscreen", "F11 or Alt+Enter"))
+        {
+            settings->fullscreen = !settings->fullscreen;
+        }
+        if (settings->fullscreen && hover_controls_button("Minimize", "Minimize the window"))
+        {
+            result.action = HOVER_CONTROLS_ACTION_MINIMIZE;
+        }
+        if (settings->fullscreen && hover_controls_button("Exit", "Alt+F4"))
+        {
+            result.action = HOVER_CONTROLS_ACTION_QUIT;
+        }
+        result.is_hovered = igIsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows);
+        const ImVec2_c size = igGetWindowSize();
+        result.height = size.y + 6.0f;
+    }
+    igEnd();
+    return result;
 }
 
 void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
@@ -2347,12 +2507,16 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
             overlay_draw_range_switch_notice(settings);
         }
         overlay_draw_color_controls(settings);
+        igSeparatorText("Scaling");
+        overlay_draw_scaling_controls(settings);
+        igSeparatorText("Window");
+        overlay_draw_window_controls(settings);
         igSeparatorText("Screenshots");
         overlay_draw_screenshot_controls(settings);
         igSeparatorText("Status");
         overlay_draw_status(status);
         igSeparator();
-        igTextDisabled("F1 hide this overlay   F11 or Alt+Enter fullscreen   F12 screenshot");
+        igTextDisabled("F1 hide this overlay   F11 or Alt+Enter fullscreen   F12 screenshot   Move the mouse for quick controls");
         igPopItemWidth();
     }
     igEnd();
