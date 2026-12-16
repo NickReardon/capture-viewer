@@ -1131,7 +1131,8 @@ void settings_store_apply_changes(SettingsStore* store, Settings* settings, cons
         settings_store_record_device_names(store, settings, previous, catalog, camera, now_ns);
     }
     if (settings->audio_input_follows_camera != previous->audio_input_follows_camera ||
-        settings->overlay_visible != previous->overlay_visible ||
+        settings->overlay_visible != previous->overlay_visible || settings->fullscreen != previous->fullscreen ||
+        settings->exclusive_fullscreen != previous->exclusive_fullscreen ||
         SDL_strcmp(settings->screenshot_folder, previous->screenshot_folder) != 0)
     {
         settings_store_mark_dirty(store, now_ns);
@@ -1359,6 +1360,8 @@ static char* settings_store_to_json(const SettingsStore* store, const Settings* 
         cJSON_AddStringToObject(root, "audio_input", store->audio_input_name) != NULL &&
         cJSON_AddStringToObject(root, "audio_output", store->audio_output_name) != NULL &&
         cJSON_AddBoolToObject(root, "overlay_visible", settings->overlay_visible) != NULL &&
+        cJSON_AddBoolToObject(root, "fullscreen", settings->fullscreen) != NULL &&
+        cJSON_AddBoolToObject(root, "exclusive_fullscreen", settings->exclusive_fullscreen) != NULL &&
         cJSON_AddStringToObject(root, "screenshot_folder", settings->screenshot_folder) != NULL &&
         cJSON_AddNumberToObject(root, "profile_use_counter", (double)store->use_counter) != NULL;
     cJSON* profiles = built ? cJSON_AddArrayToObject(root, "profiles") : NULL;
@@ -1575,6 +1578,8 @@ static bool settings_store_from_json(SettingsStore* store, Settings* settings, c
     settings_json_read_string(root, "audio_input", store->audio_input_name, sizeof(store->audio_input_name));
     settings_json_read_string(root, "audio_output", store->audio_output_name, sizeof(store->audio_output_name));
     settings_json_read_bool(root, "overlay_visible", &settings->overlay_visible);
+    settings_json_read_bool(root, "fullscreen", &settings->fullscreen);
+    settings_json_read_bool(root, "exclusive_fullscreen", &settings->exclusive_fullscreen);
     settings_json_read_string(root, "screenshot_folder", settings->screenshot_folder, sizeof(settings->screenshot_folder));
     double counter = 0.0;
     if (settings_json_read_number(root, "profile_use_counter", 0.0, 9007199254740992.0, &counter))
@@ -2310,11 +2315,37 @@ static void overlay_draw_screenshot_controls(Settings* settings)
     igTextDisabled("F12 saves what the window shows, this overlay included. Empty uses the default folder.");
 }
 
-void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom)
+static void overlay_draw_window_controls(Settings* settings)
+{
+    static const char* const mode_names[] = {"Windowed", "Borderless fullscreen", "Exclusive fullscreen"};
+    const int selected = !settings->fullscreen ? 0 : settings->exclusive_fullscreen ? 2 : 1;
+    if (igBeginCombo("Window", mode_names[selected], 0))
+    {
+        for (int mode_index = 0; mode_index < (int)SDL_arraysize(mode_names); ++mode_index)
+        {
+            if (igSelectable_Bool(mode_names[mode_index], mode_index == selected, 0, overlay_zero_size))
+            {
+                settings->fullscreen = mode_index != 0;
+                // Windowed keeps the last fullscreen kind, so F11 returns to it.
+                if (mode_index != 0)
+                {
+                    settings->exclusive_fullscreen = mode_index == 2;
+                }
+            }
+        }
+        igEndCombo();
+    }
+    if (selected == 2)
+    {
+        igTextDisabled("Exclusive minimizes when another app takes focus.");
+    }
+}
+
+void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom, float top_offset)
 {
     // Right side, so a notice never covers the settings overlay or the range hint at the top left.
     const ImGuiIO* io = igGetIO_Nil();
-    const ImVec2_c position = {io->DisplaySize.x - 12.0f, at_bottom ? io->DisplaySize.y - 12.0f : 12.0f};
+    const ImVec2_c position = {io->DisplaySize.x - 12.0f, at_bottom ? io->DisplaySize.y - 12.0f : 12.0f + top_offset};
     const ImVec2_c pivot = {1.0f, at_bottom ? 1.0f : 0.0f};
     igSetNextWindowPos(position, ImGuiCond_Always, pivot);
     igSetNextWindowBgAlpha(0.75f);
@@ -2326,6 +2357,64 @@ void settings_draw_corner_notice(const char* window_id, const char* text, bool a
         igTextUnformatted(text, NULL);
     }
     igEnd();
+}
+
+// One button with a hotkey tooltip. Returns true when clicked.
+static bool hover_controls_button(const char* label, const char* tooltip)
+{
+    igSameLine(0.0f, -1.0f);
+    const bool clicked = igButton(label, overlay_zero_size);
+    if (igIsItemHovered(0))
+    {
+        igSetTooltip("%s", tooltip);
+    }
+    return clicked;
+}
+
+HoverControlsResult settings_draw_hover_controls(Settings* settings)
+{
+    HoverControlsResult result = {HOVER_CONTROLS_ACTION_NONE, false, 0.0f};
+    const ImGuiIO* io = igGetIO_Nil();
+    const ImVec2_c position = {io->DisplaySize.x - 12.0f, 12.0f};
+    const ImVec2_c pivot = {1.0f, 0.0f};
+    igSetNextWindowPos(position, ImGuiCond_Always, pivot);
+    igSetNextWindowBgAlpha(0.75f);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                   ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings |
+                                   ImGuiWindowFlags_NoNav;
+    if (igBegin("Hover controls", NULL, flags))
+    {
+        // The first button starts the row, the helper puts the rest on the same line.
+        if (igButton(settings->overlay_visible ? "Hide settings" : "Settings", overlay_zero_size))
+        {
+            settings->overlay_visible = !settings->overlay_visible;
+        }
+        if (igIsItemHovered(0))
+        {
+            igSetTooltip("F1");
+        }
+        if (hover_controls_button("Screenshot", "F12"))
+        {
+            result.action = HOVER_CONTROLS_ACTION_SCREENSHOT;
+        }
+        if (hover_controls_button(settings->fullscreen ? "Windowed" : "Fullscreen", "F11 or Alt+Enter"))
+        {
+            settings->fullscreen = !settings->fullscreen;
+        }
+        if (settings->fullscreen && hover_controls_button("Minimize", "Minimize the window"))
+        {
+            result.action = HOVER_CONTROLS_ACTION_MINIMIZE;
+        }
+        if (settings->fullscreen && hover_controls_button("Exit", "Alt+F4"))
+        {
+            result.action = HOVER_CONTROLS_ACTION_QUIT;
+        }
+        result.is_hovered = igIsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows);
+        const ImVec2_c size = igGetWindowSize();
+        result.height = size.y + 6.0f;
+    }
+    igEnd();
+    return result;
 }
 
 void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
@@ -2347,12 +2436,14 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
             overlay_draw_range_switch_notice(settings);
         }
         overlay_draw_color_controls(settings);
+        igSeparatorText("Window");
+        overlay_draw_window_controls(settings);
         igSeparatorText("Screenshots");
         overlay_draw_screenshot_controls(settings);
         igSeparatorText("Status");
         overlay_draw_status(status);
         igSeparator();
-        igTextDisabled("F1 hide this overlay   F11 or Alt+Enter fullscreen   F12 screenshot");
+        igTextDisabled("F1 hide this overlay   F11 or Alt+Enter fullscreen   F12 screenshot   Move the mouse for quick controls");
         igPopItemWidth();
     }
     igEnd();
