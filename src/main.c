@@ -221,6 +221,25 @@ static bool app_resolve_capture_spec(const App* app, SDL_CameraSpec* out_spec)
     return true;
 }
 
+// True when the current camera's spec is NV12 the OS likely decodes from MJPEG, so its frames carry
+// JPEG artifacts that deblocking can treat.
+static bool app_is_spec_likely_decoded(const App* app, const SDL_CameraSpec* spec)
+{
+    const CameraEntry* camera = device_catalog_find_camera(&app->catalog, app->settings.camera_id);
+    if (camera == NULL)
+    {
+        return false;
+    }
+    for (int mode_index = 0; mode_index < camera->mode_count; ++mode_index)
+    {
+        if (SDL_memcmp(&camera->modes[mode_index], spec, sizeof(SDL_CameraSpec)) == 0)
+        {
+            return camera_mode_is_likely_decoded(camera, mode_index);
+        }
+    }
+    return false;
+}
+
 // The device to use after a catalog refresh: the current one while it is present and is the one the
 // user saved, otherwise the saved one when present, otherwise the fallback. A change made in the overlay
 // that the settings diff has not recorded yet (current differs from previous) is kept.
@@ -503,7 +522,7 @@ static void settings_apply_changes(App* app)
                 app->active_mode[0] = '\0';
             }
         }
-        else if (capture_request_open(&app->capture, settings->camera_id, &spec))
+        else if (capture_request_open(&app->capture, settings->camera_id, &spec, app_is_spec_likely_decoded(app, &spec)))
         {
             app->capture_reconfigure_pending = false;
             app->requested_spec = spec;
@@ -538,11 +557,14 @@ static void settings_apply_changes(App* app)
         app->window_needs_redraw = true; // app_update_cursor follows the change.
     }
 
-    if (settings->scaling.filter != previous->scaling.filter ||
-        settings->scaling.sharpness_stops != previous->scaling.sharpness_stops)
+    if (!render_scaling_equals(&settings->scaling, &previous->scaling))
     {
-        LOG_INFO(LOG_CHANNEL_RENDER, "Upscale filter: %s, sharpness %.2f stops", render_filter_name(settings->scaling.filter),
-                 (double)settings->scaling.sharpness_stops);
+        const RenderScaling* scaling = &settings->scaling;
+        LOG_INFO(LOG_CHANNEL_RENDER,
+                 "Picture filters: upscale %s, sharpen %s, sharpness %.2f stops, deblock %s at %.2f, temporal denoise %s at %.2f",
+                 render_filter_name(scaling->filter), scaling->sharpen ? "on" : "off", (double)scaling->sharpness_stops,
+                 render_deblock_name(scaling->deblock), (double)scaling->deblock_strength,
+                 scaling->temporal_denoise ? "on" : "off", (double)scaling->temporal_strength);
         app->window_needs_redraw = true;
     }
 
@@ -1337,6 +1359,24 @@ static void app_apply_command_line(App* app)
     if (options->has_filter)
     {
         settings->scaling.filter = options->filter;
+    }
+    if (options->has_deblock)
+    {
+        settings->scaling.deblock = options->deblock;
+    }
+    if (options->deblock_strength > 0.0f)
+    {
+        settings->scaling.deblock_strength = options->deblock_strength;
+    }
+    if (options->temporal_strength > 0.0f)
+    {
+        settings->scaling.temporal_denoise = true;
+        settings->scaling.temporal_strength = options->temporal_strength;
+    }
+    if (options->sharpen_stops >= 0.0f)
+    {
+        settings->scaling.sharpen = true;
+        settings->scaling.sharpness_stops = options->sharpen_stops;
     }
 }
 

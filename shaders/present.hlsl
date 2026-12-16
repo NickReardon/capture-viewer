@@ -27,6 +27,25 @@ VertexOutput VertexMain(uint VertexIndex : SV_VertexID)
 #define COMBINED_IMAGE_SAMPLER
 #endif
 
+#ifdef PRESENT_RGB
+
+// RGB draw: an RGB intermediate the size of the frame, sitting at the top left of a possibly larger
+// texture, drawn into the viewport. Used for sharpening without FSR 1, where RCAS writes that texture.
+COMBINED_IMAGE_SAMPLER Texture2D<float4> RgbTexture : register(t0, space2);
+COMBINED_IMAGE_SAMPLER SamplerState RgbSampler : register(s0, space2);
+
+cbuffer RgbRegion : register(b0, space3)
+{
+    float4 UvScale; // xy: frame size over texture size.
+};
+
+float4 FragmentMain(VertexOutput Input) : SV_Target0
+{
+    return float4(RgbTexture.Sample(RgbSampler, Input.TexCoord * UvScale.xy).rgb, 1.0);
+}
+
+#else
+
 COMBINED_IMAGE_SAMPLER Texture2D<float> LumaTexture : register(t0, space2);
 COMBINED_IMAGE_SAMPLER SamplerState LumaSampler : register(s0, space2);
 COMBINED_IMAGE_SAMPLER Texture2D<float2> ChromaTexture : register(t1, space2);
@@ -47,3 +66,5 @@ float4 FragmentMain(VertexOutput Input) : SV_Target0
     const float3 Rgb = float3(dot(RedRow, YCbCr), dot(GreenRow, YCbCr), dot(BlueRow, YCbCr));
     return float4(saturate(Rgb), 1.0);
 }
+
+#endif // PRESENT_RGB
