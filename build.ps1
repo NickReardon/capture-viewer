@@ -67,8 +67,9 @@ $bundledVcpkg = if ($visualStudioPath) { Join-Path $visualStudioPath 'VC\vcpkg' 
 function Test-StandaloneVcpkg([string]$Path) {
     return $Path -and $Path.TrimEnd('\') -ne $bundledVcpkg
 }
-$vcpkgOnPath = Get-Command vcpkg.exe -All -ErrorAction SilentlyContinue |
-    ForEach-Object { Split-Path $_.Source } | Where-Object { Test-StandaloneVcpkg $_ } | Select-Object -First 1
+# [string] turns an empty result into '': Windows PowerShell 5.1 stops piping $candidates at an empty-pipeline value.
+$vcpkgOnPath = [string](Get-Command vcpkg.exe -All -ErrorAction SilentlyContinue |
+    ForEach-Object { Split-Path $_.Source } | Where-Object { Test-StandaloneVcpkg $_ } | Select-Object -First 1)
 $candidates = @(
     $VcpkgRoot,
     $(if (Test-StandaloneVcpkg $inheritedVcpkgRoot) { $inheritedVcpkgRoot }),
