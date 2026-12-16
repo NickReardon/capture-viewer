@@ -583,8 +583,12 @@ static float test_bits_to_float(Uint32 bits)
 static void test_fsr_scaling(void)
 {
     // FSR 1 only when the fit rectangle enlarges the frame, never for bilinear or a missing frame.
-    const RenderScaling fsr = {RENDER_FILTER_FSR1, RENDER_FSR_SHARPNESS_DEFAULT_STOPS};
-    const RenderScaling bilinear = {RENDER_FILTER_BILINEAR, RENDER_FSR_SHARPNESS_DEFAULT_STOPS};
+    RenderScaling fsr;
+    SDL_zero(fsr);
+    fsr.filter = RENDER_FILTER_FSR1;
+    fsr.sharpness_stops = RENDER_FSR_SHARPNESS_DEFAULT_STOPS;
+    RenderScaling bilinear = fsr;
+    bilinear.filter = RENDER_FILTER_BILINEAR;
     EXPECT_TRUE(render_uses_fsr(&fsr, 1280, 720, 2560.0f, 1440.0f));
     EXPECT_TRUE(render_uses_fsr(&fsr, 1280, 720, 1281.0f, 721.0f));
     EXPECT_TRUE(!render_uses_fsr(&fsr, 1280, 720, 1280.0f, 720.0f));
@@ -610,6 +614,64 @@ static void test_fsr_scaling(void)
     EXPECT_TRUE(SDL_strcmp(settings_filter_token(filter), "fsr1") == 0);
     EXPECT_TRUE(settings_parse_filter_token("bilinear", &filter) && filter == RENDER_FILTER_BILINEAR);
     EXPECT_TRUE(!settings_parse_filter_token("lanczos", &filter));
+}
+
+static void test_cleanup_constants(void)
+{
+    // The ShadowCast's luma table starts 8, 6, 5 and its chroma table 1, 9 with 9 below the DC.
+    Uint16 luma[CAPTURE_JPEG_BLOCK_COEFFICIENTS];
+    Uint16 chroma[CAPTURE_JPEG_BLOCK_COEFFICIENTS];
+    for (int index = 0; index < CAPTURE_JPEG_BLOCK_COEFFICIENTS; ++index)
+    {
+        luma[index] = 50;
+        chroma[index] = 50;
+    }
+    luma[0] = 8;
+    luma[1] = 6;
+    luma[8] = 6;
+    chroma[0] = 1;
+    chroma[1] = 9;
+    chroma[8] = 9;
+
+    RenderCleanupConstants constants;
+    render_compute_cleanup_constants(luma, 1.0f, 0.5f, 1280, 720, &constants);
+    // Half a quantization step in 0-1 units.
+    EXPECT_NEAR(constants.thresholds[0], 4.0 / 255.0, 1e-7);
+    EXPECT_NEAR(constants.thresholds[1], 3.0 / 255.0, 1e-7);
+    EXPECT_NEAR(constants.thresholds[63], 25.0 / 255.0, 1e-7);
+    EXPECT_NEAR(constants.edge_alpha, 8.0 / 255.0, 1e-7);
+    EXPECT_NEAR(constants.edge_beta, 4.0 / 255.0, 1e-7);
+    EXPECT_NEAR(constants.history_weight, 0.45, 1e-6);
+    EXPECT_NEAR(constants.motion_threshold, 6.0 / 255.0, 1e-7);
+    EXPECT_TRUE(constants.plane_width == 1280 && constants.plane_height == 720 && constants.shift_count == 0);
+
+    // Chroma's coarse AC steps set the edge threshold, not its fine DC step. Strength scales and clamps.
+    render_compute_cleanup_constants(chroma, 2.0f, 1.0f, 640, 720, &constants);
+    EXPECT_NEAR(constants.edge_alpha, 18.0 / 255.0, 1e-7);
+    EXPECT_NEAR(constants.thresholds[1], 9.0 / 255.0, 1e-7);
+    EXPECT_NEAR(constants.history_weight, 0.9, 1e-6);
+    render_compute_cleanup_constants(chroma, 10.0f, 5.0f, 640, 720, &constants);
+    EXPECT_NEAR(constants.thresholds[1], RENDER_DEBLOCK_STRENGTH_MAX * 4.5 / 255.0, 1e-7);
+    EXPECT_NEAR(constants.history_weight, 0.9, 1e-6);
+
+    // The struct must match the shader's constant buffer: 16 float4s, then two 16-byte rows.
+    EXPECT_TRUE(sizeof(RenderCleanupConstants) == 288);
+
+    RenderDeblock deblock = RENDER_DEBLOCK_OFF;
+    EXPECT_TRUE(settings_parse_deblock_token("DCT-High", &deblock) && deblock == RENDER_DEBLOCK_DCT_HIGH);
+    EXPECT_TRUE(SDL_strcmp(settings_deblock_token(RENDER_DEBLOCK_DCT_FAST), "dct-fast") == 0);
+    EXPECT_TRUE(settings_parse_deblock_token("edge", &deblock) && deblock == RENDER_DEBLOCK_EDGE);
+    EXPECT_TRUE(!settings_parse_deblock_token("strong", &deblock));
+    EXPECT_TRUE(SDL_strcmp(render_deblock_name(RENDER_DEBLOCK_OFF), "Off") == 0);
+
+    Settings defaults;
+    settings_set_defaults(&defaults);
+    EXPECT_TRUE(defaults.scaling.deblock == RENDER_DEBLOCK_OFF && !defaults.scaling.temporal_denoise &&
+                !defaults.scaling.sharpen);
+    Settings changed = defaults;
+    EXPECT_TRUE(render_scaling_equals(&defaults.scaling, &changed.scaling));
+    changed.scaling.temporal_strength = 0.75f;
+    EXPECT_TRUE(!render_scaling_equals(&defaults.scaling, &changed.scaling));
 }
 
 static void test_audio_queue_policy(void)
@@ -663,7 +725,8 @@ static void test_command_line(void)
     char* full_arguments[] = {"capture_viewer", "--device", "ShadowCast", "--mode", "1280x720@59.94:mjpeg", "--range",
                               "full", "--matrix", "709", "--audio-delay", "40", "--no-overlay", "--run-seconds", "10",
                               "--screenshot", "out.png", "--screenshot-after", "2", "--dump-yuv", "planes",
-                              "--screenshot-window", "window.png", "--filter", "fsr1"};
+                              "--screenshot-window", "window.png", "--filter", "fsr1", "--deblock", "dct-fast",
+                              "--deblock-strength", "1.5", "--temporal-denoise", "0.3", "--sharpen", "0.5"};
     EXPECT_TRUE(settings_parse_command_line((int)SDL_arraysize(full_arguments), full_arguments, &options, error_message,
                                             sizeof(error_message)));
     EXPECT_TRUE(SDL_strcmp(options.device_name, "ShadowCast") == 0);
@@ -677,10 +740,20 @@ static void test_command_line(void)
     EXPECT_TRUE(SDL_strcmp(options.screenshot_path, "out.png") == 0 && SDL_strcmp(options.dump_yuv_path, "planes") == 0);
     EXPECT_TRUE(SDL_strcmp(options.window_screenshot_path, "window.png") == 0);
     EXPECT_TRUE(options.has_filter && options.filter == RENDER_FILTER_FSR1);
+    EXPECT_TRUE(options.has_deblock && options.deblock == RENDER_DEBLOCK_DCT_FAST);
+    EXPECT_NEAR(options.deblock_strength, 1.5, 1e-6);
+    EXPECT_NEAR(options.temporal_strength, 0.3, 1e-6);
+    EXPECT_NEAR(options.sharpen_stops, 0.5, 1e-6);
 
     char* defaults[] = {"capture_viewer"};
     EXPECT_TRUE(settings_parse_command_line(1, defaults, &options, error_message, sizeof(error_message)));
     EXPECT_TRUE(!options.has_mode && options.audio_delay_ms == -1 && options.run_seconds == 0.0f && !options.has_filter);
+    EXPECT_TRUE(!options.has_deblock && options.deblock_strength == 0.0f && options.temporal_strength == 0.0f &&
+                options.sharpen_stops < 0.0f);
+    char* bad_deblock[] = {"capture_viewer", "--deblock", "strong"};
+    EXPECT_TRUE(!settings_parse_command_line(3, bad_deblock, &options, error_message, sizeof(error_message)));
+    char* bad_temporal[] = {"capture_viewer", "--temporal-denoise", "0"};
+    EXPECT_TRUE(!settings_parse_command_line(3, bad_temporal, &options, error_message, sizeof(error_message)));
 
     char* unknown[] = {"capture_viewer", "--bogus"};
     EXPECT_TRUE(!settings_parse_command_line(2, unknown, &options, error_message, sizeof(error_message)));
@@ -818,6 +891,11 @@ static void test_settings_round_trip(void)
     SDL_strlcpy(settings.screenshot_folder, "D:/Shots", sizeof(settings.screenshot_folder));
     settings.scaling.filter = RENDER_FILTER_FSR1;
     settings.scaling.sharpness_stops = 0.75f;
+    settings.scaling.sharpen = true;
+    settings.scaling.deblock = RENDER_DEBLOCK_DCT_HIGH;
+    settings.scaling.deblock_strength = 1.75f;
+    settings.scaling.temporal_denoise = true;
+    settings.scaling.temporal_strength = 0.25f;
     settings.profile_request = PROFILE_REQUEST_NONE;
     // Two profiles through the public path: a device switch, an edit (creates one), save as new.
     SDL_CameraSpec modes[] = {make_spec(SDL_PIXELFORMAT_NV12, 1920, 1080, 60), make_spec(SDL_PIXELFORMAT_MJPG, 3840, 2160, 30)};
@@ -868,6 +946,9 @@ static void test_settings_round_trip(void)
     EXPECT_TRUE(SDL_strcmp(loaded.screenshot_folder, "D:/Shots") == 0);
     EXPECT_TRUE(loaded.scaling.filter == RENDER_FILTER_FSR1);
     EXPECT_NEAR(loaded.scaling.sharpness_stops, 0.75, 1e-6);
+    EXPECT_TRUE(loaded.scaling.sharpen && loaded.scaling.deblock == RENDER_DEBLOCK_DCT_HIGH && loaded.scaling.temporal_denoise);
+    EXPECT_NEAR(loaded.scaling.deblock_strength, 1.75, 1e-6);
+    EXPECT_NEAR(loaded.scaling.temporal_strength, 0.25, 1e-6);
     EXPECT_TRUE(loaded_store.use_counter == saved_counter);
     EXPECT_TRUE(loaded_store.profile_count == 2);
     // Matched without the colorspace SDL reports, which the file does not keep.
@@ -1176,6 +1257,74 @@ static void test_replay_still(void)
     }
 }
 
+static void test_jpeg_quantization(void)
+{
+    Uint16 luma[CAPTURE_JPEG_BLOCK_COEFFICIENTS];
+    Uint16 chroma[CAPTURE_JPEG_BLOCK_COEFFICIENTS];
+
+    // A hand-built header: an 8-bit table in slot 0 (zigzag index i holds i + 1), a 16-bit table in slot 1
+    // (zigzag index i holds 300 + i), and a frame header whose luma uses slot 0 and chroma slot 1.
+    Uint8 packet[2 + (4 + 1 + 64) + (4 + 1 + 128) + (2 + 2 + 6 + 3 * 3) + 4];
+    size_t length = 0;
+    packet[length++] = 0xFF;
+    packet[length++] = 0xD8;
+    packet[length++] = 0xFF;
+    packet[length++] = 0xDB;
+    packet[length++] = 0x00;
+    packet[length++] = 2 + 1 + 64;
+    packet[length++] = 0x00;
+    for (int index = 0; index < 64; ++index)
+    {
+        packet[length++] = (Uint8)(index + 1);
+    }
+    packet[length++] = 0xFF;
+    packet[length++] = 0xDB;
+    packet[length++] = 0x00;
+    packet[length++] = 2 + 1 + 128;
+    packet[length++] = 0x11;
+    for (int index = 0; index < 64; ++index)
+    {
+        packet[length++] = (Uint8)((300 + index) >> 8);
+        packet[length++] = (Uint8)((300 + index) & 0xFF);
+    }
+    const Uint8 frame_header[] = {0xFF, 0xC0, 0x00, 17,   8,    0x00, 0x10, 0x00, 0x10, 3,
+                                  1,    0x21, 0,    2,    0x11, 1,    3,    0x11, 1};
+    SDL_memcpy(packet + length, frame_header, sizeof(frame_header));
+    length += sizeof(frame_header);
+    const Uint8 scan_start[] = {0xFF, 0xDA, 0x00, 0x02};
+    SDL_memcpy(packet + length, scan_start, sizeof(scan_start));
+    length += sizeof(scan_start);
+    EXPECT_TRUE(length == sizeof(packet));
+
+    EXPECT_TRUE(capture_parse_jpeg_quantization(packet, length, luma, chroma));
+    // Zigzag index 1 is natural index 1, zigzag 2 is natural 8, zigzag 63 is natural 63.
+    EXPECT_TRUE(luma[0] == 1 && luma[1] == 2 && luma[8] == 3 && luma[63] == 64);
+    EXPECT_TRUE(chroma[0] == 300 && chroma[1] == 301 && chroma[8] == 302 && chroma[63] == 363);
+
+    // Truncated inside the second table, and a frame header naming an undefined slot, both fail.
+    EXPECT_TRUE(!capture_parse_jpeg_quantization(packet, 40 + 64, luma, chroma));
+    packet[2 + 69 + 133 + 12] = 0x02; // Luma component's slot -> 2.
+    EXPECT_TRUE(!capture_parse_jpeg_quantization(packet, length, luma, chroma));
+    EXPECT_TRUE(!capture_parse_jpeg_quantization(packet, 1, luma, chroma));
+
+    // The committed card-style packet: one table that every component uses.
+    size_t file_size = 0;
+    Uint8* file = (Uint8*)SDL_LoadFile(CAPTURE_VIEWER_TEST_DATA_DIR "/still_gray_64x32_422.mjpg", &file_size);
+    EXPECT_TRUE(file != NULL);
+    if (file != NULL)
+    {
+        EXPECT_TRUE(capture_parse_jpeg_quantization(file, file_size, luma, chroma));
+        EXPECT_TRUE(luma[0] == 8 && luma[1] == 4 && luma[8] == 4 && luma[63] == 20);
+        EXPECT_TRUE(SDL_memcmp(luma, chroma, sizeof(luma)) == 0);
+        SDL_free(file);
+    }
+
+    // Quality 75: half the standard's example steps.
+    capture_default_jpeg_quantization(luma, chroma);
+    EXPECT_TRUE(luma[0] == 8 && luma[1] == 6 && luma[63] == 50);
+    EXPECT_TRUE(chroma[0] == 9 && chroma[63] == 50);
+}
+
 static void test_replay_timing_helpers(void)
 {
     // 59.94 fps: frame 60000 lands exactly on 1001 s, with no accumulated rounding.
@@ -1310,7 +1459,7 @@ static ReplayRunResult run_replay(const char* path, CaptureReplayEnd end_behavio
     const Uint32 wake_event_type = SDL_RegisterEvents(1);
     CaptureContext capture;
     EXPECT_TRUE(capture_start(&capture, wake_event_type, &source));
-    EXPECT_TRUE(capture_request_open(&capture, CAPTURE_REPLAY_SOURCE_ID, &source.spec));
+    EXPECT_TRUE(capture_request_open(&capture, CAPTURE_REPLAY_SOURCE_ID, &source.spec, false));
     Uint8 previous_luma[64 * 36];
     SDL_zeroa(previous_luma);
     const Uint64 end_ns = SDL_GetTicksNS() + run_ns;
@@ -1532,6 +1681,7 @@ int main(int argc, char* argv[])
     test_eyedropper_gains();
     test_fit_rect();
     test_fsr_scaling();
+    test_cleanup_constants();
     test_audio_queue_policy();
     test_mode_picker();
     test_command_line();
@@ -1542,6 +1692,7 @@ int main(int argc, char* argv[])
     test_settings_profiles();
     test_device_quirks();
     test_replay_still();
+    test_jpeg_quantization();
     test_replay_timing_helpers();
     test_mjpeg_empty_packets();
     test_replay_avi_load();

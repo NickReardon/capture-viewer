@@ -279,6 +279,11 @@ typedef struct CommandLineOptions
     int audio_delay_ms; // -1 = unset.
     bool has_filter;
     RenderFilter filter;
+    bool has_deblock;
+    RenderDeblock deblock;
+    float deblock_strength;  // 0 = unset.
+    float temporal_strength; // 0 = unset. --temporal-denoise turns temporal denoise on at this strength.
+    float sharpen_stops;     // -1 = unset. --sharpen turns sharpening on at this many stops.
     bool hide_overlay;
     bool undo_range_switch; // Test: undo an automatic switch to full range 1 s after it happens.
     float run_seconds;  // 0 = until closed.
@@ -300,6 +305,9 @@ bool settings_parse_mode_request(const char* text, ModeRequest* out_request);
 int settings_match_mode_request(const CameraEntry* camera, const ModeRequest* request);
 const char* settings_range_token(ColorRange range);
 const char* settings_matrix_token(ColorMatrix matrix);
+// Command line and settings file spelling of a deblock mode: "off", "edge", "dct-fast" or "dct-high".
+const char* settings_deblock_token(RenderDeblock deblock);
+bool settings_parse_deblock_token(const char* text, RenderDeblock* out_deblock);
 // Command line and settings file spelling of a filter: "bilinear" or "fsr1".
 const char* settings_filter_token(RenderFilter filter);
 bool settings_parse_filter_token(const char* text, RenderFilter* out_filter);

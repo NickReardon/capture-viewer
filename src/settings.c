@@ -22,6 +22,9 @@ void settings_set_defaults(Settings* settings)
     settings->overlay_visible = true;
     settings->scaling.filter = RENDER_FILTER_BILINEAR;
     settings->scaling.sharpness_stops = RENDER_FSR_SHARPNESS_DEFAULT_STOPS;
+    settings->scaling.deblock = RENDER_DEBLOCK_OFF;
+    settings->scaling.deblock_strength = RENDER_DEBLOCK_STRENGTH_DEFAULT;
+    settings->scaling.temporal_strength = RENDER_TEMPORAL_STRENGTH_DEFAULT;
     picture_adjustments_set_defaults(&settings->picture);
     settings->active_profile_index = -1;
 }
@@ -478,6 +481,11 @@ const char* const command_line_usage =
     "  --matrix auto|601|709|2020   Color matrix override\n"
     "  --audio-delay <ms>           Audio delay, 0-500\n"
     "  --filter bilinear|fsr1       Upscale filter. FSR 1 applies only when the window enlarges the frame\n"
+    "  --deblock off|edge|dct-fast|dct-high\n"
+    "                               Remove JPEG blocking from MJPEG and OS-decoded modes\n"
+    "  --deblock-strength <x>       Deblock strength, 0.25-3 (default 1)\n"
+    "  --temporal-denoise <x>       Blend still areas with earlier frames, strength 0.01-1\n"
+    "  --sharpen <stops>            Sharpen (RCAS) without FSR 1 enlarging, 0 = sharpest, up to 2\n"
     "  --no-overlay                 Start with the overlay hidden\n"
     "  --undo-range-switch          Test: undo an automatic switch to full range 1 s after it happens\n"
     "  --run-seconds <s>            Run for <s> seconds after the mode opens, print a summary line, exit\n"
@@ -489,6 +497,26 @@ const char* const command_line_usage =
     "  --help                       Show this text\n"
     "Exit codes: 0 ok, 1 startup failure, 2 bad arguments or no matching device or mode,\n"
     "            3 mode delivered under 80% of its frame rate, 4 no frames or screenshot failed\n";
+
+static const char* const settings_deblock_tokens[RENDER_DEBLOCK_COUNT] = {"off", "edge", "dct-fast", "dct-high"};
+
+const char* settings_deblock_token(RenderDeblock deblock)
+{
+    return deblock >= RENDER_DEBLOCK_OFF && deblock < RENDER_DEBLOCK_COUNT ? settings_deblock_tokens[deblock] : "off";
+}
+
+bool settings_parse_deblock_token(const char* text, RenderDeblock* out_deblock)
+{
+    for (int deblock = 0; deblock < RENDER_DEBLOCK_COUNT; ++deblock)
+    {
+        if (SDL_strcasecmp(text, settings_deblock_tokens[deblock]) == 0)
+        {
+            *out_deblock = (RenderDeblock)deblock;
+            return true;
+        }
+    }
+    return false;
+}
 
 const char* settings_filter_token(RenderFilter filter)
 {
@@ -652,7 +680,8 @@ const char* settings_matrix_token(ColorMatrix matrix)
 static bool settings_option_takes_value(const char* argument)
 {
     static const char* const options_with_values[] = {
-        "--device", "--mode", "--range", "--matrix", "--audio-delay", "--filter", "--run-seconds",
+        "--device", "--mode", "--range", "--matrix", "--audio-delay", "--filter", "--deblock", "--deblock-strength",
+        "--temporal-denoise", "--sharpen", "--run-seconds",
         "--screenshot", "--screenshot-window", "--screenshot-after", "--dump-yuv", "--input-frame", "--replay", "--replay-end",
     };
     for (size_t option_index = 0; option_index < SDL_arraysize(options_with_values); ++option_index)
@@ -670,6 +699,7 @@ bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_
 {
     SDL_zerop(out_options);
     out_options->audio_delay_ms = -1;
+    out_options->sharpen_stops = -1.0f;
     out_options->screenshot_after_seconds = 3.0f;
     error_message[0] = '\0';
 
@@ -754,6 +784,24 @@ bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_
         {
             is_valid = settings_parse_filter_token(value, &out_options->filter);
             out_options->has_filter = is_valid;
+        }
+        else if (SDL_strcmp(argument, "--deblock") == 0)
+        {
+            is_valid = settings_parse_deblock_token(value, &out_options->deblock);
+            out_options->has_deblock = is_valid;
+        }
+        else if (SDL_strcmp(argument, "--deblock-strength") == 0)
+        {
+            is_valid = settings_parse_float(value, RENDER_DEBLOCK_STRENGTH_MIN, RENDER_DEBLOCK_STRENGTH_MAX,
+                                            &out_options->deblock_strength);
+        }
+        else if (SDL_strcmp(argument, "--temporal-denoise") == 0)
+        {
+            is_valid = settings_parse_float(value, 0.01f, 1.0f, &out_options->temporal_strength);
+        }
+        else if (SDL_strcmp(argument, "--sharpen") == 0)
+        {
+            is_valid = settings_parse_float(value, 0.0f, RENDER_FSR_SHARPNESS_MAX_STOPS, &out_options->sharpen_stops);
         }
         else if (SDL_strcmp(argument, "--run-seconds") == 0)
         {
@@ -1167,8 +1215,7 @@ void settings_store_apply_changes(SettingsStore* store, Settings* settings, cons
     if (settings->audio_input_follows_camera != previous->audio_input_follows_camera ||
         settings->overlay_visible != previous->overlay_visible || settings->fullscreen != previous->fullscreen ||
         settings->exclusive_fullscreen != previous->exclusive_fullscreen ||
-        settings->scaling.filter != previous->scaling.filter ||
-        settings->scaling.sharpness_stops != previous->scaling.sharpness_stops ||
+        !render_scaling_equals(&settings->scaling, &previous->scaling) ||
         SDL_strcmp(settings->screenshot_folder, previous->screenshot_folder) != 0)
     {
         settings_store_mark_dirty(store, now_ns);
@@ -1439,6 +1486,11 @@ static char* settings_store_to_json(const SettingsStore* store, const Settings* 
         cJSON_AddStringToObject(root, "screenshot_folder", settings->screenshot_folder) != NULL &&
         cJSON_AddStringToObject(root, "upscale_filter", settings_filter_token(settings->scaling.filter)) != NULL &&
         cJSON_AddNumberToObject(root, "fsr_sharpness_stops", (double)settings->scaling.sharpness_stops) != NULL &&
+        cJSON_AddBoolToObject(root, "sharpen", settings->scaling.sharpen) != NULL &&
+        cJSON_AddStringToObject(root, "deblock", settings_deblock_token(settings->scaling.deblock)) != NULL &&
+        cJSON_AddNumberToObject(root, "deblock_strength", (double)settings->scaling.deblock_strength) != NULL &&
+        cJSON_AddBoolToObject(root, "temporal_denoise", settings->scaling.temporal_denoise) != NULL &&
+        cJSON_AddNumberToObject(root, "temporal_strength", (double)settings->scaling.temporal_strength) != NULL &&
         cJSON_AddNumberToObject(root, "profile_use_counter", (double)store->use_counter) != NULL;
     cJSON* profiles = built ? cJSON_AddArrayToObject(root, "profiles") : NULL;
     if (profiles == NULL)
@@ -1695,6 +1747,26 @@ static bool settings_store_from_json(SettingsStore* store, Settings* settings, c
     if (settings_json_read_number(root, "fsr_sharpness_stops", 0.0, (double)RENDER_FSR_SHARPNESS_MAX_STOPS, &sharpness_stops))
     {
         settings->scaling.sharpness_stops = (float)sharpness_stops;
+    }
+    settings_json_read_bool(root, "sharpen", &settings->scaling.sharpen);
+    char deblock_token[16] = "";
+    settings_json_read_string(root, "deblock", deblock_token, sizeof(deblock_token));
+    if (deblock_token[0] != '\0' && !settings_parse_deblock_token(deblock_token, &settings->scaling.deblock))
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings field 'deblock' is '%s', not off, edge, dct-fast or dct-high, ignored",
+                    deblock_token);
+    }
+    double deblock_strength = 0.0;
+    if (settings_json_read_number(root, "deblock_strength", (double)RENDER_DEBLOCK_STRENGTH_MIN,
+                                  (double)RENDER_DEBLOCK_STRENGTH_MAX, &deblock_strength))
+    {
+        settings->scaling.deblock_strength = (float)deblock_strength;
+    }
+    settings_json_read_bool(root, "temporal_denoise", &settings->scaling.temporal_denoise);
+    double temporal_strength = 0.0;
+    if (settings_json_read_number(root, "temporal_strength", 0.0, 1.0, &temporal_strength))
+    {
+        settings->scaling.temporal_strength = (float)temporal_strength;
     }
     double counter = 0.0;
     if (settings_json_read_number(root, "profile_use_counter", 0.0, 9007199254740992.0, &counter))
@@ -2485,7 +2557,8 @@ static void overlay_draw_scaling_controls(Settings* settings)
         }
         igEndCombo();
     }
-    if (settings->scaling.filter == RENDER_FILTER_FSR1)
+    igCheckbox("Sharpen", &settings->scaling.sharpen);
+    if (settings->scaling.filter == RENDER_FILTER_FSR1 || settings->scaling.sharpen)
     {
         // Stops run the other way from what a slider suggests, so the slider shows strength instead.
         float strength = RENDER_FSR_SHARPNESS_MAX_STOPS - settings->scaling.sharpness_stops;
@@ -2493,8 +2566,38 @@ static void overlay_draw_scaling_controls(Settings* settings)
         {
             settings->scaling.sharpness_stops = RENDER_FSR_SHARPNESS_MAX_STOPS - strength;
         }
+    }
+    if (settings->scaling.filter == RENDER_FILTER_FSR1)
+    {
         igTextDisabled("AMD FSR 1 sharpens edges when the window is larger than the video. At or below the video's");
-        igTextDisabled("size it draws bilinear.");
+        igTextDisabled("size it draws bilinear, sharpened only when Sharpen is on.");
+    }
+
+    igSeparatorText("Cleanup");
+    if (igBeginCombo("Deblock", render_deblock_name(settings->scaling.deblock), 0))
+    {
+        for (int deblock_index = 0; deblock_index < RENDER_DEBLOCK_COUNT; ++deblock_index)
+        {
+            const RenderDeblock deblock = (RenderDeblock)deblock_index;
+            if (igSelectable_Bool(render_deblock_name(deblock), settings->scaling.deblock == deblock, 0, overlay_zero_size))
+            {
+                settings->scaling.deblock = deblock;
+            }
+        }
+        igEndCombo();
+    }
+    if (settings->scaling.deblock != RENDER_DEBLOCK_OFF)
+    {
+        igSliderFloat("Deblock strength", &settings->scaling.deblock_strength, RENDER_DEBLOCK_STRENGTH_MIN,
+                      RENDER_DEBLOCK_STRENGTH_MAX, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        igTextDisabled("Removes JPEG blocks from MJPEG modes and NV12 that Windows decodes from MJPEG.");
+    }
+    igCheckbox("Temporal denoise", &settings->scaling.temporal_denoise);
+    if (settings->scaling.temporal_denoise)
+    {
+        igSliderFloat("Temporal strength", &settings->scaling.temporal_strength, 0.01f, 1.0f, "%.2f",
+                      ImGuiSliderFlags_AlwaysClamp);
+        igTextDisabled("Blends still areas with earlier frames. Adds no latency, may smear fast motion.");
     }
 }
 

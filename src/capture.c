@@ -4,6 +4,17 @@
 
 #include <SDL3/SDL.h>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <avrt.h>
+#endif
+
 #if CAPTURE_VIEWER_HAS_FFMPEG
 #include <libavcodec/avcodec.h>
 #include <libavutil/frame.h>
@@ -365,6 +376,127 @@ CaptureSample capture_frame_sample(const CaptureFrame* frame, int x, int y)
     return sample;
 }
 
+// JPEG quantization tables
+
+// Zigzag position to natural (row-major) position: DQT segments store their steps in zigzag order.
+static const Uint8 capture_jpeg_zigzag_to_natural[CAPTURE_JPEG_BLOCK_COEFFICIENTS] = {
+    0,  1,  8,  16, 9,  2,  3,  10, 17, 24, 32, 25, 18, 11, 4,  5,  12, 19, 26, 33, 40, 48,
+    41, 34, 27, 20, 13, 6,  7,  14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23,
+    30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63};
+
+#define CAPTURE_JPEG_TABLE_SLOTS 4
+
+bool capture_parse_jpeg_quantization(const Uint8* data, size_t size, Uint16 out_luma[CAPTURE_JPEG_BLOCK_COEFFICIENTS],
+                                     Uint16 out_chroma[CAPTURE_JPEG_BLOCK_COEFFICIENTS])
+{
+    Uint16 tables[CAPTURE_JPEG_TABLE_SLOTS][CAPTURE_JPEG_BLOCK_COEFFICIENTS];
+    bool is_defined[CAPTURE_JPEG_TABLE_SLOTS] = {false, false, false, false};
+    int luma_slot = -1;
+    int chroma_slot = -1;
+
+    if (size < 4 || data[0] != 0xFF || data[1] != 0xD8)
+    {
+        return false;
+    }
+    size_t position = 2;
+    while (position + 4 <= size)
+    {
+        if (data[position] != 0xFF)
+        {
+            return false;
+        }
+        const Uint8 marker = data[position + 1];
+        if (marker == 0xFF)
+        {
+            ++position; // Fill byte before a marker.
+            continue;
+        }
+        if (marker == 0xD8 || (marker >= 0xD0 && marker <= 0xD7) || marker == 0x01)
+        {
+            position += 2; // Markers without a length.
+            continue;
+        }
+        if (marker == 0xDA || marker == 0xD9)
+        {
+            break; // Start of scan or end of image: every table and frame header comes before.
+        }
+        const size_t segment_length = ((size_t)data[position + 2] << 8) | data[position + 3];
+        const size_t segment_end = position + 2 + segment_length;
+        if (segment_length < 2 || segment_end > size)
+        {
+            return false;
+        }
+        size_t cursor = position + 4;
+        if (marker == 0xDB)
+        {
+            while (cursor < segment_end)
+            {
+                const int precision = data[cursor] >> 4; // 0 = 8-bit steps, 1 = 16-bit steps.
+                const int slot = data[cursor] & 0x0F;
+                const size_t table_bytes = precision == 0 ? 64u : 128u;
+                if (precision > 1 || slot >= CAPTURE_JPEG_TABLE_SLOTS || cursor + 1 + table_bytes > segment_end)
+                {
+                    return false;
+                }
+                for (int index = 0; index < CAPTURE_JPEG_BLOCK_COEFFICIENTS; ++index)
+                {
+                    const Uint8* step = data + cursor + 1 + (precision == 0 ? index : index * 2);
+                    tables[slot][capture_jpeg_zigzag_to_natural[index]] =
+                        precision == 0 ? (Uint16)step[0] : (Uint16)((step[0] << 8) | step[1]);
+                }
+                is_defined[slot] = true;
+                cursor += 1 + table_bytes;
+            }
+        }
+        else if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC)
+        {
+            // Frame header: precision, height, width, component count, then 3 bytes per component with
+            // its table slot last.
+            if (segment_length < 8)
+            {
+                return false;
+            }
+            const int component_count = data[position + 9];
+            if (component_count < 1 || segment_length < 8 + (size_t)component_count * 3)
+            {
+                return false;
+            }
+            luma_slot = data[position + 12] & 0x0F;
+            chroma_slot = component_count > 1 ? data[position + 15] & 0x0F : luma_slot;
+        }
+        position = segment_end;
+    }
+
+    if (luma_slot < 0 || luma_slot >= CAPTURE_JPEG_TABLE_SLOTS || chroma_slot >= CAPTURE_JPEG_TABLE_SLOTS ||
+        !is_defined[luma_slot] || !is_defined[chroma_slot])
+    {
+        return false;
+    }
+    SDL_memcpy(out_luma, tables[luma_slot], sizeof(tables[luma_slot]));
+    SDL_memcpy(out_chroma, tables[chroma_slot], sizeof(tables[chroma_slot]));
+    return true;
+}
+
+void capture_default_jpeg_quantization(Uint16 out_luma[CAPTURE_JPEG_BLOCK_COEFFICIENTS],
+                                       Uint16 out_chroma[CAPTURE_JPEG_BLOCK_COEFFICIENTS])
+{
+    // ITU-T T.81 Annex K example tables, natural order.
+    static const Uint8 example_luma[CAPTURE_JPEG_BLOCK_COEFFICIENTS] = {
+        16, 11, 10, 16, 24,  40,  51,  61,  12, 12, 14, 19, 26,  58,  60,  55,  14, 13, 16, 24, 40, 57,
+        69, 56, 14, 17, 22,  29,  51,  87,  80, 62, 18, 22, 37,  56,  68,  109, 103, 77, 24, 35, 55, 64,
+        81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99};
+    static const Uint8 example_chroma[CAPTURE_JPEG_BLOCK_COEFFICIENTS] = {
+        17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99,
+        99, 99, 47, 66, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99};
+    // IJG quality scaling: quality 75 is 50 percent of the example steps, rounded, at least 1.
+    for (int index = 0; index < CAPTURE_JPEG_BLOCK_COEFFICIENTS; ++index)
+    {
+        out_luma[index] = (Uint16)SDL_max((example_luma[index] * 50 + 50) / 100, 1);
+        out_chroma[index] = (Uint16)SDL_max((example_chroma[index] * 50 + 50) / 100, 1);
+    }
+}
+
 // A 64x36 grid is 2304 reads per frame for 5 s, negligible next to the frame's upload. Dense enough that
 // a small share of extreme pixels, such as a HUD's black outlines, still lands on several samples.
 // Ceiling: only the first 5 s after a mode opens are sampled, so a source that shows no deep black or
@@ -633,6 +765,12 @@ static bool mjpeg_decoder_decode(MjpegDecoder* decoder, const Uint8* data, size_
     }
     frame->reported_range = mjpeg_color_range(decoded->color_range, (enum AVPixelFormat)decoded->format);
     frame->reported_matrix = mjpeg_color_matrix(decoded->colorspace);
+    frame->compression = CAPTURE_COMPRESSION_JPEG;
+    if (!capture_parse_jpeg_quantization(data, size, frame->luma_quantization, frame->chroma_quantization))
+    {
+        frame->compression = CAPTURE_COMPRESSION_JPEG_ASSUMED;
+        capture_default_jpeg_quantization(frame->luma_quantization, frame->chroma_quantization);
+    }
     av_frame_unref(decoder->decoded_frame);
     return true;
 }
@@ -1352,6 +1490,7 @@ static bool capture_open_device(CaptureContext* context, const CaptureRequest* r
         }
         context->is_replay_open = true;
         context->active_spec = request->spec;
+        context->active_is_likely_decoded = false;
         capture_replay_rewind(context, SDL_GetTicksNS());
         return true;
     }
@@ -1364,6 +1503,7 @@ static bool capture_open_device(CaptureContext* context, const CaptureRequest* r
         goto failed;
     }
     context->active_spec = request->spec;
+    context->active_is_likely_decoded = request->is_likely_decoded;
     LOG_INFO(LOG_CHANNEL_CAPTURE, "Camera opened with driver %s", SDL_GetCurrentCameraDriver());
     return true;
 
@@ -1387,6 +1527,12 @@ static bool capture_fill_slot(CaptureContext* context, const Uint8* pixels, int 
         }
         capture_convert_nv12(frame, pixels, pitch_or_size, width, height);
         capture_color_from_colorspace(colorspace, frame);
+        frame->compression = CAPTURE_COMPRESSION_NONE;
+        if (context->active_is_likely_decoded)
+        {
+            frame->compression = CAPTURE_COMPRESSION_JPEG_ASSUMED;
+            capture_default_jpeg_quantization(frame->luma_quantization, frame->chroma_quantization);
+        }
         return true;
     case SDL_PIXELFORMAT_YUY2:
     case SDL_PIXELFORMAT_UYVY:
@@ -1396,6 +1542,7 @@ static bool capture_fill_slot(CaptureContext* context, const Uint8* pixels, int 
         }
         capture_convert_packed_422(frame, pixels, pitch_or_size, width, height, format == SDL_PIXELFORMAT_YUY2);
         capture_color_from_colorspace(colorspace, frame);
+        frame->compression = CAPTURE_COMPRESSION_NONE;
         return true;
     case SDL_PIXELFORMAT_MJPG:
         if (!capture_mjpeg_packet_has_scan(pixels, (size_t)pitch_or_size))
@@ -1541,6 +1688,7 @@ static bool capture_replay_fill_frame(CaptureContext* context, int frame_index, 
         SDL_memcpy(frame->chroma_plane, planes->chroma_plane, (size_t)planes->chroma_width * (size_t)planes->chroma_height * 2);
         frame->reported_range = COLOR_RANGE_UNKNOWN;
         frame->reported_matrix = COLOR_MATRIX_UNKNOWN;
+        frame->compression = CAPTURE_COMPRESSION_NONE;
         return true;
     }
 
@@ -1685,10 +1833,71 @@ static bool capture_poll_replay_frame(CaptureContext* context)
     return true;
 }
 
+// Unfocused full rate (Windows)
+
+// Windows can slow an unfocused or occluded process (EcoQoS) and ignore its timer resolution while it is
+// hidden. In windowed play the user alt-tabs often, so the whole process opts out: capture, present and
+// audio all have to keep the device rate. Linux has no equivalent switch.
+static void capture_opt_out_of_power_throttling(void)
+{
+#ifdef _WIN32
+    PROCESS_POWER_THROTTLING_STATE throttling_state;
+    SDL_zero(throttling_state);
+    throttling_state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    throttling_state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+#ifdef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+    throttling_state.ControlMask |= PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+#endif
+    // A set control bit with a clear state bit turns that kind of throttling off.
+    throttling_state.StateMask = 0;
+    if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttling_state, sizeof(throttling_state)))
+    {
+        // Windows 10 before 21H2 rejects the timer resolution bit, so retry with execution speed alone.
+        const DWORD first_error = GetLastError();
+        throttling_state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttling_state, sizeof(throttling_state)))
+        {
+            LOG_WARNING(LOG_CHANNEL_DEVICE, "Power throttling opt-out failed (error %lu, then %lu), an unfocused window may drop frames",
+                        (unsigned long)first_error, (unsigned long)GetLastError());
+            return;
+        }
+        LOG_INFO(LOG_CHANNEL_DEVICE, "Opted out of Windows power throttling (execution speed only, error %lu for timer resolution)",
+                 (unsigned long)first_error);
+        return;
+    }
+    LOG_INFO(LOG_CHANNEL_DEVICE, "Opted out of Windows power throttling (execution speed and timer resolution)");
+#endif
+}
+
+#ifdef _WIN32
+// MMCSS raises the capture thread into the multimedia scheduling class, so a busy foreground game does not
+// starve it. SDL_SetCurrentThreadPriority only calls SetThreadPriority on Windows and does not register
+// MMCSS, so this is not done twice. SDL already registers its WASAPI audio thread as "Pro Audio".
+// Ceiling: SDL's own camera thread, which reads Media Foundation samples, stays at HIGH priority without
+// MMCSS because only the thread itself can register. Upgrade: a Media Foundation backend whose reader
+// callback thread registers.
+static HANDLE capture_register_thread_with_mmcss(void)
+{
+    DWORD task_index = 0;
+    HANDLE mmcss_handle = AvSetMmThreadCharacteristicsW(L"Capture", &task_index);
+    if (mmcss_handle == NULL)
+    {
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "MMCSS registration of the capture thread failed (error %lu), it runs at normal priority",
+                    (unsigned long)GetLastError());
+        return NULL;
+    }
+    LOG_INFO(LOG_CHANNEL_DEVICE, "Capture thread registered with MMCSS task \"Capture\" (task index %lu)", (unsigned long)task_index);
+    return mmcss_handle;
+}
+#endif
+
 static int SDLCALL capture_thread_main(void* user_data)
 {
     CaptureContext* context = (CaptureContext*)user_data;
     LOG_INFO(LOG_CHANNEL_CAPTURE, "Capture thread started");
+#ifdef _WIN32
+    HANDLE mmcss_handle = capture_register_thread_with_mmcss();
+#endif
     for (;;)
     {
         const int command = atomic_load(&context->command);
@@ -1740,6 +1949,12 @@ static int SDLCALL capture_thread_main(void* user_data)
         }
     }
     capture_close_device(context);
+#ifdef _WIN32
+    if (mmcss_handle != NULL && !AvRevertMmThreadCharacteristics(mmcss_handle))
+    {
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "MMCSS revert failed (error %lu)", (unsigned long)GetLastError());
+    }
+#endif
     LOG_INFO(LOG_CHANNEL_CAPTURE, "Capture thread stopped");
     return 0;
 }
@@ -1753,6 +1968,7 @@ bool capture_start(CaptureContext* context, Uint32 wake_event_type, const Captur
     context->replay_source = replay_source;
     capture_frame_pool_init(&context->pool);
     atomic_store(&context->command, CAPTURE_COMMAND_NONE);
+    capture_opt_out_of_power_throttling();
     context->thread = SDL_CreateThread(capture_thread_main, "capture", context);
     if (context->thread == NULL)
     {
@@ -1774,7 +1990,8 @@ void capture_stop(CaptureContext* context)
     capture_frame_pool_free(&context->pool);
 }
 
-bool capture_request_open(CaptureContext* context, SDL_CameraID camera_id, const SDL_CameraSpec* spec)
+bool capture_request_open(CaptureContext* context, SDL_CameraID camera_id, const SDL_CameraSpec* spec,
+                          bool is_likely_decoded)
 {
     if (atomic_load(&context->command) != CAPTURE_COMMAND_NONE)
     {
@@ -1782,6 +1999,7 @@ bool capture_request_open(CaptureContext* context, SDL_CameraID camera_id, const
     }
     context->pending_request.camera_id = camera_id;
     context->pending_request.spec = *spec;
+    context->pending_request.is_likely_decoded = is_likely_decoded;
     atomic_store(&context->command, CAPTURE_COMMAND_OPEN);
     return true;
 }

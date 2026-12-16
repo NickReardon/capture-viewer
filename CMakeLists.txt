@@ -104,6 +104,8 @@ add_library(capture_viewer_core STATIC
     src/capture.h
     src/log.h
     src/present_shaders.h
+    src/present_shaders_dxil.h
+    src/present_shaders_spirv.h
     src/render.c
     src/render.h
 )
@@ -113,6 +115,10 @@ target_link_libraries(capture_viewer_core
     PUBLIC SDL3::SDL3
     PRIVATE capture_viewer_options capture_viewer_ffmpeg
 )
+if(WIN32)
+    # AvSetMmThreadCharacteristicsW for MMCSS in capture.c. Part of Windows, not a third-party dependency.
+    target_link_libraries(capture_viewer_core PRIVATE avrt)
+endif()
 
 add_executable(capture_viewer
     src/diagnostics.c
@@ -198,4 +204,43 @@ if(BUILD_TESTING)
         ENVIRONMENT "${replay_run_environment}"
         SKIP_REGULAR_EXPRESSION "No GPU device on this machine"
     )
+    # Cleanup filters (issue #56). On the NV12 replay, an uncompressed source, deblock stays off while
+    # temporal denoise and sharpen run, in every build. On the MJPEG replay, whose frames carry JPEG
+    # tables, the DCT deblock with temporal denoise and sharpen in a window screenshot, and edge deblock
+    # with temporal denoise at full frame rate; those need FFmpeg. All check the Render channel's line.
+    add_test(NAME capture_viewer_replay_run_cleanup_uncompressed
+        COMMAND ${CMAKE_COMMAND} -DAPP=$<TARGET_FILE:capture_viewer>
+            -DREPLAY_FILE=${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replay_nv12_64x36_30fps_tone.avi
+            -DFRAME_RATE=30 -DSECONDS=${replay_run_seconds}
+            "-DEXTRA_ARGUMENTS=--deblock;dct-high;--temporal-denoise;0.5;--sharpen;0.3"
+            "-DEXPECT_LOG=Cleanup: deblock off \\(uncompressed source, not needed\\), temporal denoise on"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_replay.cmake)
+    set_tests_properties(capture_viewer_replay_run_cleanup_uncompressed PROPERTIES
+        ENVIRONMENT "${replay_run_environment}"
+        SKIP_REGULAR_EXPRESSION "No GPU device on this machine"
+    )
+    if(CAPTURE_VIEWER_HAS_FFMPEG)
+        add_test(NAME capture_viewer_window_screenshot_cleanup
+            COMMAND ${CMAKE_COMMAND} -DAPP=$<TARGET_FILE:capture_viewer>
+                -DREPLAY_FILE=${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replay_mjpeg_64x36_60fps.avi
+                -DSECONDS=2 -DWINDOW_SCREENSHOT=${CMAKE_CURRENT_BINARY_DIR}/window_screenshot_cleanup.png
+                "-DEXTRA_ARGUMENTS=--deblock;dct-high;--temporal-denoise;0.5;--sharpen;0.3"
+                "-DEXPECT_LOG=Cleanup: deblock DCT high quality \\(the frame's JPEG tables\\), temporal denoise on"
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_replay.cmake)
+        set_tests_properties(capture_viewer_window_screenshot_cleanup PROPERTIES
+            ENVIRONMENT "${replay_run_environment}"
+            SKIP_REGULAR_EXPRESSION "No GPU device on this machine"
+        )
+        add_test(NAME capture_viewer_replay_run_cleanup
+            COMMAND ${CMAKE_COMMAND} -DAPP=$<TARGET_FILE:capture_viewer>
+                -DREPLAY_FILE=${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replay_mjpeg_64x36_60fps.avi
+                -DFRAME_RATE=60 -DSECONDS=${replay_run_seconds} -DAUDIO=off
+                "-DEXTRA_ARGUMENTS=--deblock;edge;--temporal-denoise;0.5"
+                "-DEXPECT_LOG=Cleanup: deblock Edge \\(the frame's JPEG tables\\), temporal denoise on"
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_replay.cmake)
+        set_tests_properties(capture_viewer_replay_run_cleanup PROPERTIES
+            ENVIRONMENT "${replay_run_environment}"
+            SKIP_REGULAR_EXPRESSION "No GPU device on this machine"
+        )
+    endif()
 endif()
