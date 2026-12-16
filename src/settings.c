@@ -25,8 +25,16 @@ void settings_set_defaults(Settings* settings)
     settings->scaling.deblock = RENDER_DEBLOCK_OFF;
     settings->scaling.deblock_strength = RENDER_DEBLOCK_STRENGTH_DEFAULT;
     settings->scaling.temporal_strength = RENDER_TEMPORAL_STRENGTH_DEFAULT;
+    settings->ui_scale = 1.0f;
     picture_adjustments_set_defaults(&settings->picture);
     settings->active_profile_index = -1;
+}
+
+float settings_effective_ui_scale(float display_scale, float pixel_density, float user_scale)
+{
+    const float content_scale = display_scale > 0.0f && pixel_density > 0.0f ? display_scale / pixel_density : 1.0f;
+    const float user = user_scale >= UI_SCALE_MIN && user_scale <= UI_SCALE_MAX ? user_scale : 1.0f;
+    return SDL_clamp(content_scale * user, UI_SCALE_MIN, 4.0f * UI_SCALE_MAX);
 }
 
 bool settings_default_screenshot_folder(char* out_folder, size_t out_folder_size)
@@ -1214,7 +1222,7 @@ void settings_store_apply_changes(SettingsStore* store, Settings* settings, cons
     }
     if (settings->audio_input_follows_camera != previous->audio_input_follows_camera ||
         settings->overlay_visible != previous->overlay_visible || settings->fullscreen != previous->fullscreen ||
-        settings->exclusive_fullscreen != previous->exclusive_fullscreen ||
+        settings->exclusive_fullscreen != previous->exclusive_fullscreen || settings->ui_scale != previous->ui_scale ||
         !render_scaling_equals(&settings->scaling, &previous->scaling) ||
         SDL_strcmp(settings->screenshot_folder, previous->screenshot_folder) != 0)
     {
@@ -1483,6 +1491,7 @@ static char* settings_store_to_json(const SettingsStore* store, const Settings* 
         cJSON_AddBoolToObject(root, "overlay_visible", settings->overlay_visible) != NULL &&
         cJSON_AddBoolToObject(root, "fullscreen", settings->fullscreen) != NULL &&
         cJSON_AddBoolToObject(root, "exclusive_fullscreen", settings->exclusive_fullscreen) != NULL &&
+        cJSON_AddNumberToObject(root, "ui_scale", (double)settings->ui_scale) != NULL &&
         cJSON_AddStringToObject(root, "screenshot_folder", settings->screenshot_folder) != NULL &&
         cJSON_AddStringToObject(root, "upscale_filter", settings_filter_token(settings->scaling.filter)) != NULL &&
         cJSON_AddNumberToObject(root, "fsr_sharpness_stops", (double)settings->scaling.sharpness_stops) != NULL &&
@@ -1735,6 +1744,11 @@ static bool settings_store_from_json(SettingsStore* store, Settings* settings, c
     settings_json_read_bool(root, "overlay_visible", &settings->overlay_visible);
     settings_json_read_bool(root, "fullscreen", &settings->fullscreen);
     settings_json_read_bool(root, "exclusive_fullscreen", &settings->exclusive_fullscreen);
+    double ui_scale = 0.0;
+    if (settings_json_read_number(root, "ui_scale", (double)UI_SCALE_MIN, (double)UI_SCALE_MAX, &ui_scale))
+    {
+        settings->ui_scale = (float)ui_scale;
+    }
     settings_json_read_string(root, "screenshot_folder", settings->screenshot_folder, sizeof(settings->screenshot_folder));
     char filter_token[16] = "";
     settings_json_read_string(root, "upscale_filter", filter_token, sizeof(filter_token));
@@ -2061,6 +2075,15 @@ void device_quirks_find_color(const DeviceQuirks* quirks, const char* device_nam
 // Overlay
 
 static const ImVec2_c overlay_zero_size = {0.0f, 0.0f};
+
+// Gap between corner windows and the window edge, in unscaled pixels.
+#define OVERLAY_EDGE_MARGIN 12.0f
+
+// The UI scale main.c applied, for sizes the style does not cover.
+static float overlay_scale(void)
+{
+    return igGetStyle()->FontScaleDpi;
+}
 
 static const char* overlay_range_name(ColorRange range)
 {
@@ -2637,13 +2660,33 @@ static void overlay_draw_window_controls(Settings* settings)
     {
         igTextDisabled("Exclusive minimizes when another app takes focus.");
     }
+
+    // Presets, not a slider: the UI rescales on change, which would move a slider under the mouse.
+    static const float ui_scale_presets[] = {0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f};
+    char preview[16];
+    SDL_snprintf(preview, sizeof(preview), "%d%%", (int)SDL_lroundf(settings->ui_scale * 100.0f));
+    if (igBeginCombo("UI scale", preview, 0))
+    {
+        for (int preset_index = 0; preset_index < (int)SDL_arraysize(ui_scale_presets); ++preset_index)
+        {
+            char label[16];
+            SDL_snprintf(label, sizeof(label), "%d%%", (int)SDL_lroundf(ui_scale_presets[preset_index] * 100.0f));
+            if (igSelectable_Bool(label, settings->ui_scale == ui_scale_presets[preset_index], 0, overlay_zero_size))
+            {
+                settings->ui_scale = ui_scale_presets[preset_index];
+            }
+        }
+        igEndCombo();
+    }
+    igTextDisabled("On top of the display's scaling setting.");
 }
 
 void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom, float top_offset)
 {
     // Right side, so a notice never covers the settings overlay or the range hint at the top left.
     const ImGuiIO* io = igGetIO_Nil();
-    const ImVec2_c position = {io->DisplaySize.x - 12.0f, at_bottom ? io->DisplaySize.y - 12.0f : 12.0f + top_offset};
+    const float margin = OVERLAY_EDGE_MARGIN * overlay_scale();
+    const ImVec2_c position = {io->DisplaySize.x - margin, at_bottom ? io->DisplaySize.y - margin : margin + top_offset};
     const ImVec2_c pivot = {1.0f, at_bottom ? 1.0f : 0.0f};
     igSetNextWindowPos(position, ImGuiCond_Always, pivot);
     igSetNextWindowBgAlpha(0.75f);
@@ -2673,7 +2716,8 @@ HoverControlsResult settings_draw_hover_controls(Settings* settings)
 {
     HoverControlsResult result = {HOVER_CONTROLS_ACTION_NONE, false, 0.0f};
     const ImGuiIO* io = igGetIO_Nil();
-    const ImVec2_c position = {io->DisplaySize.x - 12.0f, 12.0f};
+    const float margin = OVERLAY_EDGE_MARGIN * overlay_scale();
+    const ImVec2_c position = {io->DisplaySize.x - margin, margin};
     const ImVec2_c pivot = {1.0f, 0.0f};
     igSetNextWindowPos(position, ImGuiCond_Always, pivot);
     igSetNextWindowBgAlpha(0.75f);
@@ -2709,7 +2753,7 @@ HoverControlsResult settings_draw_hover_controls(Settings* settings)
         }
         result.is_hovered = igIsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows);
         const ImVec2_c size = igGetWindowSize();
-        result.height = size.y + 6.0f;
+        result.height = size.y + 6.0f * overlay_scale();
     }
     igEnd();
     return result;
@@ -2718,12 +2762,13 @@ HoverControlsResult settings_draw_hover_controls(Settings* settings)
 void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
                            const OverlayStatus* status)
 {
-    const ImVec2_c position = {12.0f, 12.0f};
+    const float margin = OVERLAY_EDGE_MARGIN * overlay_scale();
+    const ImVec2_c position = {margin, margin};
     igSetNextWindowPos(position, ImGuiCond_FirstUseEver, overlay_zero_size);
     igSetNextWindowBgAlpha(0.88f);
     if (igBegin("Capture Viewer", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse))
     {
-        igPushItemWidth(360.0f);
+        igPushItemWidth(360.0f * overlay_scale());
         igSeparatorText("Video");
         overlay_draw_video_controls(settings, catalog, store, status->slow_mode_count);
         igSeparatorText("Audio");
@@ -2756,7 +2801,8 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
 
 void settings_draw_range_hint(void)
 {
-    const ImVec2_c position = {12.0f, 12.0f};
+    const float margin = OVERLAY_EDGE_MARGIN * overlay_scale();
+    const ImVec2_c position = {margin, margin};
     igSetNextWindowPos(position, ImGuiCond_Always, overlay_zero_size);
     igSetNextWindowBgAlpha(0.75f);
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |

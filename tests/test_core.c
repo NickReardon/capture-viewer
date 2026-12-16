@@ -823,6 +823,23 @@ static void test_command_line(void)
     EXPECT_TRUE(settings_match_mode_request(&camera, &request) == -1);
 }
 
+static void test_ui_scale(void)
+{
+    // Windows or X11 at 200%: density 1, the display scale carries the setting.
+    EXPECT_NEAR(settings_effective_ui_scale(2.0f, 1.0f, 1.0f), 2.0, 1e-6);
+    // Retina or Wayland at 2x: the framebuffer scale covers it, no second scale.
+    EXPECT_NEAR(settings_effective_ui_scale(2.0f, 2.0f, 1.0f), 1.0, 1e-6);
+    // Wayland at 150% with a 2x buffer: 0.75 of the density left for the UI. Never below the floor.
+    EXPECT_NEAR(settings_effective_ui_scale(1.5f, 2.0f, 1.0f), 0.75, 1e-6);
+    EXPECT_NEAR(settings_effective_ui_scale(0.5f, 2.0f, 1.0f), UI_SCALE_MIN, 1e-6);
+    // The user's multiplier stacks on the OS scale.
+    EXPECT_NEAR(settings_effective_ui_scale(1.5f, 1.0f, 1.25f), 1.875, 1e-6);
+    // SDL returns 0 on failure, and a bad multiplier falls back to 1.
+    EXPECT_NEAR(settings_effective_ui_scale(0.0f, 0.0f, 1.0f), 1.0, 1e-6);
+    EXPECT_NEAR(settings_effective_ui_scale(2.0f, 1.0f, 0.0f), 2.0, 1e-6);
+    EXPECT_NEAR(settings_effective_ui_scale(2.0f, 1.0f, 50.0f), 2.0, 1e-6);
+}
+
 static void test_screenshot_file_path(void)
 {
     SDL_DateTime time;
@@ -906,6 +923,7 @@ static void test_settings_round_trip(void)
     settings.overlay_visible = false;
     settings.fullscreen = true;
     settings.exclusive_fullscreen = true;
+    settings.ui_scale = 1.5f;
     SDL_strlcpy(settings.screenshot_folder, "D:/Shots", sizeof(settings.screenshot_folder));
     settings.scaling.filter = RENDER_FILTER_FSR1;
     settings.scaling.sharpness_stops = 0.75f;
@@ -961,6 +979,7 @@ static void test_settings_round_trip(void)
     EXPECT_TRUE(SDL_strcmp(loaded_store.audio_output_name, "Speakers") == 0);
     EXPECT_TRUE(!loaded.audio_input_follows_camera && !loaded.overlay_visible);
     EXPECT_TRUE(loaded.fullscreen && loaded.exclusive_fullscreen);
+    EXPECT_NEAR(loaded.ui_scale, 1.5, 1e-6);
     EXPECT_TRUE(SDL_strcmp(loaded.screenshot_folder, "D:/Shots") == 0);
     EXPECT_TRUE(loaded.scaling.filter == RENDER_FILTER_FSR1);
     EXPECT_NEAR(loaded.scaling.sharpness_stops, 0.75, 1e-6);
@@ -1703,6 +1722,7 @@ int main(int argc, char* argv[])
     test_audio_queue_policy();
     test_mode_picker();
     test_command_line();
+    test_ui_scale();
     test_screenshot_file_path();
     test_device_name_matching();
     test_settings_round_trip();
