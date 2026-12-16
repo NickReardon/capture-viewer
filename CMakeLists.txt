@@ -113,6 +113,10 @@ target_link_libraries(capture_viewer_core
     PUBLIC SDL3::SDL3
     PRIVATE capture_viewer_options capture_viewer_ffmpeg
 )
+if(WIN32)
+    # AvSetMmThreadCharacteristicsW for MMCSS in capture.c. Part of Windows, not a third-party dependency.
+    target_link_libraries(capture_viewer_core PRIVATE avrt)
+endif()
 
 add_executable(capture_viewer
     src/diagnostics.c
