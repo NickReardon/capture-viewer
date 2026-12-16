@@ -4,6 +4,17 @@
 
 #include <SDL3/SDL.h>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <avrt.h>
+#endif
+
 #if CAPTURE_VIEWER_HAS_FFMPEG
 #include <libavcodec/avcodec.h>
 #include <libavutil/frame.h>
@@ -1822,10 +1833,71 @@ static bool capture_poll_replay_frame(CaptureContext* context)
     return true;
 }
 
+// Unfocused full rate (Windows)
+
+// Windows can slow an unfocused or occluded process (EcoQoS) and ignore its timer resolution while it is
+// hidden. In windowed play the user alt-tabs often, so the whole process opts out: capture, present and
+// audio all have to keep the device rate. Linux has no equivalent switch.
+static void capture_opt_out_of_power_throttling(void)
+{
+#ifdef _WIN32
+    PROCESS_POWER_THROTTLING_STATE throttling_state;
+    SDL_zero(throttling_state);
+    throttling_state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    throttling_state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+#ifdef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+    throttling_state.ControlMask |= PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+#endif
+    // A set control bit with a clear state bit turns that kind of throttling off.
+    throttling_state.StateMask = 0;
+    if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttling_state, sizeof(throttling_state)))
+    {
+        // Windows 10 before 21H2 rejects the timer resolution bit, so retry with execution speed alone.
+        const DWORD first_error = GetLastError();
+        throttling_state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttling_state, sizeof(throttling_state)))
+        {
+            LOG_WARNING(LOG_CHANNEL_DEVICE, "Power throttling opt-out failed (error %lu, then %lu), an unfocused window may drop frames",
+                        (unsigned long)first_error, (unsigned long)GetLastError());
+            return;
+        }
+        LOG_INFO(LOG_CHANNEL_DEVICE, "Opted out of Windows power throttling (execution speed only, error %lu for timer resolution)",
+                 (unsigned long)first_error);
+        return;
+    }
+    LOG_INFO(LOG_CHANNEL_DEVICE, "Opted out of Windows power throttling (execution speed and timer resolution)");
+#endif
+}
+
+#ifdef _WIN32
+// MMCSS raises the capture thread into the multimedia scheduling class, so a busy foreground game does not
+// starve it. SDL_SetCurrentThreadPriority only calls SetThreadPriority on Windows and does not register
+// MMCSS, so this is not done twice. SDL already registers its WASAPI audio thread as "Pro Audio".
+// Ceiling: SDL's own camera thread, which reads Media Foundation samples, stays at HIGH priority without
+// MMCSS because only the thread itself can register. Upgrade: a Media Foundation backend whose reader
+// callback thread registers.
+static HANDLE capture_register_thread_with_mmcss(void)
+{
+    DWORD task_index = 0;
+    HANDLE mmcss_handle = AvSetMmThreadCharacteristicsW(L"Capture", &task_index);
+    if (mmcss_handle == NULL)
+    {
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "MMCSS registration of the capture thread failed (error %lu), it runs at normal priority",
+                    (unsigned long)GetLastError());
+        return NULL;
+    }
+    LOG_INFO(LOG_CHANNEL_DEVICE, "Capture thread registered with MMCSS task \"Capture\" (task index %lu)", (unsigned long)task_index);
+    return mmcss_handle;
+}
+#endif
+
 static int SDLCALL capture_thread_main(void* user_data)
 {
     CaptureContext* context = (CaptureContext*)user_data;
     LOG_INFO(LOG_CHANNEL_CAPTURE, "Capture thread started");
+#ifdef _WIN32
+    HANDLE mmcss_handle = capture_register_thread_with_mmcss();
+#endif
     for (;;)
     {
         const int command = atomic_load(&context->command);
@@ -1877,6 +1949,12 @@ static int SDLCALL capture_thread_main(void* user_data)
         }
     }
     capture_close_device(context);
+#ifdef _WIN32
+    if (mmcss_handle != NULL && !AvRevertMmThreadCharacteristics(mmcss_handle))
+    {
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "MMCSS revert failed (error %lu)", (unsigned long)GetLastError());
+    }
+#endif
     LOG_INFO(LOG_CHANNEL_CAPTURE, "Capture thread stopped");
     return 0;
 }
@@ -1890,6 +1968,7 @@ bool capture_start(CaptureContext* context, Uint32 wake_event_type, const Captur
     context->replay_source = replay_source;
     capture_frame_pool_init(&context->pool);
     atomic_store(&context->command, CAPTURE_COMMAND_NONE);
+    capture_opt_out_of_power_throttling();
     context->thread = SDL_CreateThread(capture_thread_main, "capture", context);
     if (context->thread == NULL)
     {
