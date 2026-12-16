@@ -29,7 +29,18 @@ Humans and coding agents follow [AGENTS.md](AGENTS.md).
 
 Needs CMake 3.25 or later, Ninja and [vcpkg](https://github.com/microsoft/vcpkg) with `VCPKG_ROOT` set. vcpkg builds SDL3, FFmpeg and cJSON from `vcpkg.json` on the first configure, which takes a while. Dear ImGui and cimgui are fetched by CMake.
 
-**Windows** (from a Developer PowerShell or "x64 Native Tools" prompt for Visual Studio 2022):
+**Windows, one step:** run `build.cmd` (double-click works) or `.\build.ps1` from any PowerShell. It enters the x64 developer environment of the newest Visual Studio (2022 or later), sets `VCPKG_ROOT` after it (the developer environment points it at the Visual Studio bundled vcpkg), then configures and builds `windows-debug`.
+
+```
+.\build.ps1                                      # Debug build
+.\build.ps1 -Run                                 # build, then launch
+.\build.ps1 -Config Release -Run --no-overlay    # Release; unknown arguments go to the app
+.\build.ps1 -VcpkgRoot D:\tools\vcpkg            # vcpkg somewhere the script does not look
+```
+
+vcpkg is found from `-VcpkgRoot`, then `CAPTURE_VIEWER_VCPKG_ROOT`, then `VCPKG_ROOT` as set before the script ran, then a `vcpkg.exe` on `PATH`, then `D:\vcpkg`, `C:\vcpkg`, `C:\src\vcpkg` and `%USERPROFILE%\vcpkg`.
+
+**Windows, by hand** (from a Developer PowerShell or "x64 Native Tools" prompt for Visual Studio 2022, with `VCPKG_ROOT` set after the prompt opens):
 
 ```
 cmake --preset windows-release
