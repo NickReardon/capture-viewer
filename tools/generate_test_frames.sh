@@ -20,3 +20,8 @@ ffmpeg_quiet=(ffmpeg -hide_banner -loglevel error -y)
     -pix_fmt yuyv422 -c:v rawvideo "$data_dir/replay_yuy2_64x36_30fps.avi"
 "${ffmpeg_quiet[@]}" -f lavfi -i "testsrc2=s=64x36:r=60" -t 0.5 \
     -pix_fmt yuvj422p -c:v mjpeg -q:v 3 "$data_dir/replay_mjpeg_64x36_60fps.avi"
+
+# A tenth of a second, for the unplug and replug test: with --replay-end lost each end of the file is a lost
+# device, so 50 cycles take seconds, not minutes.
+"${ffmpeg_quiet[@]}" -f lavfi -i "testsrc2=s=64x36:r=60" -t 0.1 \
+    -pix_fmt yuvj422p -c:v mjpeg -q:v 3 "$data_dir/replay_mjpeg_64x36_60fps_short.avi"

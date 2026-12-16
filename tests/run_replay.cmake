@@ -2,11 +2,15 @@
 # Usage: cmake -DAPP=<capture_viewer> -DREPLAY_FILE=<file.avi> -DFRAME_RATE=<fps> -DSECONDS=<s> -P run_replay.cmake
 # With -DWINDOW_SCREENSHOT=<file.png> it instead runs with the overlay shown, saves a full-window
 # screenshot SECONDS after the mode opens, and checks that the file was written at window size.
+# With -DRECOVERIES=<n> it instead plays the file with --replay-end lost, so each end of the file acts as an
+# unplugged device, and checks that the app reopened it <n> times (issue #9). SECONDS is unused then.
 # Prints the app's output, so CTest's SKIP_REGULAR_EXPRESSION can mark a machine without a GPU as skipped.
 
 if(DEFINED WINDOW_SCREENSHOT)
     file(REMOVE "${WINDOW_SCREENSHOT}")
     set(app_arguments --screenshot-window "${WINDOW_SCREENSHOT}" --screenshot-after ${SECONDS})
+elseif(DEFINED RECOVERIES)
+    set(app_arguments --replay-end lost --run-recoveries ${RECOVERIES} --no-overlay)
 else()
     set(app_arguments --run-seconds ${SECONDS} --no-overlay)
 endif()
@@ -16,7 +20,7 @@ execute_process(
     OUTPUT_VARIABLE app_output
     ERROR_VARIABLE app_output
     RESULT_VARIABLE app_result
-    TIMEOUT 60
+    TIMEOUT 120
 )
 message("${app_output}")
 
@@ -40,13 +44,28 @@ if(DEFINED WINDOW_SCREENSHOT)
     message("Window screenshot run passed: ${width}x${height} ${WINDOW_SCREENSHOT}")
     return()
 endif()
-if(NOT app_output MATCHES "summary [^\n]* frames=([0-9]+) [^\n]* skipped=([0-9]+) [^\n]* audio=([a-z]+) exit=([0-9]+)")
+if(NOT app_output MATCHES "summary [^\n]* frames=([0-9]+) [^\n]* skipped=([0-9]+) [^\n]* audio=([a-z]+) recoveries=([0-9]+) exit=([0-9]+)")
     message(FATAL_ERROR "No summary line (exit code ${app_result})")
 endif()
 set(frames ${CMAKE_MATCH_1})
 set(skipped ${CMAKE_MATCH_2})
 set(audio ${CMAKE_MATCH_3})
-set(summary_exit ${CMAKE_MATCH_4})
+set(recoveries ${CMAKE_MATCH_4})
+set(summary_exit ${CMAKE_MATCH_5})
+
+if(DEFINED RECOVERIES)
+    # The summary covers the last open, a few frames long, so its delivered rate is noise: exit 3 (under
+    # 80% of the mode's rate) is accepted. A sanitizer report changes the process exit code, so it must
+    # still match the summary's.
+    if(NOT app_result EQUAL summary_exit OR NOT (summary_exit EQUAL 0 OR summary_exit EQUAL 3))
+        message(FATAL_ERROR "Recovery run failed: exit code ${app_result}, summary exit=${summary_exit}")
+    endif()
+    if(recoveries LESS RECOVERIES)
+        message(FATAL_ERROR "Recovery run failed: ${recoveries} recoveries, expected ${RECOVERIES}")
+    endif()
+    message("Recovery run passed: ${recoveries} lost and reopened cycles")
+    return()
+endif()
 
 # The summary counts from the first presented frame, so allow one frame short of the full run, plus
 # 10% for a loaded CI machine. Frames skipped by the main thread may happen while the GPU warms up.

@@ -344,7 +344,29 @@ static void test_frame_pool(void)
     capture_frame_pool_publish(&pool);
     latest = capture_frame_pool_take_latest(&pool);
     EXPECT_TRUE(latest != NULL && latest->sequence == 3);
+
+    // A close discards an untaken frame, so it never shows after the device is gone (issue #9).
+    capture_frame_pool_capture_slot(&pool)->sequence = 4;
+    capture_frame_pool_publish(&pool);
+    capture_frame_pool_discard(&pool);
+    EXPECT_TRUE(capture_frame_pool_take_latest(&pool) == NULL);
+    capture_frame_pool_capture_slot(&pool)->sequence = 5;
+    capture_frame_pool_publish(&pool);
+    latest = capture_frame_pool_take_latest(&pool);
+    EXPECT_TRUE(latest != NULL && latest->sequence == 5);
     capture_frame_pool_free(&pool);
+}
+
+static void test_reopen_backoff(void)
+{
+    // 250 ms, doubling to the 5 s cap (issue #9).
+    const Uint64 expected_ms[] = {250, 500, 1000, 2000, 4000, 5000, 5000};
+    Uint64 backoff_ns = 0;
+    for (size_t step = 0; step < SDL_arraysize(expected_ms); ++step)
+    {
+        backoff_ns = capture_next_reopen_backoff_ns(backoff_ns);
+        EXPECT_TRUE(backoff_ns == SDL_MS_TO_NS(expected_ms[step]));
+    }
 }
 
 static void test_pixel_conversion(void)
@@ -534,6 +556,11 @@ static void test_command_line(void)
     char* replay[] = {"capture_viewer", "--replay", "capture.avi", "--replay-end", "lost"};
     EXPECT_TRUE(settings_parse_command_line(5, replay, &options, error_message, sizeof(error_message)));
     EXPECT_TRUE(SDL_strcmp(options.replay_path, "capture.avi") == 0 && options.replay_end == CAPTURE_REPLAY_END_DEVICE_LOST);
+    char* recoveries[] = {"capture_viewer", "--replay", "capture.avi", "--replay-end", "lost", "--run-recoveries", "50"};
+    EXPECT_TRUE(settings_parse_command_line(7, recoveries, &options, error_message, sizeof(error_message)));
+    EXPECT_TRUE(options.run_recovery_count == 50);
+    char* fractional_recoveries[] = {"capture_viewer", "--run-recoveries", "2.5"};
+    EXPECT_TRUE(!settings_parse_command_line(3, fractional_recoveries, &options, error_message, sizeof(error_message)));
     char* bad_replay_end[] = {"capture_viewer", "--replay", "capture.avi", "--replay-end", "stop"};
     EXPECT_TRUE(!settings_parse_command_line(5, bad_replay_end, &options, error_message, sizeof(error_message)));
     char* replay_with_device[] = {"capture_viewer", "--replay", "capture.avi", "--device", "ShadowCast"};
@@ -1318,6 +1345,7 @@ int main(int argc, char* argv[])
     test_decoded_format_ranking();
     test_auto_demotion_sequence();
     test_frame_pool();
+    test_reopen_backoff();
     test_pixel_conversion();
     test_frame_sample();
     test_range_detection();

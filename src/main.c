@@ -59,6 +59,28 @@ typedef struct AutoModeProbe
 // Long enough to average out a slow start, short enough that a bad pick is replaced quickly.
 #define AUTO_MODE_PROBE_SECONDS 3u
 
+// Lost device and no-signal recovery (issue #9). Main thread only. Every reopen goes through the command
+// flag like any other open (ADR 0004).
+typedef struct DeviceRecovery
+{
+    bool is_active;
+    bool is_close_pending;  // Close refused while another command was pending, asked again each loop.
+    bool is_reopen_pending; // A reopen was requested, recovery ends at its first frame.
+    char device_name[DEVICE_NAME_CAPACITY]; // A replugged device gets a new SDL id, so it is found by name.
+    Uint64 lost_ns;
+    Uint64 next_attempt_ns; // 0 while an attempt is in flight.
+    Uint64 backoff_ns;
+    Uint32 attempt_count;
+    Uint32 recovered_count; // Whole run, for the test summary.
+} DeviceRecovery;
+
+// Under the 500 ms the "No signal" screen must appear within, counting the main loop's 100 ms wait.
+#define NO_SIGNAL_NS SDL_MS_TO_NS(300)
+// A device that is open but sends nothing this long is reopened. Longer than a slow device's first frame.
+#define STALL_REOPEN_NS (2 * SDL_NS_PER_SECOND)
+// Attempts logged at Info. Later ones, every 5 s at the backoff cap, go to Verbose.
+#define RECOVERY_LOGGED_ATTEMPTS 8u
+
 typedef struct App
 {
     SDL_Window* window;
@@ -91,6 +113,12 @@ typedef struct App
     Uint64 range_switch_hint_until_ns;            // Hidden-overlay hint shows until then.
     FrameStatistics statistics;
     AutoModeProbe auto_probe;
+    DeviceRecovery recovery;
+    bool is_device_running;  // Between OPENED and the next CLOSED, DEVICE_LOST or OPEN_FAILED.
+    bool is_device_closed;   // Nothing open and no open requested, so the camera subsystem may restart.
+    bool is_signal_lost;     // The "No signal" screen shows. Also shows while recovery is active.
+    Uint64 signal_lost_ns;
+    Uint64 last_frame_ns;    // When the newest frame was ready, or the open when none arrived since.
     // Corner notice after every mode open: resolution, frame rate and format.
     char mode_notice[112];
     Uint64 mode_notice_until_ns; // 0 = not shown.
@@ -249,7 +277,24 @@ static void app_select_default_devices(App* app)
     const CameraEntry* current_camera = device_catalog_find_camera(&app->catalog, settings->camera_id);
     const CameraEntry* saved_camera = device_catalog_find_camera_by_name(&app->catalog, store->video_device_name);
     const bool is_saved_camera = current_camera != NULL && SDL_strcmp(current_camera->name, store->video_device_name) == 0;
-    if (current_camera == NULL ||
+    if (current_camera == NULL && app->recovery.is_active)
+    {
+        // Wait for the lost device rather than switch to another one. A replugged device comes back under a
+        // new id with the same name. It is the same device, so the id changes without a device switch and
+        // its profile and manual mode stay (ADR 0007).
+        const CameraEntry* returned_camera = device_catalog_find_camera_by_name(&app->catalog, app->recovery.device_name);
+        if (returned_camera != NULL)
+        {
+            LOG_INFO(LOG_CHANNEL_DEVICE, "%s is back in the device list", returned_camera->name);
+            settings->camera_id = returned_camera->id;
+            app->settings_previous.camera_id = returned_camera->id;
+            if (app->recovery.next_attempt_ns != 0)
+            {
+                app->recovery.next_attempt_ns = SDL_GetTicksNS();
+            }
+        }
+    }
+    else if (current_camera == NULL ||
         (saved_camera != NULL && !is_saved_camera && settings->camera_id == previous->camera_id))
     {
         const SDL_CameraID fallback_id = app->catalog.camera_count > 0 ? app->catalog.cameras[0].id : 0;
@@ -382,6 +427,8 @@ static void app_load_quirks(App* app)
     device_quirks_load(&app->quirks, path);
 }
 
+static void app_end_recovery(App* app, const char* reason);
+
 // Settings diff (ADR 0005). Every side effect of a settings change happens here.
 
 static void settings_apply_changes(App* app)
@@ -437,6 +484,7 @@ static void settings_apply_changes(App* app)
     {
         app->capture_reconfigure_pending = true;
         app->auto_probe.demotion_count = 0; // A new open the user caused gets a fresh demotion budget.
+        app_end_recovery(app, "the device or mode was changed");
     }
     if (app->capture_reconfigure_pending)
     {
@@ -453,6 +501,7 @@ static void settings_apply_changes(App* app)
         else if (capture_request_open(&app->capture, settings->camera_id, &spec))
         {
             app->capture_reconfigure_pending = false;
+            app->is_device_closed = false;
             app->requested_spec = spec;
             app->capture_state = "Opening";
             app->active_mode[0] = '\0';
@@ -611,6 +660,196 @@ static void app_on_mode_opened(App* app)
     capture_range_detector_reset(&app->range_detector);
 }
 
+// Lost device and no-signal recovery (issue #9)
+
+static void app_show_no_signal(App* app, const char* reason)
+{
+    if (!app->is_signal_lost)
+    {
+        app->is_signal_lost = true;
+        app->signal_lost_ns = SDL_GetTicksNS();
+        LOG_INFO(LOG_CHANNEL_DEVICE, "No signal: %s", reason);
+    }
+    // Never keep the last frame up as if it were live.
+    app->pending_frame = NULL;
+    render_clear_video(&app->render);
+    // The Auto probe window restarts at the next frame, so the gap does not read as a slow mode.
+    app->auto_probe.start_ns = 0;
+    app->window_needs_redraw = true;
+}
+
+// Called for the device loss, a failed open, or a stall. A later call while active counts as a failed attempt.
+static void app_begin_recovery(App* app, const char* reason)
+{
+    DeviceRecovery* recovery = &app->recovery;
+    const Uint64 now_ns = SDL_GetTicksNS();
+    if (!recovery->is_active)
+    {
+        const CameraEntry* camera = device_catalog_find_camera(&app->catalog, app->settings.camera_id);
+        if (camera == NULL)
+        {
+            LOG_WARNING(LOG_CHANNEL_DEVICE, "Capture stopped (%s) on a device no longer listed, not reopening", reason);
+            app_show_no_signal(app, reason);
+            return;
+        }
+        const Uint32 recovered_count = recovery->recovered_count;
+        SDL_zerop(recovery);
+        recovery->recovered_count = recovered_count;
+        recovery->is_active = true;
+        recovery->lost_ns = now_ns;
+        SDL_strlcpy(recovery->device_name, camera->name, sizeof(recovery->device_name));
+        LOG_INFO(LOG_CHANNEL_DEVICE, "Lost %s: %s. Reopening with backoff", recovery->device_name, reason);
+    }
+    else if (recovery->attempt_count <= RECOVERY_LOGGED_ATTEMPTS)
+    {
+        LOG_INFO(LOG_CHANNEL_DEVICE, "Reopen attempt %u for %s failed: %s", recovery->attempt_count,
+                 recovery->device_name, reason);
+    }
+    else
+    {
+        LOG_VERBOSE(LOG_CHANNEL_DEVICE, "Reopen attempt %u for %s failed: %s", recovery->attempt_count,
+                    recovery->device_name, reason);
+    }
+    recovery->is_reopen_pending = false;
+    recovery->backoff_ns = capture_next_reopen_backoff_ns(recovery->backoff_ns);
+    recovery->next_attempt_ns = now_ns + recovery->backoff_ns;
+    if (!app->is_device_closed)
+    {
+        recovery->is_close_pending = true;
+    }
+    app->is_device_running = false;
+    app->capture_state = "No signal, reconnecting";
+    app->active_mode[0] = '\0';
+    app_show_no_signal(app, reason);
+}
+
+static void app_end_recovery(App* app, const char* reason)
+{
+    DeviceRecovery* recovery = &app->recovery;
+    if (!recovery->is_active)
+    {
+        return;
+    }
+    LOG_INFO(LOG_CHANNEL_DEVICE, "Stopped reopening %s: %s", recovery->device_name, reason);
+    const Uint32 recovered_count = recovery->recovered_count;
+    SDL_zerop(recovery);
+    recovery->recovered_count = recovered_count;
+    app->is_signal_lost = false;
+    app->window_needs_redraw = true;
+}
+
+// Ceiling: SDL's Media Foundation backend (Windows) lists cameras only when the camera subsystem starts. It has
+// no hotplug (FIXME in SDL_camera_mediafoundation.c), so a replugged device never shows up by itself.
+// Restarting the subsystem lists devices again and gives every camera a new id. Safe only while no camera is
+// open. Upgrade: hotplug through CM_Register_Notification in SDL, then restart only where hotplug is missing.
+static void app_restart_camera_subsystem(App* app)
+{
+    const bool is_logged = app->recovery.attempt_count <= RECOVERY_LOGGED_ATTEMPTS;
+    if (is_logged)
+    {
+        LOG_INFO(LOG_CHANNEL_DEVICE, "%s is not in the device list, restarting the camera subsystem to look again",
+                 app->recovery.device_name);
+    }
+    SDL_QuitSubSystem(SDL_INIT_CAMERA);
+    if (!SDL_InitSubSystem(SDL_INIT_CAMERA))
+    {
+        LOG_ERROR(LOG_CHANNEL_DEVICE, "Restarting the camera subsystem failed: %s", SDL_GetError());
+    }
+    // SDL also posts an added event per device, this covers a list that comes back empty.
+    app->camera_catalog_dirty = true;
+}
+
+static void app_advance_recovery(App* app, Uint64 now_ns)
+{
+    DeviceRecovery* recovery = &app->recovery;
+    if (!recovery->is_active)
+    {
+        return;
+    }
+    if (recovery->is_close_pending)
+    {
+        if (!capture_request_close(&app->capture))
+        {
+            return;
+        }
+        recovery->is_close_pending = false;
+    }
+    if (recovery->next_attempt_ns == 0 || now_ns < recovery->next_attempt_ns || !app->is_device_closed)
+    {
+        return;
+    }
+    ++recovery->attempt_count;
+    const CameraEntry* camera = device_catalog_find_camera(&app->catalog, app->settings.camera_id);
+    if (camera == NULL)
+    {
+        app_restart_camera_subsystem(app);
+        recovery->backoff_ns = capture_next_reopen_backoff_ns(recovery->backoff_ns);
+        recovery->next_attempt_ns = now_ns + recovery->backoff_ns;
+        return;
+    }
+    SDL_CameraSpec spec;
+    if (!app_resolve_capture_spec(app, &spec))
+    {
+        // The manual mode is gone from the device. settings_apply_changes reports it.
+        app_end_recovery(app, "the device no longer offers the mode");
+        app->capture_reconfigure_pending = true;
+        return;
+    }
+    if (recovery->attempt_count <= RECOVERY_LOGGED_ATTEMPTS)
+    {
+        LOG_INFO(LOG_CHANNEL_DEVICE, "Reopening %s, attempt %u", recovery->device_name, recovery->attempt_count);
+    }
+    recovery->next_attempt_ns = 0;
+    recovery->is_reopen_pending = true;
+    app->capture_reconfigure_pending = true;
+}
+
+// Runs once per loop after the newest frame was taken, so a main thread that was busy does not read as a stall.
+static void app_watch_signal(App* app, Uint64 now_ns)
+{
+    if (!app->is_device_running || now_ns < app->last_frame_ns)
+    {
+        return;
+    }
+    const Uint64 gap_ns = now_ns - app->last_frame_ns;
+    if (gap_ns >= STALL_REOPEN_NS)
+    {
+        app_begin_recovery(app, "no frame for 2 s");
+    }
+    else if (gap_ns >= NO_SIGNAL_NS && !app->is_signal_lost)
+    {
+        app_show_no_signal(app, "no frame for 300 ms");
+    }
+}
+
+static void app_show_mode_notice(App* app);
+
+static void app_on_frame_arrived(App* app, const CaptureFrame* frame)
+{
+    app->last_frame_ns = frame->ready_ticks_ns;
+    if (app->is_signal_lost)
+    {
+        app->is_signal_lost = false;
+        app->window_needs_redraw = true;
+        LOG_INFO(LOG_CHANNEL_DEVICE, "Signal back after %.2f s",
+                 (double)(frame->ready_ticks_ns - SDL_min(frame->ready_ticks_ns, app->signal_lost_ns)) / 1.0e9);
+    }
+    DeviceRecovery* recovery = &app->recovery;
+    if (recovery->is_active && recovery->is_reopen_pending)
+    {
+        ++recovery->recovered_count;
+        LOG_INFO(LOG_CHANNEL_DEVICE, "Recovered %s after %u attempts and %.2f s (%u this run)", recovery->device_name,
+                 recovery->attempt_count, (double)(SDL_GetTicksNS() - recovery->lost_ns) / 1.0e9,
+                 recovery->recovered_count);
+        const Uint32 recovered_count = recovery->recovered_count;
+        SDL_zerop(recovery);
+        recovery->recovered_count = recovered_count;
+        app->capture_state = "Running";
+        // Held back at the open, so a reopen with no signal behind it does not flash the notice.
+        app_show_mode_notice(app);
+    }
+}
+
 static void app_handle_capture_event(App* app, Sint32 code)
 {
     switch (code)
@@ -618,34 +857,49 @@ static void app_handle_capture_event(App* app, Sint32 code)
     case CAPTURE_EVENT_FRAME_READY:
         break;
     case CAPTURE_EVENT_OPENED:
-        app->capture_state = "Running";
+        app->is_device_running = true;
+        app->last_frame_ns = SDL_GetTicksNS();
+        app->capture_state = app->recovery.is_active ? "Reopened, waiting for a frame" : "Running";
         SDL_zero(app->statistics);
         capture_describe_mode(&app->requested_spec, app->active_mode, sizeof(app->active_mode));
         LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Mode running: %s", app->active_mode);
-        app->capture_opened_ns = SDL_GetTicksNS();
+        if (app->capture_opened_ns == 0)
+        {
+            // Test runs time from the first open, so reopens do not restart them.
+            app->capture_opened_ns = app->last_frame_ns;
+        }
         app_start_auto_probe(app);
-        app_show_mode_notice(app);
+        if (!app->recovery.is_active)
+        {
+            app_show_mode_notice(app);
+        }
         app_on_mode_opened(app);
         break;
     case CAPTURE_EVENT_OPEN_FAILED:
+        app->is_device_running = false;
+        app->is_device_closed = true;
         app->capture_state = "Open failed, see log";
+        render_clear_video(&app->render);
+        app->window_needs_redraw = true;
         if (app->is_test_run)
         {
             LOG_ERROR(LOG_CHANNEL_DIAGNOSTICS, "Test run: capture open failed");
             app->exit_code = 4;
             app->running = false;
+            break;
         }
-        render_clear_video(&app->render);
-        app->window_needs_redraw = true;
+        app_begin_recovery(app, "open failed");
         break;
     case CAPTURE_EVENT_CLOSED:
+        app->is_device_running = false;
+        app->is_device_closed = true;
         render_clear_video(&app->render);
         app->window_needs_redraw = true;
         break;
     case CAPTURE_EVENT_DEVICE_LOST:
-        app->capture_state = "Device lost or permission denied";
-        render_clear_video(&app->render);
-        app->window_needs_redraw = true;
+        app->is_device_running = false;
+        app->is_device_closed = true;
+        app_begin_recovery(app, "device lost or permission denied");
         break;
     default:
         break;
@@ -796,9 +1050,15 @@ static void app_handle_event(App* app, const SDL_Event* event)
         break;
     case SDL_EVENT_CAMERA_DEVICE_ADDED:
     case SDL_EVENT_CAMERA_DEVICE_REMOVED:
-        // Ceiling: replugging reopens from scratch with no no-signal handling. Upgrade: #9.
         LOG_VERBOSE(LOG_CHANNEL_DEVICE, "Video device %u %s", (unsigned)event->cdevice.which,
                     event->type == SDL_EVENT_CAMERA_DEVICE_ADDED ? "added" : "removed");
+        // SDL keeps a lost camera open as a stand-in that sends black frames, so this event, not a frame
+        // stall, is what reports an unplug. Before the catalog refresh, so recovery still finds the name.
+        if (event->type == SDL_EVENT_CAMERA_DEVICE_REMOVED && event->cdevice.which == app->settings.camera_id &&
+            !app->is_device_closed)
+        {
+            app_begin_recovery(app, "device removed");
+        }
         app->camera_catalog_dirty = true;
         break;
     case SDL_EVENT_CAMERA_DEVICE_DENIED:
@@ -965,11 +1225,27 @@ static bool app_draw(App* app)
         LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Range switch hint shown while the overlay is hidden");
     }
     const bool draw_screenshot_notice = app->screenshot_notice_until_ns != 0;
-    const bool draw_overlay = app->settings.overlay_visible || draw_range_hint || draw_screenshot_notice || draw_mode_notice;
+    const bool draw_no_signal = app->is_signal_lost || app->recovery.is_active;
+    const bool draw_overlay =
+        app->settings.overlay_visible || draw_range_hint || draw_screenshot_notice || draw_mode_notice || draw_no_signal;
     if (draw_overlay)
     {
         ui_backend_new_frame();
         igNewFrame();
+    }
+    if (draw_no_signal)
+    {
+        // Drawn first, so the settings overlay and notices stay on top of it.
+        char detail[DEVICE_NAME_CAPACITY + 32];
+        if (app->recovery.is_active)
+        {
+            SDL_snprintf(detail, sizeof(detail), "Reconnecting to %s", app->recovery.device_name);
+        }
+        else
+        {
+            SDL_strlcpy(detail, "Waiting for frames", sizeof(detail));
+        }
+        settings_draw_no_signal(detail);
     }
     if (app->settings.overlay_visible)
     {
@@ -1255,7 +1531,9 @@ static void app_advance_test_run(App* app, const CaptureFrame* presented_frame)
 
     if (app->capture_opened_ns == 0 || app->statistics.total_presented == 0)
     {
-        if (now_ns - app->started_ns > longest_wait_ns)
+        // The time between a reopen and its first frame is not a failure. Recovery keeps its own timing.
+        const bool has_delivered = app->recovery.is_active || app->recovery.recovered_count > 0;
+        if (!has_delivered && now_ns - app->started_ns > longest_wait_ns)
         {
             LOG_ERROR(LOG_CHANNEL_DIAGNOSTICS, "Test run: no frames arrived");
             app->exit_code = 4;
@@ -1264,6 +1542,15 @@ static void app_advance_test_run(App* app, const CaptureFrame* presented_frame)
         return;
     }
     const double seconds_since_open = (double)(now_ns - app->capture_opened_ns) / 1.0e9;
+    if (options->run_recovery_count > 0)
+    {
+        // Two frames after the last reopen, so the summary has a frame interval to report.
+        if (app->recovery.recovered_count >= (Uint32)options->run_recovery_count && app->statistics.total_presented >= 2)
+        {
+            app->running = false;
+        }
+        return;
+    }
 
     if (options->screenshot_path[0] != '\0' && !app->screenshot_done && presented_frame != NULL &&
         seconds_since_open >= (double)options->screenshot_after_seconds)
@@ -1335,13 +1622,14 @@ static void app_print_test_summary(App* app)
         app->exit_code = 3;
     }
     printf("summary device=\"%s\" mode=\"%s\" seconds=%.1f requested_fps=%.2f delivered_fps=%.2f presented_fps=%.2f "
-           "frames=%llu latency_avg_ms=%.2f latency_max_ms=%.2f skipped=%llu range=%s matrix=%s present=%s audio=%s exit=%d\n",
+           "frames=%llu latency_avg_ms=%.2f latency_max_ms=%.2f skipped=%llu range=%s matrix=%s present=%s audio=%s "
+           "recoveries=%u exit=%d\n",
            camera != NULL ? camera->name : "none", app->active_mode, elapsed_seconds, requested_frame_rate,
            delivered_frame_rate, presented_frame_rate, (unsigned long long)statistics->total_presented,
            statistics->total_presented > 0 ? statistics->total_latency_sum_ms / (double)statistics->total_presented : 0.0,
            statistics->total_latency_max_ms, (unsigned long long)statistics->skipped_frame_count, settings_range_token(range),
            settings_matrix_token(matrix), render_present_mode_name(app->render.present_mode),
-           audio_is_open(&app->audio) ? "on" : "off", app->exit_code);
+           audio_is_open(&app->audio) ? "on" : "off", app->recovery.recovered_count, app->exit_code);
     fflush(stdout);
 }
 
@@ -1423,8 +1711,14 @@ static void app_run(App* app)
         }
 
         const CaptureFrame* latest_frame = capture_take_latest_frame(&app->capture);
+        if (latest_frame != NULL && app->recovery.is_active && !app->recovery.is_reopen_pending)
+        {
+            // From the lost device before its close: SDL's black stand-in frames or a stale picture.
+            latest_frame = NULL;
+        }
         if (latest_frame != NULL)
         {
+            app_on_frame_arrived(app, latest_frame);
             // An unpresented pending frame is simply replaced. The sequence gap counts it as skipped.
             app->pending_frame = latest_frame;
             app->last_reported_range = latest_frame->reported_range;
@@ -1439,6 +1733,8 @@ static void app_run(App* app)
             app->settings.range_switch_undone = true;
         }
 
+        app_watch_signal(app, SDL_GetTicksNS());
+        app_advance_recovery(app, SDL_GetTicksNS());
         settings_apply_changes(app);
         settings_store_save_if_due(&app->store, &app->settings, SDL_GetTicksNS());
         app_poll_window_screenshot(app);
@@ -1508,12 +1804,13 @@ int main(int argc, char* argv[])
     App app;
     SDL_zero(app);
     app.options = &options;
+    app.is_device_closed = true;
     // A launch with options is scripted or a test, and must neither depend on nor change what the user saved.
     // Ceiling: any option turns persistence off, including future ones that should not. Upgrade: a list of
     // options that preset Settings, checked here.
     app.persistence_enabled = argc <= 1;
     app.is_test_run =
-        options.run_seconds > 0.0f || options.screenshot_path[0] != '\0' || options.window_screenshot_path[0] != '\0';
+        options.run_seconds > 0.0f || options.run_recovery_count > 0 || options.screenshot_path[0] != '\0' || options.window_screenshot_path[0] != '\0';
     if (options.replay_path[0] != '\0')
     {
         if (!capture_replay_source_load(options.replay_path, options.replay_end, &app.replay_source))
