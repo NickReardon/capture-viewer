@@ -50,6 +50,7 @@ typedef struct AutoModeProbe
     bool is_measuring;
     Uint64 start_ns;       // First frame seen after the open, 0 until it arrives.
     Uint64 start_sequence;
+    Uint64 start_empty_packet_total;
     int demotion_count;    // Demotions since the last open the user caused.
 } AutoModeProbe;
 
@@ -58,6 +59,8 @@ typedef struct AutoModeProbe
 
 // Long enough to average out a slow start, short enough that a bad pick is replaced quickly.
 #define AUTO_MODE_PROBE_SECONDS 3u
+// Packets, real and empty, before empty MJPEG packets give an early verdict. Half a second at 60 fps.
+#define AUTO_MODE_EMPTY_PACKET_SAMPLE 30u
 
 typedef struct App
 {
@@ -609,16 +612,27 @@ static void app_probe_auto_mode(App* app, const CaptureFrame* frame)
     {
         probe->start_ns = now_ns;
         probe->start_sequence = frame->sequence;
+        probe->start_empty_packet_total = frame->empty_packet_total;
         return;
     }
     const Uint64 elapsed_ns = now_ns - probe->start_ns;
-    if (elapsed_ns < AUTO_MODE_PROBE_SECONDS * SDL_NS_PER_SECOND)
+    const Uint64 real_frames = frame->sequence - probe->start_sequence;
+    const Uint64 empty_packets = frame->empty_packet_total - probe->start_empty_packet_total;
+    const Uint64 packets = real_frames + empty_packets;
+    // A device that pads its real frames with empty packets states its real rate exactly, so a mode that
+    // falls short is judged in half a second instead of the full window (issue #55).
+    const float advertised_frame_rate = capture_spec_frame_rate(&app->requested_spec);
+    const float real_share = packets > 0 ? (float)((double)real_frames / (double)packets) : 1.0f;
+    const bool is_padded_short = empty_packets > 0 && packets >= AUTO_MODE_EMPTY_PACKET_SAMPLE &&
+                                 advertised_frame_rate > 0.0f && real_share < CAPTURE_UNDER_DELIVERY_RATIO;
+    if (!is_padded_short && elapsed_ns < AUTO_MODE_PROBE_SECONDS * SDL_NS_PER_SECOND)
     {
         return;
     }
     probe->is_measuring = false;
     const float delivered_frame_rate =
-        (float)((double)(frame->sequence - probe->start_sequence) * 1.0e9 / (double)elapsed_ns);
+        is_padded_short ? advertised_frame_rate * real_share
+                        : (float)((double)real_frames * 1.0e9 / (double)elapsed_ns);
     CameraEntry* camera = app_find_camera(app, app->settings.camera_id);
     if (camera == NULL || !app_is_automatic_mode(app))
     {
@@ -637,8 +651,16 @@ static void app_probe_auto_mode(App* app, const CaptureFrame* frame)
     {
         return; // The catalog changed since the open, the next open probes again.
     }
-    LOG_INFO(LOG_CHANNEL_CAPTURE, "Auto: %s delivered %.1f fps over %u s", app->active_mode, (double)delivered_frame_rate,
-             AUTO_MODE_PROBE_SECONDS);
+    if (is_padded_short)
+    {
+        LOG_INFO(LOG_CHANNEL_CAPTURE, "Auto: %s delivered %.1f fps, %llu of %llu packets empty", app->active_mode,
+                 (double)delivered_frame_rate, (unsigned long long)empty_packets, (unsigned long long)packets);
+    }
+    else
+    {
+        LOG_INFO(LOG_CHANNEL_CAPTURE, "Auto: %s delivered %.1f fps over %u s", app->active_mode, (double)delivered_frame_rate,
+                 AUTO_MODE_PROBE_SECONDS);
+    }
     const int slow_mode_count = app->store.slow_mode_count;
     if (settings_auto_mode_measured(&app->store, camera, mode_index, delivered_frame_rate, app_display_refresh_hz(app),
                                     &probe->demotion_count))
