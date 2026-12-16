@@ -200,6 +200,18 @@ if(BUILD_TESTING)
         ENVIRONMENT "${replay_run_environment}"
         SKIP_REGULAR_EXPRESSION "No GPU device on this machine"
     )
+    # Fit modes and filters (issue #23): Lanczos with Fill, which reaches past the window's edges.
+    add_test(NAME capture_viewer_window_screenshot_lanczos
+        COMMAND ${CMAKE_COMMAND} -DAPP=$<TARGET_FILE:capture_viewer>
+            -DREPLAY_FILE=${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replay_nv12_64x36_30fps_tone.avi
+            -DSECONDS=2 -DWINDOW_SCREENSHOT=${CMAKE_CURRENT_BINARY_DIR}/window_screenshot_lanczos.png
+            "-DEXTRA_ARGUMENTS=--filter;lanczos;--fit;fill"
+            "-DEXPECT_LOG=Picture filters: fit Fill, upscale Lanczos"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_replay.cmake)
+    set_tests_properties(capture_viewer_window_screenshot_lanczos PROPERTIES
+        ENVIRONMENT "${replay_run_environment}"
+        SKIP_REGULAR_EXPRESSION "No GPU device on this machine"
+    )
     # Cleanup filters (issue #56). On the NV12 replay, an uncompressed source, deblock stays off while
     # temporal denoise and sharpen run, in every build. On the MJPEG replay, whose frames carry JPEG
     # tables, the DCT deblock with temporal denoise and sharpen in a window screenshot, and edge deblock

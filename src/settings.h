@@ -276,6 +276,8 @@ typedef struct CommandLineOptions
     int audio_delay_ms; // -1 = unset.
     bool has_filter;
     RenderFilter filter;
+    bool has_fit_mode;
+    RenderFitMode fit_mode;
     bool has_deblock;
     RenderDeblock deblock;
     float deblock_strength;  // 0 = unset.
@@ -308,6 +310,9 @@ bool settings_parse_deblock_token(const char* text, RenderDeblock* out_deblock);
 // Command line and settings file spelling of a filter: "bilinear" or "fsr1".
 const char* settings_filter_token(RenderFilter filter);
 bool settings_parse_filter_token(const char* text, RenderFilter* out_filter);
+// Command line and settings file spelling of a fit mode: "fit", "fill", "stretch", "integer" or "1:1".
+const char* settings_fit_mode_token(RenderFitMode fit_mode);
+bool settings_parse_fit_mode_token(const char* text, RenderFitMode* out_fit_mode);
 
 // Read-only state shown in the overlay.
 typedef struct OverlayStatus

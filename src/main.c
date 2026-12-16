@@ -558,8 +558,9 @@ static void settings_apply_changes(App* app)
     {
         const RenderScaling* scaling = &settings->scaling;
         LOG_INFO(LOG_CHANNEL_RENDER,
-                 "Picture filters: upscale %s, sharpen %s, sharpness %.2f stops, deblock %s at %.2f, temporal denoise %s at %.2f",
-                 render_filter_name(scaling->filter), scaling->sharpen ? "on" : "off", (double)scaling->sharpness_stops,
+                 "Picture filters: fit %s, upscale %s, sharpen %s, sharpness %.2f stops, deblock %s at %.2f, temporal denoise %s at %.2f",
+                 render_fit_mode_name(scaling->fit_mode), render_filter_name(scaling->filter), scaling->sharpen ? "on" : "off",
+                 (double)scaling->sharpness_stops,
                  render_deblock_name(scaling->deblock), (double)scaling->deblock_strength,
                  scaling->temporal_denoise ? "on" : "off", (double)scaling->temporal_strength);
         app->window_needs_redraw = true;
@@ -1338,6 +1339,10 @@ static void app_apply_command_line(App* app)
     {
         settings->scaling.filter = options->filter;
     }
+    if (options->has_fit_mode)
+    {
+        settings->scaling.fit_mode = options->fit_mode;
+    }
     if (options->has_deblock)
     {
         settings->scaling.deblock = options->deblock;
@@ -1414,7 +1419,7 @@ static void app_advance_test_run(App* app, const CaptureFrame* presented_frame)
         app_resolve_color(app, &range, &matrix);
         RenderColorConversion color;
         render_compute_color_conversion(matrix, range, &color);
-        bool succeeded = render_save_screenshot(&app->render, &color, options->screenshot_path);
+        bool succeeded = render_save_screenshot(&app->render, &color, app->settings.scaling.filter, options->screenshot_path);
         if (options->dump_yuv_path[0] != '\0')
         {
             succeeded &= app_dump_frame_planes(presented_frame, options->dump_yuv_path);

@@ -22,9 +22,22 @@ typedef struct RenderColorConversion
 typedef enum RenderFilter
 {
     RENDER_FILTER_BILINEAR = 0,
-    RENDER_FILTER_FSR1, // AMD FSR 1: EASU upscale, then RCAS sharpening. Only when the frame is enlarged.
+    RENDER_FILTER_NEAREST, // Pixel art and retro sources. Pixel-exact with the Integer fit mode.
+    RENDER_FILTER_LANCZOS, // Lanczos-3 from an RGB copy of the frame. Sharper than bilinear, no halos.
+    RENDER_FILTER_FSR1,    // AMD FSR 1: EASU upscale, then RCAS sharpening. Only when the frame is enlarged.
     RENDER_FILTER_COUNT
 } RenderFilter;
+
+// Where the frame goes in the window (ADR 0007). Geometry only: a viewport change, no extra pass.
+typedef enum RenderFitMode
+{
+    RENDER_FIT_MODE_FIT = 0, // Keep aspect, letterbox or pillarbox.
+    RENDER_FIT_MODE_FILL,    // Keep aspect, crop the overflowing edges.
+    RENDER_FIT_MODE_STRETCH, // Fill the window, ignore aspect.
+    RENDER_FIT_MODE_INTEGER, // Largest whole-number scale that fits, centered. Fit when 1x does not fit.
+    RENDER_FIT_MODE_NATIVE,  // 1:1 pixels, centered, cropped when the window is smaller.
+    RENDER_FIT_MODE_COUNT
+} RenderFitMode;
 
 #define RENDER_FSR_SHARPNESS_DEFAULT_STOPS 0.2f
 #define RENDER_FSR_SHARPNESS_MAX_STOPS 2.0f
@@ -52,6 +65,7 @@ typedef enum RenderDeblock
 // Global, not per profile (ADR 0007).
 typedef struct RenderScaling
 {
+    RenderFitMode fit_mode;
     RenderFilter filter;
     float sharpness_stops; // RCAS, for FSR 1 and for sharpen: 0 = sharpest, each stop halves the sharpening.
     // RCAS at the frame's own size when FSR 1 is not enlarging. FSR 1 always sharpens with its own RCAS.
@@ -114,7 +128,9 @@ typedef struct RenderContext
     SDL_GPUGraphicsPipeline* easu_pipeline;
     SDL_GPUGraphicsPipeline* rcas_pipeline;
     SDL_GPUGraphicsPipeline* rgb_pipeline; // Draws an RGB intermediate into the fit rectangle (sharpen).
+    SDL_GPUGraphicsPipeline* lanczos_pipeline; // Lanczos from an RGB intermediate into the fit rectangle.
     SDL_GPUSampler* bilinear_sampler;
+    SDL_GPUSampler* nearest_sampler; // RENDER_FILTER_NEAREST.
     SDL_GPUTexture* luma_texture;
     SDL_GPUTexture* chroma_texture;
     SDL_GPUTransferBuffer* upload_buffer;
@@ -143,6 +159,9 @@ typedef struct RenderContext
     // Sharpen without FSR 1: RCAS from the RGB texture into the EASU texture at the frame's size, then
     // drawn bilinear. True while that output shows the latest frame and color.
     bool has_sharpen_output;
+    // Lanczos without sharpen: the RGB texture holds the latest frame in lanczos_input_color.
+    bool has_lanczos_input;
+    RenderColorConversion lanczos_input_color;
     RenderColorConversion sharpen_output_color;
     float sharpen_output_stops;
     // Cleanup passes (issue #56), compute. NULL pipelines when the GPU lacks 16-bit storage textures.
@@ -187,9 +206,10 @@ RenderResult render_frame(RenderContext* context, const CaptureFrame* new_frame,
 void render_clear_video(RenderContext* context);
 
 // Renders the last uploaded frame again at its source resolution, with no overlay or window scaling,
-// reads it back and saves it as PNG. Waits on the GPU, so it is for testing only and never runs in
+// reads it back and saves it as PNG. Samples with filter when it is Nearest, otherwise bilinear, so a
+// Nearest screenshot is the reference an Integer window must match pixel for pixel. Waits on the GPU, so it is for testing only and never runs in
 // the normal present path (ADR 0003).
-bool render_save_screenshot(RenderContext* context, const RenderColorConversion* color, const char* path);
+bool render_save_screenshot(RenderContext* context, const RenderColorConversion* color, RenderFilter filter, const char* path);
 
 typedef enum RenderScreenshotStatus
 {
@@ -209,8 +229,12 @@ bool render_request_window_screenshot(RenderContext* context, const char* path);
 RenderScreenshotStatus render_poll_window_screenshot(RenderContext* context, char* out_path, size_t out_path_size);
 
 // Pure helpers, exposed for tests.
-SDL_FRect render_compute_fit_rect(int source_width, int source_height, int target_width, int target_height);
+// The frame's rectangle in the target, in whole pixels. Fill and 1:1 can reach past the target's edges,
+// which the viewport then crops.
+SDL_FRect render_compute_fit_rect(RenderFitMode fit_mode, int source_width, int source_height, int target_width,
+                                  int target_height);
 const char* render_filter_name(RenderFilter filter);
+const char* render_fit_mode_name(RenderFitMode fit_mode);
 const char* render_deblock_name(RenderDeblock deblock);
 bool render_scaling_equals(const RenderScaling* left, const RenderScaling* right);
 // Constants for one plane from its JPEG quantization table and the strengths. shift_count is left 0
