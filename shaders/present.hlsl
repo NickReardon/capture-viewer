@@ -51,20 +51,27 @@ COMBINED_IMAGE_SAMPLER SamplerState LumaSampler : register(s0, space2);
 COMBINED_IMAGE_SAMPLER Texture2D<float2> ChromaTexture : register(t1, space2);
 COMBINED_IMAGE_SAMPLER SamplerState ChromaSampler : register(s1, space2);
 
-// Each row maps (Y, Cb, Cr, 1) to one output channel, with range expansion and offsets folded in.
+// Each row maps (Y, Cb, Cr, 1) to one output channel, with range expansion, offsets and the affine
+// picture adjustments (issue #22) folded in. GammaRow.x is the picture gamma exponent, 1 = none.
 cbuffer ColorConversion : register(b0, space3)
 {
     float4 RedRow;
     float4 GreenRow;
     float4 BlueRow;
+    float4 GammaRow;
 };
 
 float4 FragmentMain(VertexOutput Input) : SV_Target0
 {
     const float4 YCbCr = float4(LumaTexture.Sample(LumaSampler, Input.TexCoord),
                                 ChromaTexture.Sample(ChromaSampler, Input.TexCoord), 1.0);
-    const float3 Rgb = float3(dot(RedRow, YCbCr), dot(GreenRow, YCbCr), dot(BlueRow, YCbCr));
-    return float4(saturate(Rgb), 1.0);
+    const float3 Rgb = saturate(float3(dot(RedRow, YCbCr), dot(GreenRow, YCbCr), dot(BlueRow, YCbCr)));
+    // Skipped at 1 so default output stays bit-identical: pow is exp2(log2) on GPUs, not exact.
+    if (GammaRow.x != 1.0)
+    {
+        return float4(pow(Rgb, GammaRow.x), 1.0);
+    }
+    return float4(Rgb, 1.0);
 }
 
 #endif // PRESENT_RGB
