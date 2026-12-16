@@ -5,6 +5,8 @@
 #
 # Needs DXC 1.8 or later with libdxil next to it so DXIL is signed, for example the Linux release from
 # https://github.com/microsoft/DirectXShaderCompiler/releases. Set DXC to its path if it is not on PATH.
+# The Windows SDK's dxc signs DXIL but has no SPIR-V codegen, and a DXC built from source has SPIR-V but no
+# dxil.dll to sign with, so neither alone can run this script.
 #
 # Ceiling: MSL for Metal is not generated, so macOS has no present shader yet. Upgrade: SDL_shadercross
 # (ADR 0001) once macOS is targeted.

@@ -285,7 +285,22 @@ static bool render_create_pipelines(RenderContext* context)
     context->easu_pipeline = render_create_fullscreen_pipeline(context, vertex_shader, &easu_code, 1, "FSR 1 EASU");
     context->rcas_pipeline = render_create_fullscreen_pipeline(context, vertex_shader, &rcas_code, 1, "FSR 1 RCAS");
     SDL_ReleaseGPUShader(context->device, vertex_shader);
-    return context->video_pipeline != NULL && context->easu_pipeline != NULL && context->rcas_pipeline != NULL;
+    // FSR 1 is optional: without it the Filter setting falls back to bilinear.
+    if (context->easu_pipeline == NULL || context->rcas_pipeline == NULL)
+    {
+        LOG_WARNING(LOG_CHANNEL_RENDER, "FSR 1 unavailable on this GPU driver, the FSR 1 filter draws bilinear");
+        if (context->easu_pipeline != NULL)
+        {
+            SDL_ReleaseGPUGraphicsPipeline(context->device, context->easu_pipeline);
+            context->easu_pipeline = NULL;
+        }
+        if (context->rcas_pipeline != NULL)
+        {
+            SDL_ReleaseGPUGraphicsPipeline(context->device, context->rcas_pipeline);
+            context->rcas_pipeline = NULL;
+        }
+    }
+    return context->video_pipeline != NULL;
 }
 
 static SDL_GPUTexture* render_create_plane_texture(SDL_GPUDevice* device, SDL_GPUTextureFormat format, int width, int height)
@@ -375,16 +390,19 @@ static bool render_warm_up(RenderContext* context)
     SDL_DrawGPUPrimitives(render_pass, 3, 1, 0, 0);
     // The FSR 1 pipelines too, so switching the filter on later does not stall either. Zero constants
     // are harmless: the draws only exist to make the driver compile.
-    const SDL_GPUTextureSamplerBinding rgb_binding = {rgb, context->bilinear_sampler};
-    const Uint32 zero_constants[20] = {0};
-    SDL_BindGPUGraphicsPipeline(render_pass, context->easu_pipeline);
-    SDL_BindGPUFragmentSamplers(render_pass, 0, &rgb_binding, 1);
-    SDL_PushGPUFragmentUniformData(command_buffer, 0, zero_constants, 16u * sizeof(Uint32));
-    SDL_DrawGPUPrimitives(render_pass, 3, 1, 0, 0);
-    SDL_BindGPUGraphicsPipeline(render_pass, context->rcas_pipeline);
-    SDL_BindGPUFragmentSamplers(render_pass, 0, &rgb_binding, 1);
-    SDL_PushGPUFragmentUniformData(command_buffer, 0, zero_constants, 8u * sizeof(Uint32));
-    SDL_DrawGPUPrimitives(render_pass, 3, 1, 0, 0);
+    if (context->easu_pipeline != NULL)
+    {
+        const SDL_GPUTextureSamplerBinding rgb_binding = {rgb, context->bilinear_sampler};
+        const Uint32 zero_constants[16] = {0};
+        SDL_BindGPUGraphicsPipeline(render_pass, context->easu_pipeline);
+        SDL_BindGPUFragmentSamplers(render_pass, 0, &rgb_binding, 1);
+        SDL_PushGPUFragmentUniformData(command_buffer, 0, zero_constants, 16u * sizeof(Uint32));
+        SDL_DrawGPUPrimitives(render_pass, 3, 1, 0, 0);
+        SDL_BindGPUGraphicsPipeline(render_pass, context->rcas_pipeline);
+        SDL_BindGPUFragmentSamplers(render_pass, 0, &rgb_binding, 1);
+        SDL_PushGPUFragmentUniformData(command_buffer, 0, zero_constants, 8u * sizeof(Uint32));
+        SDL_DrawGPUPrimitives(render_pass, 3, 1, 0, 0);
+    }
     SDL_EndGPURenderPass(render_pass);
 
     fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command_buffer);
@@ -801,7 +819,7 @@ static void render_record_fsr_passes(RenderContext* context, SDL_GPUCommandBuffe
 {
     const SDL_FRect fit_rect = render_compute_fit_rect(context->luma_texture_width, context->luma_texture_height,
                                                        (int)target_width, (int)target_height);
-    const bool uses_fsr = context->has_video && render_uses_fsr(scaling, context->luma_texture_width,
+    const bool uses_fsr = context->has_video && context->easu_pipeline != NULL && render_uses_fsr(scaling, context->luma_texture_width,
                                                                 context->luma_texture_height, fit_rect.w, fit_rect.h);
     if (!uses_fsr)
     {
