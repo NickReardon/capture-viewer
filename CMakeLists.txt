@@ -243,10 +243,12 @@ if(BUILD_TESTING)
             ENVIRONMENT "${replay_run_environment}"
             SKIP_REGULAR_EXPRESSION "No GPU device on this machine"
         )
+        # 30 fps like the other frame-rate checks: Windows CI renders through WARP, which presents only
+        # 51-61 fps in the 1280x720 window with or without cleanup, so a 60 fps skip budget fails (#62).
         add_test(NAME capture_viewer_replay_run_cleanup
             COMMAND ${CMAKE_COMMAND} -DAPP=$<TARGET_FILE:capture_viewer>
-                -DREPLAY_FILE=${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replay_mjpeg_64x36_60fps.avi
-                -DFRAME_RATE=60 -DSECONDS=${replay_run_seconds} -DAUDIO=off
+                -DREPLAY_FILE=${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replay_mjpeg_64x36_30fps.avi
+                -DFRAME_RATE=30 -DSECONDS=${replay_run_seconds} -DAUDIO=off
                 "-DEXTRA_ARGUMENTS=--deblock;edge;--temporal-denoise;0.5"
                 "-DEXPECT_LOG=Cleanup: deblock Edge \\(the frame's JPEG tables\\), temporal denoise on"
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_replay.cmake)
