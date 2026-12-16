@@ -104,6 +104,9 @@ typedef struct App
     // Corner notice for screenshot results (issue #14).
     char screenshot_notice[COMMAND_LINE_PATH_CAPACITY + 64];
     Uint64 screenshot_notice_until_ns; // 0 = not shown.
+    // Hover controls (issue #49): shown while the mouse moves, until then.
+    Uint64 hover_controls_until_ns; // 0 = hidden.
+    HoverControlsAction hover_controls_action;
 
     // Command line test run.
     const CommandLineOptions* options;
@@ -529,16 +532,7 @@ static void settings_apply_changes(App* app)
 
     if (settings->overlay_visible != previous->overlay_visible)
     {
-        // A hidden overlay hides the cursor too, so it does not sit over the game.
-        if (settings->overlay_visible)
-        {
-            SDL_ShowCursor();
-        }
-        else
-        {
-            SDL_HideCursor();
-        }
-        app->window_needs_redraw = true;
+        app->window_needs_redraw = true; // app_update_cursor follows the change.
     }
 
     if (settings->range_override != previous->range_override || settings->matrix_override != previous->matrix_override)
@@ -795,9 +789,25 @@ static void app_handle_key(App* app, const SDL_KeyboardEvent* key)
     }
 }
 
+#define HOVER_CONTROLS_NS ((Uint64)2500 * SDL_NS_PER_MS)
+
+// The cursor shows only with the overlay or the hover controls, so it does not sit over the game.
+static void app_update_cursor(const App* app)
+{
+    const bool wants_cursor = app->settings.overlay_visible || app->hover_controls_until_ns != 0;
+    if (wants_cursor && !SDL_CursorVisible())
+    {
+        SDL_ShowCursor();
+    }
+    else if (!wants_cursor && SDL_CursorVisible())
+    {
+        SDL_HideCursor();
+    }
+}
+
 static void app_handle_event(App* app, const SDL_Event* event)
 {
-    if (app->imgui_ready && app->settings.overlay_visible)
+    if (app->imgui_ready && (app->settings.overlay_visible || app->hover_controls_until_ns != 0))
     {
         ui_backend_process_event(event);
     }
@@ -825,6 +835,19 @@ static void app_handle_event(App* app, const SDL_Event* event)
         break;
     case SDL_EVENT_KEY_DOWN:
         app_handle_key(app, &event->key);
+        break;
+    case SDL_EVENT_MOUSE_MOTION:
+        if (app->hover_controls_until_ns == 0)
+        {
+            app->window_needs_redraw = true;
+        }
+        app->hover_controls_until_ns = SDL_GetTicksNS() + HOVER_CONTROLS_NS;
+        break;
+    case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+        if (app->hover_controls_until_ns != 0)
+        {
+            app->hover_controls_until_ns = 1; // Expires on the next check.
+        }
         break;
     case SDL_EVENT_WINDOW_EXPOSED:
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
@@ -1009,7 +1032,9 @@ static bool app_draw(App* app)
         LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Range switch hint shown while the overlay is hidden");
     }
     const bool draw_screenshot_notice = app->screenshot_notice_until_ns != 0;
-    const bool draw_overlay = app->settings.overlay_visible || draw_range_hint || draw_screenshot_notice || draw_mode_notice;
+    const bool draw_hover_controls = app->hover_controls_until_ns != 0;
+    const bool draw_overlay = app->settings.overlay_visible || draw_range_hint || draw_screenshot_notice || draw_mode_notice ||
+                              draw_hover_controls;
     if (draw_overlay)
     {
         ui_backend_new_frame();
@@ -1046,13 +1071,27 @@ static bool app_draw(App* app)
     {
         settings_draw_range_hint();
     }
+    float top_right_offset = 0.0f;
+    if (draw_hover_controls)
+    {
+        const HoverControlsResult result = settings_draw_hover_controls(&app->settings);
+        if (result.is_hovered)
+        {
+            app->hover_controls_until_ns = SDL_GetTicksNS() + HOVER_CONTROLS_NS;
+        }
+        if (result.action != HOVER_CONTROLS_ACTION_NONE)
+        {
+            app->hover_controls_action = result.action;
+        }
+        top_right_offset = result.height;
+    }
     if (draw_mode_notice)
     {
-        settings_draw_corner_notice("Mode notice", app->mode_notice, false);
+        settings_draw_corner_notice("Mode notice", app->mode_notice, false, top_right_offset);
     }
     if (draw_screenshot_notice)
     {
-        settings_draw_corner_notice("Screenshot notice", app->screenshot_notice, true);
+        settings_draw_corner_notice("Screenshot notice", app->screenshot_notice, true, 0.0f);
     }
     if (draw_overlay)
     {
@@ -1433,6 +1472,35 @@ static void app_list_modes(void)
     SDL_Quit();
 }
 
+// Actions from the hover controls run after the draw, outside the ImGui frame.
+static void app_run_hover_controls_action(App* app)
+{
+    const HoverControlsAction action = app->hover_controls_action;
+    app->hover_controls_action = HOVER_CONTROLS_ACTION_NONE;
+    switch (action)
+    {
+    case HOVER_CONTROLS_ACTION_SCREENSHOT:
+        // Hide the bar first, so the screenshot shows the picture and not the button that took it.
+        app->hover_controls_until_ns = 0;
+        app->window_needs_redraw = true;
+        app_request_hotkey_screenshot(app);
+        break;
+    case HOVER_CONTROLS_ACTION_MINIMIZE:
+        app->hover_controls_until_ns = 0;
+        if (!SDL_MinimizeWindow(app->window))
+        {
+            LOG_WARNING(LOG_CHANNEL_RENDER, "SDL_MinimizeWindow failed: %s", SDL_GetError());
+        }
+        break;
+    case HOVER_CONTROLS_ACTION_QUIT:
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Quit requested from the hover controls");
+        app->running = false;
+        break;
+    case HOVER_CONTROLS_ACTION_NONE:
+        break;
+    }
+}
+
 static void app_run(App* app)
 {
     bool retry_soon = false;
@@ -1451,7 +1519,7 @@ static void app_run(App* app)
             // Polls the screenshot's download fence and save thread.
             timeout_ms = 5;
         }
-        else if (app->settings.overlay_visible && !is_minimized)
+        else if ((app->settings.overlay_visible || app->hover_controls_until_ns != 0) && !is_minimized)
         {
             timeout_ms = 16;
         }
@@ -1503,6 +1571,14 @@ static void app_run(App* app)
             app->window_needs_redraw = true;
         }
 
+        if (app->hover_controls_until_ns != 0 && SDL_GetTicksNS() >= app->hover_controls_until_ns)
+        {
+            // One more draw takes the controls off, even when no frames arrive.
+            app->hover_controls_until_ns = 0;
+            app->window_needs_redraw = true;
+        }
+        app_update_cursor(app);
+
         if (is_minimized)
         {
             // Drop frames while minimized, there is nothing to present to.
@@ -1511,7 +1587,8 @@ static void app_run(App* app)
             continue;
         }
         const CaptureFrame* presented_frame = NULL;
-        if (app->pending_frame != NULL || app->window_needs_redraw || app->settings.overlay_visible || retry_soon)
+        if (app->pending_frame != NULL || app->window_needs_redraw || app->settings.overlay_visible ||
+            app->hover_controls_until_ns != 0 || retry_soon)
         {
             const CaptureFrame* drawn_frame = app->pending_frame;
             retry_soon = app_draw(app);
@@ -1520,6 +1597,7 @@ static void app_run(App* app)
                 presented_frame = drawn_frame;
             }
         }
+        app_run_hover_controls_action(app);
         if (app->is_test_run)
         {
             app_advance_test_run(app, presented_frame);

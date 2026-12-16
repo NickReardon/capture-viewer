@@ -2341,11 +2341,11 @@ static void overlay_draw_window_controls(Settings* settings)
     }
 }
 
-void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom)
+void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom, float top_offset)
 {
     // Right side, so a notice never covers the settings overlay or the range hint at the top left.
     const ImGuiIO* io = igGetIO_Nil();
-    const ImVec2_c position = {io->DisplaySize.x - 12.0f, at_bottom ? io->DisplaySize.y - 12.0f : 12.0f};
+    const ImVec2_c position = {io->DisplaySize.x - 12.0f, at_bottom ? io->DisplaySize.y - 12.0f : 12.0f + top_offset};
     const ImVec2_c pivot = {1.0f, at_bottom ? 1.0f : 0.0f};
     igSetNextWindowPos(position, ImGuiCond_Always, pivot);
     igSetNextWindowBgAlpha(0.75f);
@@ -2357,6 +2357,64 @@ void settings_draw_corner_notice(const char* window_id, const char* text, bool a
         igTextUnformatted(text, NULL);
     }
     igEnd();
+}
+
+// One button with a hotkey tooltip. Returns true when clicked.
+static bool hover_controls_button(const char* label, const char* tooltip)
+{
+    igSameLine(0.0f, -1.0f);
+    const bool clicked = igButton(label, overlay_zero_size);
+    if (igIsItemHovered(0))
+    {
+        igSetTooltip("%s", tooltip);
+    }
+    return clicked;
+}
+
+HoverControlsResult settings_draw_hover_controls(Settings* settings)
+{
+    HoverControlsResult result = {HOVER_CONTROLS_ACTION_NONE, false, 0.0f};
+    const ImGuiIO* io = igGetIO_Nil();
+    const ImVec2_c position = {io->DisplaySize.x - 12.0f, 12.0f};
+    const ImVec2_c pivot = {1.0f, 0.0f};
+    igSetNextWindowPos(position, ImGuiCond_Always, pivot);
+    igSetNextWindowBgAlpha(0.75f);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                   ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings |
+                                   ImGuiWindowFlags_NoNav;
+    if (igBegin("Hover controls", NULL, flags))
+    {
+        // The first button starts the row, the helper puts the rest on the same line.
+        if (igButton(settings->overlay_visible ? "Hide settings" : "Settings", overlay_zero_size))
+        {
+            settings->overlay_visible = !settings->overlay_visible;
+        }
+        if (igIsItemHovered(0))
+        {
+            igSetTooltip("F1");
+        }
+        if (hover_controls_button("Screenshot", "F12"))
+        {
+            result.action = HOVER_CONTROLS_ACTION_SCREENSHOT;
+        }
+        if (hover_controls_button(settings->fullscreen ? "Windowed" : "Fullscreen", "F11 or Alt+Enter"))
+        {
+            settings->fullscreen = !settings->fullscreen;
+        }
+        if (settings->fullscreen && hover_controls_button("Minimize", "Minimize the window"))
+        {
+            result.action = HOVER_CONTROLS_ACTION_MINIMIZE;
+        }
+        if (settings->fullscreen && hover_controls_button("Exit", "Alt+F4"))
+        {
+            result.action = HOVER_CONTROLS_ACTION_QUIT;
+        }
+        result.is_hovered = igIsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows);
+        const ImVec2_c size = igGetWindowSize();
+        result.height = size.y + 6.0f;
+    }
+    igEnd();
+    return result;
 }
 
 void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
@@ -2385,7 +2443,7 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
         igSeparatorText("Status");
         overlay_draw_status(status);
         igSeparator();
-        igTextDisabled("F1 hide this overlay   F11 or Alt+Enter fullscreen   F12 screenshot");
+        igTextDisabled("F1 hide this overlay   F11 or Alt+Enter fullscreen   F12 screenshot   Move the mouse for quick controls");
         igPopItemWidth();
     }
     igEnd();

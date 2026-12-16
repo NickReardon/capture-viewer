@@ -326,4 +326,25 @@ void settings_draw_range_hint(void);
 // A small window in the top or bottom right corner with one line of text and no inputs: the mode notice at
 // the top, the screenshot result at the bottom. window_id must differ per notice. The caller decides how
 // long it shows and calls it between igNewFrame and igRender.
-void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom);
+// top_offset moves a top notice down, below the hover controls while they show.
+void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom, float top_offset);
+
+// Hover controls (issue #49): a small bar in the top right corner that shows while the mouse moves. Overlay and
+// fullscreen buttons edit settings directly. The rest are actions for the caller.
+typedef enum HoverControlsAction
+{
+    HOVER_CONTROLS_ACTION_NONE,
+    HOVER_CONTROLS_ACTION_SCREENSHOT,
+    HOVER_CONTROLS_ACTION_MINIMIZE,
+    HOVER_CONTROLS_ACTION_QUIT
+} HoverControlsAction;
+
+typedef struct HoverControlsResult
+{
+    HoverControlsAction action;
+    bool is_hovered; // The mouse is over the bar, so it stays up.
+    float height;    // Bar height in ImGui units, for notices below it.
+} HoverControlsResult;
+
+// Minimize and Exit show only in fullscreen, where the window has no title bar.
+HoverControlsResult settings_draw_hover_controls(Settings* settings);
