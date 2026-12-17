@@ -67,11 +67,13 @@ typedef struct CameraEntry
     SDL_CameraID id;
     char name[DEVICE_NAME_CAPACITY];
     SDL_CameraSpec* modes; // Supported modes only, sorted for display.
+    Uint64 claim_key;      // capture_device_claim_key, 0 for the replay source, which is never claimed.
     int mode_count;
     // What Auto opens: the ADR 0007 pick among modes not marked slow, else the best measured slow mode,
     // or -1 when no mode is supported. device_catalog_update_auto_mode recomputes it.
     int preferred_mode_index;
     bool os_may_decode_mjpeg; // CAPTURE_OS_MAY_DECODE_MJPEG, kept per entry so tests can set it.
+    bool is_claimed_elsewhere; // Another viewer instance has it open. Refreshed by the main loop.
 } CameraEntry;
 
 typedef struct AudioDeviceEntry
@@ -107,8 +109,9 @@ bool device_catalog_add_replay_audio(DeviceCatalog* catalog, const CaptureReplay
 const CameraEntry* device_catalog_find_camera(const DeviceCatalog* catalog, SDL_CameraID camera_id);
 bool device_catalog_has_recording_device(const DeviceCatalog* catalog, SDL_AudioDeviceID device_id);
 bool device_catalog_has_playback_device(const DeviceCatalog* catalog, SDL_AudioDeviceID device_id);
-// Exact name lookups, for restoring saved choices. Return NULL or 0 when absent.
-const CameraEntry* device_catalog_find_camera_by_name(const DeviceCatalog* catalog, const char* name);
+// Exact name lookups, for restoring saved choices. Return NULL or 0 when absent. The camera lookup
+// skips devices another viewer instance has open, so a second identical unit can still match.
+const CameraEntry* device_catalog_find_free_camera_by_name(const DeviceCatalog* catalog, const char* name);
 SDL_AudioDeviceID device_catalog_find_audio_id(const AudioDeviceEntry* entries, int count, const char* name);
 const char* device_catalog_find_audio_name(const AudioDeviceEntry* entries, int count, SDL_AudioDeviceID device_id);
 // Recording device whose name contains the camera name or is contained in it, or 0.
@@ -169,6 +172,9 @@ struct SettingsStore
     int slow_mode_capacity;
     bool is_dirty;
     Uint64 last_change_ns;
+    // The file contents as this instance last loaded or saved them, the base of the merge on save.
+    // NULL when nothing was loaded or saved, then a save writes this instance's values as they are.
+    struct cJSON* saved_tree;
 };
 
 // Changes are written this long after the last one, so dragging a slider does not write every frame.
@@ -180,7 +186,11 @@ void settings_store_free(SettingsStore* store);
 // logs a warning, is renamed to <path>.bak, and leaves defaults. Returns true when the file was read.
 bool settings_store_load(SettingsStore* store, Settings* settings);
 // Writes a temporary file in the same directory, flushes it to disk, then renames it over the
-// original, so a crash at any point leaves either the old file or the new one.
+// original, so a crash at any point leaves either the old file or the new one. Several instances may
+// share the file, so the save first merges with what is on disk, per item: a top-level field, a profile
+// by name or a slow mode by device and mode. Items this instance changed since its last load or save
+// take its values, and all other items keep the values on disk, so one instance does not undo another's
+// edits.
 bool settings_store_save(SettingsStore* store, const Settings* settings);
 void settings_store_mark_dirty(SettingsStore* store, Uint64 now_ns);
 // Saves when a change is pending and SETTINGS_SAVE_DELAY_NS has passed since the last one.

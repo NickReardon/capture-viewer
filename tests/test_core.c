@@ -891,6 +891,37 @@ static void test_screenshot_file_path(void)
     EXPECT_TRUE(!settings_screenshot_file_path("shots", &time, small, sizeof(small)));
 }
 
+// Device claims between instances (issue 64). A second claim in the same process stands in for
+// another instance: a named mutex and an flock on a separate open file both refuse it.
+static void test_device_claims(void)
+{
+    const Uint64 first_key = capture_device_claim_key("Claim Test Device", 0);
+    const Uint64 second_key = capture_device_claim_key("Claim Test Device", 1);
+    EXPECT_TRUE(first_key != 0 && first_key != second_key);
+    EXPECT_TRUE(first_key == capture_device_claim_key("Claim Test Device", 0));
+
+    CaptureDeviceClaim claim;
+    CaptureDeviceClaim other_claim;
+    SDL_zero(claim);
+    SDL_zero(other_claim);
+    EXPECT_TRUE(!capture_is_device_claimed(first_key));
+    EXPECT_TRUE(capture_claim_device(&claim, first_key) && claim.key == first_key);
+    EXPECT_TRUE(capture_is_device_claimed(first_key));
+    EXPECT_TRUE(!capture_claim_device(&other_claim, first_key) && other_claim.key == 0);
+
+    // Moving to another device releases the first.
+    EXPECT_TRUE(capture_claim_device(&claim, second_key) && claim.key == second_key);
+    EXPECT_TRUE(!capture_is_device_claimed(first_key) && capture_is_device_claimed(second_key));
+    // A refused claim keeps the one already held.
+    EXPECT_TRUE(capture_claim_device(&other_claim, first_key));
+    EXPECT_TRUE(!capture_claim_device(&claim, first_key) && claim.key == second_key);
+    EXPECT_TRUE(capture_is_device_claimed(second_key));
+
+    capture_release_device_claim(&claim);
+    capture_release_device_claim(&other_claim);
+    EXPECT_TRUE(!capture_is_device_claimed(first_key) && !capture_is_device_claimed(second_key));
+}
+
 static void test_device_name_matching(void)
 {
     EXPECT_TRUE(device_names_match("Game Capture HD60 X", "Digital Audio Interface (Game Capture HD60 X)"));
@@ -919,9 +950,9 @@ static void settings_test_paths(const char* name, char* folder, size_t folder_si
     SDL_RemovePath(folder); // Fails when not empty, the files below are removed one by one first.
     SDL_CreateDirectory(folder);
     SDL_snprintf(path, path_size, "%ssettings.json", folder);
-    char extra[600];
+    char extra[640];
     SDL_RemovePath(path);
-    SDL_snprintf(extra, sizeof(extra), "%s.tmp", path);
+    SDL_snprintf(extra, sizeof(extra), "%s.%" SDL_PRIu64 ".tmp", path, (Uint64)SDL_GetCurrentThreadID());
     SDL_RemovePath(extra);
     SDL_snprintf(extra, sizeof(extra), "%s.bak", path);
     SDL_RemovePath(extra);
@@ -1046,10 +1077,11 @@ static void test_settings_corrupt_and_interrupted_files(void)
     char folder[512];
     char path[600];
     char backup_path[620];
-    char temporary_path[620];
+    char temporary_path[640];
     settings_test_paths("corrupt", folder, sizeof(folder), path, sizeof(path));
     SDL_snprintf(backup_path, sizeof(backup_path), "%s.bak", path);
-    SDL_snprintf(temporary_path, sizeof(temporary_path), "%s.tmp", path);
+    SDL_snprintf(temporary_path, sizeof(temporary_path), "%s.%" SDL_PRIu64 ".tmp", path,
+                 (Uint64)SDL_GetCurrentThreadID());
 
     // Truncated JSON, as a write without the temporary file could leave: kept as .bak, defaults used.
     EXPECT_TRUE(write_text_file(path, "{\"version\": 1, \"profiles\": [{\"name\": \"Half"));
@@ -1063,9 +1095,11 @@ static void test_settings_corrupt_and_interrupted_files(void)
     settings_store_free(&store);
 
     // A crash between writing the temporary file and the rename leaves the old file whole. Its
-    // leftover is ignored on load and replaced by the next save.
+    // leftover is ignored on load, and the next save's own temporary file is gone after the rename.
     EXPECT_TRUE(write_text_file(path, "{\"version\": 1, \"video_device\": \"Old\", \"overlay_visible\": false}"));
-    EXPECT_TRUE(write_text_file(temporary_path, "{\"version\": 1, \"video_dev"));
+    char leftover_path[640];
+    SDL_snprintf(leftover_path, sizeof(leftover_path), "%s.1.tmp", path); // Another process's crash.
+    EXPECT_TRUE(write_text_file(leftover_path, "{\"version\": 1, \"video_dev"));
     settings_store_init(&store, path);
     settings_set_defaults(&settings);
     EXPECT_TRUE(settings_store_load(&store, &settings));
@@ -1073,6 +1107,7 @@ static void test_settings_corrupt_and_interrupted_files(void)
     SDL_strlcpy(store.video_device_name, "New", sizeof(store.video_device_name));
     EXPECT_TRUE(settings_store_save(&store, &settings));
     EXPECT_TRUE(!path_exists(temporary_path));
+    SDL_RemovePath(leftover_path);
     settings_store_free(&store);
     settings_store_init(&store, path);
     settings_set_defaults(&settings);
@@ -1106,6 +1141,106 @@ static void test_settings_corrupt_and_interrupted_files(void)
     EXPECT_TRUE(!settings_store_load(&store, &settings));
     EXPECT_TRUE(path_exists(backup_path));
     settings_store_free(&store);
+}
+
+// Two instances share one settings file (issue 64). Each save keeps the other's edits.
+static DeviceProfile* find_profile(SettingsStore* store, const char* name)
+{
+    for (int profile_index = 0; profile_index < store->profile_count; ++profile_index)
+    {
+        if (SDL_strcmp(store->profiles[profile_index].name, name) == 0)
+        {
+            return &store->profiles[profile_index];
+        }
+    }
+    return NULL;
+}
+
+static void remove_profile(SettingsStore* store, const char* name)
+{
+    DeviceProfile* profile = find_profile(store, name);
+    if (profile != NULL)
+    {
+        const int profile_index = (int)(profile - store->profiles);
+        SDL_memmove(profile, profile + 1, (size_t)(store->profile_count - profile_index - 1) * sizeof(DeviceProfile));
+        --store->profile_count;
+    }
+}
+
+static void test_settings_two_instances(void)
+{
+    char folder[512];
+    char path[600];
+    settings_test_paths("two_instances", folder, sizeof(folder), path, sizeof(path));
+    EXPECT_TRUE(write_text_file(path, "{\"version\": 1, \"screenshot_folder\": \"S0\", \"profile_use_counter\": 3,"
+                                      " \"profiles\": ["
+                                      "{\"name\": \"Card A\", \"device\": \"Card A\", \"last_used\": 1, \"audio_delay_ms\": 10},"
+                                      "{\"name\": \"Card B\", \"device\": \"Card B\", \"last_used\": 2, \"audio_delay_ms\": 20},"
+                                      "{\"name\": \"Old\", \"device\": \"Card A\", \"last_used\": 3, \"audio_delay_ms\": 30}]}"));
+
+    SettingsStore first_store;
+    SettingsStore second_store;
+    Settings first;
+    Settings second;
+    settings_store_init(&first_store, path);
+    settings_store_init(&second_store, path);
+    settings_set_defaults(&first);
+    settings_set_defaults(&second);
+    EXPECT_TRUE(settings_store_load(&first_store, &first));
+    EXPECT_TRUE(settings_store_load(&second_store, &second));
+    EXPECT_TRUE(first_store.profile_count == 3 && second_store.profile_count == 3);
+
+    // Nothing changed on disk: a save writes this instance's values as they are.
+    first.overlay_visible = false;
+    EXPECT_TRUE(settings_store_save(&first_store, &first));
+
+    // The first instance edits its card's profile and deletes one. The second edits its own card's
+    // profile, a field and renames Old, starting from the file as it was before the first saved.
+    find_profile(&first_store, "Card A")->audio_delay_ms = 111;
+    remove_profile(&first_store, "Old");
+    first_store.use_counter = 5;
+    EXPECT_TRUE(settings_store_save(&first_store, &first));
+    find_profile(&second_store, "Card B")->audio_delay_ms = 222;
+    SDL_strlcpy(second.screenshot_folder, "S1", sizeof(second.screenshot_folder));
+    DeviceProfile* renamed = find_profile(&second_store, "Old");
+    EXPECT_TRUE(renamed != NULL);
+    if (renamed != NULL)
+    {
+        SDL_strlcpy(renamed->name, "New", sizeof(renamed->name));
+    }
+    EXPECT_TRUE(settings_store_save(&second_store, &second));
+
+    // The second instance renamed Old to New: its own edit (New) wins, and the first's delete of the
+    // unchanged Old stands.
+    SettingsStore check_store;
+    Settings check;
+    settings_store_init(&check_store, path);
+    settings_set_defaults(&check);
+    EXPECT_TRUE(settings_store_load(&check_store, &check));
+    EXPECT_TRUE(check_store.profile_count == 3);
+    EXPECT_TRUE(find_profile(&check_store, "Card A") != NULL && find_profile(&check_store, "Card A")->audio_delay_ms == 111);
+    EXPECT_TRUE(find_profile(&check_store, "Card B") != NULL && find_profile(&check_store, "Card B")->audio_delay_ms == 222);
+    EXPECT_TRUE(find_profile(&check_store, "New") != NULL && find_profile(&check_store, "Old") == NULL);
+    EXPECT_TRUE(!check.overlay_visible && SDL_strcmp(check.screenshot_folder, "S1") == 0);
+    EXPECT_TRUE(check_store.use_counter == 5);
+    settings_store_free(&check_store);
+
+    // A later save from the first instance, which still holds the old Card B and S0 in memory, keeps
+    // the second's values because the first never changed them.
+    first.fullscreen = true;
+    EXPECT_TRUE(settings_store_save(&first_store, &first));
+    settings_store_init(&check_store, path);
+    settings_set_defaults(&check);
+    EXPECT_TRUE(settings_store_load(&check_store, &check));
+    EXPECT_TRUE(check_store.profile_count == 3 && find_profile(&check_store, "New") != NULL);
+    EXPECT_TRUE(find_profile(&check_store, "Card B") != NULL && find_profile(&check_store, "Card B")->audio_delay_ms == 222);
+    EXPECT_TRUE(check.fullscreen && SDL_strcmp(check.screenshot_folder, "S1") == 0);
+    settings_store_free(&check_store);
+
+    settings_store_free(&first_store);
+    settings_store_free(&second_store);
+    SDL_RemovePath(path);
+    SDL_RemovePath(folder);
 }
 
 static void test_settings_profiles(void)
@@ -1747,8 +1882,10 @@ int main(int argc, char* argv[])
     test_command_line();
     test_screenshot_file_path();
     test_device_name_matching();
+    test_device_claims();
     test_settings_round_trip();
     test_settings_corrupt_and_interrupted_files();
+    test_settings_two_instances();
     test_settings_profiles();
     test_device_quirks();
     test_replay_still();
