@@ -17,6 +17,9 @@
 #define DEVICE_NAME_CAPACITY 128
 #define PROFILE_NAME_CAPACITY 64
 #define SCREENSHOT_FOLDER_CAPACITY 512
+// The user's UI scale multiplier, on top of the display's content scale.
+#define UI_SCALE_MIN 0.5f
+#define UI_SCALE_MAX 3.0f
 
 // One-shot profile actions from the overlay. settings_store_apply_changes performs and clears them.
 typedef enum ProfileRequest
@@ -42,6 +45,7 @@ typedef struct Settings
     bool fullscreen;                    // F11 and Alt+Enter toggle this.
     bool exclusive_fullscreen;          // Kind used when fullscreen: false = borderless, true = exclusive.
     RenderScaling scaling;              // Upscale filter and FSR 1 sharpness (ADR 0007). Global, not per profile.
+    float ui_scale;                     // Multiplier on the display's content scale. 1 = follow the OS.
     char screenshot_folder[SCREENSHOT_FOLDER_CAPACITY]; // Empty = settings_default_screenshot_folder.
     // Profiles (issue #11). manual_mode, the two overrides, audio_delay_ms and picture above are the live copy
     // of the active profile's values.
@@ -54,6 +58,12 @@ typedef struct Settings
 } Settings;
 
 void settings_set_defaults(Settings* settings);
+
+// Scale for ImGui sizes and fonts, in window coordinates. display_scale and pixel_density are SDL's for
+// the window: on Windows and X11 the density is 1 and the display scale carries the OS setting, on macOS
+// and Wayland the framebuffer scale already covers the density, so only their ratio applies. Clamped to
+// [UI_SCALE_MIN, 4 * UI_SCALE_MAX] so a bad value from the OS or the file cannot make the UI unusable.
+float settings_effective_ui_scale(float display_scale, float pixel_density, float user_scale);
 
 // Screenshots (issue #14). The default folder is "Capture Viewer" in the user's Pictures folder, or in
 // the app's preferences folder where the OS has no Pictures folder. Returns false when neither exists.

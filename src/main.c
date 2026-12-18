@@ -116,6 +116,11 @@ typedef struct App
     // Hover controls (issue #49): shown while the mouse moves, until then.
     Uint64 hover_controls_until_ns; // 0 = hidden.
     HoverControlsAction hover_controls_action;
+    // UI scale (issue #63). The style before scaling, since ScaleAllSizes multiplies what is there.
+    float ui_scale;      // Applied scale, 0 before the first apply.
+    ImGuiStyle base_style;
+    ImFont* bitmap_font; // Loaded on first use. Pixel-clean at 13 px only.
+    ImFont* vector_font; // Loaded on first use. Sharp at larger sizes.
 
     // Command line test run.
     const CommandLineOptions* options;
@@ -522,6 +527,52 @@ static void app_apply_window_mode(App* app)
     }
 }
 
+// Sizes and fonts follow the display's content scale times the user's multiplier. Runs between frames
+// only: at startup, on a settings change and on SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED.
+static void app_apply_ui_scale(App* app)
+{
+    if (!app->imgui_ready)
+    {
+        return;
+    }
+    const float display_scale = SDL_GetWindowDisplayScale(app->window);
+    const float pixel_density = SDL_GetWindowPixelDensity(app->window);
+    const float scale = settings_effective_ui_scale(display_scale, pixel_density, app->settings.ui_scale);
+    if (scale == app->ui_scale)
+    {
+        return;
+    }
+    ImGuiStyle* style = igGetStyle();
+    *style = app->base_style;
+    ImGuiStyle_ScaleAllSizes(style, scale);
+    style->FontScaleDpi = scale;
+
+    // Font size in framebuffer pixels decides the font, with the threshold ImGui's AddFontDefault uses.
+    ImGuiIO* io = igGetIO_Nil();
+    const float font_pixels = 13.0f * scale * (pixel_density > 0.0f ? pixel_density : 1.0f);
+    const bool wants_vector = font_pixels >= 15.0f;
+    ImFont** font_slot = wants_vector ? &app->vector_font : &app->bitmap_font;
+    if (*font_slot == NULL)
+    {
+        *font_slot = wants_vector ? ImFontAtlas_AddFontDefaultVector(io->Fonts, NULL)
+                                  : ImFontAtlas_AddFontDefaultBitmap(io->Fonts, NULL);
+    }
+    if (*font_slot != NULL)
+    {
+        io->FontDefault = *font_slot;
+    }
+    else
+    {
+        LOG_WARNING(LOG_CHANNEL_RENDER, "Default %s font failed to load, keeping the current font",
+                    wants_vector ? "vector" : "bitmap");
+    }
+
+    LOG_INFO(LOG_CHANNEL_RENDER, "UI scale %.2f (display %.2f, pixel density %.2f, user %.2f), %s font", scale,
+             display_scale, pixel_density, app->settings.ui_scale, wants_vector ? "vector" : "bitmap");
+    app->ui_scale = scale;
+    app->window_needs_redraw = true;
+}
+
 // Settings diff (ADR 0005). Every side effect of a settings change happens here.
 
 static void settings_apply_changes(App* app)
@@ -623,6 +674,11 @@ static void settings_apply_changes(App* app)
         (settings->fullscreen && settings->exclusive_fullscreen != previous->exclusive_fullscreen))
     {
         app_apply_window_mode(app);
+    }
+
+    if (settings->ui_scale != previous->ui_scale)
+    {
+        app_apply_ui_scale(app);
     }
 
     if (settings->overlay_visible != previous->overlay_visible)
@@ -1117,6 +1173,10 @@ static void app_handle_event(App* app, const SDL_Event* event)
             app->hover_controls_until_ns = 1; // Expires on the next check.
         }
         break;
+    case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+        // Moved to another monitor, or the OS scaling setting changed.
+        app_apply_ui_scale(app);
+        break;
     case SDL_EVENT_WINDOW_EXPOSED:
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
     case SDL_EVENT_WINDOW_RESTORED:
@@ -1403,6 +1463,7 @@ static bool app_init_imgui(App* app)
     style->WindowRounding = 6.0f;
     style->FrameRounding = 4.0f;
     style->WindowBorderSize = 0.0f;
+    app->base_style = *style;
     if (!ui_backend_init(app->window, app->render.device, render_swapchain_format(&app->render)))
     {
         LOG_ERROR(LOG_CHANNEL_RENDER, "ImGui backend init failed");
@@ -1516,6 +1577,7 @@ static bool app_init(App* app)
     {
         app_apply_window_mode(app); // Restores a saved fullscreen state.
     }
+    app_apply_ui_scale(app); // Before the first ImGui frame, so it starts at the right size.
     app->settings_previous = app->settings;
     app->capture_state = "No device";
     // The first loop iteration loads both catalogs, after SDL's startup burst of device-added events.
