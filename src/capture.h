@@ -31,6 +31,18 @@ typedef enum ColorMatrix
     COLOR_MATRIX_BT2020
 } ColorMatrix;
 
+// How the frame's pixels were compressed before they reached us. Deblocking (render.h) only applies
+// to JPEG sources.
+typedef enum CaptureCompression
+{
+    CAPTURE_COMPRESSION_NONE = 0,
+    CAPTURE_COMPRESSION_JPEG,         // Our MJPEG decode. The quantization tables come from the packet.
+    CAPTURE_COMPRESSION_JPEG_ASSUMED  // NV12 the OS likely decoded from MJPEG, or a packet without usable
+                                      // tables. The quantization tables are a typical quality-75 pair.
+} CaptureCompression;
+
+#define CAPTURE_JPEG_BLOCK_COEFFICIENTS 64
+
 // One decoded frame in semi-planar layout: a full-resolution luma plane and an interleaved
 // Cb/Cr plane at chroma resolution. NV12 arrives this way, YUY2, UYVY and planar MJPEG output are
 // converted to it on the capture thread so the GPU path has one layout.
@@ -46,10 +58,18 @@ typedef struct CaptureFrame
     int chroma_height;
     ColorRange reported_range;
     ColorMatrix reported_matrix;
+    CaptureCompression compression;
+    // JPEG quantization steps in natural (row-major) order, for the luma and the chroma components.
+    // Meaningful only when compression is not NONE.
+    Uint16 luma_quantization[CAPTURE_JPEG_BLOCK_COEFFICIENTS];
+    Uint16 chroma_quantization[CAPTURE_JPEG_BLOCK_COEFFICIENTS];
     Uint64 device_timestamp_ns;
     Uint64 acquired_ticks_ns;
     Uint64 ready_ticks_ns;
     Uint64 sequence;
+    // Empty MJPEG packets skipped since the capture thread started, counted like sequence. A device that
+    // pads its real frames with empty packets delivers sequence / (sequence + this) of its mode's rate.
+    Uint64 empty_packet_total;
 } CaptureFrame;
 
 #define CAPTURE_FRAME_POOL_SIZE 3
@@ -108,6 +128,16 @@ void capture_describe_mode(const SDL_CameraSpec* spec, char* buffer, size_t buff
 bool capture_frame_reserve(CaptureFrame* frame, int width, int height, int chroma_width, int chroma_height);
 void capture_convert_nv12(CaptureFrame* frame, const Uint8* pixels, int pitch, int width, int height);
 void capture_convert_packed_422(CaptureFrame* frame, const Uint8* pixels, int pitch, int width, int height, bool luma_first);
+
+// JPEG quantization tables of one packet: the luma table and the first chroma component's table, in
+// natural (row-major) order. A grayscale packet gives its one table for both. False when the packet
+// has no frame header before its scan, or names a table it does not define.
+bool capture_parse_jpeg_quantization(const Uint8* data, size_t size, Uint16 out_luma[CAPTURE_JPEG_BLOCK_COEFFICIENTS],
+                                     Uint16 out_chroma[CAPTURE_JPEG_BLOCK_COEFFICIENTS]);
+// The JPEG standard's example tables scaled to quality 75 (IJG scaling), close to what the Genki
+// ShadowCast sends. Used when the real tables are unknown.
+void capture_default_jpeg_quantization(Uint16 out_luma[CAPTURE_JPEG_BLOCK_COEFFICIENTS],
+                                       Uint16 out_chroma[CAPTURE_JPEG_BLOCK_COEFFICIENTS]);
 
 // CPU-side reads of a frame the main thread holds (its pool slot), for range detection and the
 // eyedropper. Coordinates are luma pixels and are clamped to the frame.
@@ -173,6 +203,7 @@ typedef struct CaptureRequest
 {
     SDL_CameraID camera_id;
     SDL_CameraSpec spec;
+    bool is_likely_decoded; // NV12 the OS likely decodes from MJPEG (capture_is_mode_likely_decoded).
 } CaptureRequest;
 
 typedef struct MjpegDecoder MjpegDecoder;
@@ -237,6 +268,10 @@ Uint64 capture_replay_frame_time_ns(const SDL_CameraSpec* spec, int frame_index)
 Uint64 capture_replay_audio_bytes_at(const CaptureReplaySource* source, Uint64 media_time_ns);
 // Row pitch of a raw NV12, YUY2 or UYVY frame of frame_size bytes. False when the size does not fit.
 bool capture_replay_raw_pitch(SDL_PixelFormat format, int width, int height, Uint32 frame_size, int* out_pitch);
+// False when an MJPEG packet reaches its end-of-image marker before any image scan, such as the 4-byte
+// start-then-end-of-image packets the Genki ShadowCast sends between real frames at 1080p60 (issue #55).
+// Anything malformed counts as having a scan, so the decoder still reports it.
+bool capture_mjpeg_packet_has_scan(const Uint8* data, size_t size);
 
 typedef struct CaptureContext
 {
@@ -258,8 +293,11 @@ typedef struct CaptureContext
     // Capture thread only.
     SDL_Camera* camera;
     SDL_CameraSpec active_spec;
+    bool active_is_likely_decoded;
     MjpegDecoder* mjpeg_decoder;
     Uint64 next_sequence;
+    Uint64 empty_packet_count;     // Since the thread started.
+    bool has_logged_empty_packet;  // Since the last open.
     // Replay playback, capture thread only.
     bool is_replay_open;
     SDL_IOStream* replay_file;
@@ -276,7 +314,39 @@ typedef struct CaptureContext
 bool capture_start(CaptureContext* context, Uint32 wake_event_type, const CaptureReplaySource* replay_source);
 void capture_stop(CaptureContext* context);
 // Returns false when an earlier command is still pending. The caller retries on a later frame.
-bool capture_request_open(CaptureContext* context, SDL_CameraID camera_id, const SDL_CameraSpec* spec);
+// is_likely_decoded marks NV12 frames of this mode as JPEG_ASSUMED.
+bool capture_request_open(CaptureContext* context, SDL_CameraID camera_id, const SDL_CameraSpec* spec,
+                          bool is_likely_decoded);
 bool capture_request_close(CaptureContext* context);
 CaptureFrame* capture_take_latest_frame(CaptureContext* context);
 bool capture_has_mjpeg_support(void);
+
+// Device claims between viewer instances (issue 64)
+//
+// Several instances may run at once, each on its own video device. An instance claims the device it
+// opens, so another instance does not open it too: on Windows a second open of a camera can succeed
+// through camera sharing and then deliver frames it cannot decode. The claim is a named mutex on
+// Windows and an flock on a lock file in the settings folder elsewhere. The OS drops both when the
+// process exits, crashed or not.
+
+typedef struct CaptureDeviceClaim
+{
+    Uint64 key; // 0 = nothing claimed.
+#ifdef _WIN32
+    void* mutex;
+#else
+    int lock_file; // Valid only while key is not 0.
+#endif
+} CaptureDeviceClaim;
+
+// Identifies a device across processes by its name and its position among devices with that name.
+// Ceiling: two identical units are told apart only by SDL's enumeration order, which every process
+// sees the same while nothing is plugged in or out. Upgrade: a per-unit ID, if SDL ever exposes one.
+Uint64 capture_device_claim_key(const char* device_name, int same_name_index);
+// Claims key, then releases the earlier claim. Returns false and keeps the earlier claim when another
+// instance holds key or the claim could not be made.
+bool capture_claim_device(CaptureDeviceClaim* claim, Uint64 key);
+void capture_release_device_claim(CaptureDeviceClaim* claim);
+// True when some instance holds key. The caller's own claim reads as held too, so callers skip their
+// own key.
+bool capture_is_device_claimed(Uint64 key);

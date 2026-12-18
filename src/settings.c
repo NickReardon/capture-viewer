@@ -20,7 +20,21 @@ void settings_set_defaults(Settings* settings)
     SDL_zerop(settings);
     settings->audio_input_follows_camera = true;
     settings->overlay_visible = true;
+    settings->scaling.filter = RENDER_FILTER_BILINEAR;
+    settings->scaling.sharpness_stops = RENDER_FSR_SHARPNESS_DEFAULT_STOPS;
+    settings->scaling.deblock = RENDER_DEBLOCK_OFF;
+    settings->scaling.deblock_strength = RENDER_DEBLOCK_STRENGTH_DEFAULT;
+    settings->scaling.temporal_strength = RENDER_TEMPORAL_STRENGTH_DEFAULT;
+    settings->ui_scale = 1.0f;
+    picture_adjustments_set_defaults(&settings->picture);
     settings->active_profile_index = -1;
+}
+
+float settings_effective_ui_scale(float display_scale, float pixel_density, float user_scale)
+{
+    const float content_scale = display_scale > 0.0f && pixel_density > 0.0f ? display_scale / pixel_density : 1.0f;
+    const float user = user_scale >= UI_SCALE_MIN && user_scale <= UI_SCALE_MAX ? user_scale : 1.0f;
+    return SDL_clamp(content_scale * user, UI_SCALE_MIN, 4.0f * UI_SCALE_MAX);
 }
 
 bool settings_default_screenshot_folder(char* out_folder, size_t out_folder_size)
@@ -254,6 +268,13 @@ void device_catalog_refresh_cameras(DeviceCatalog* catalog, float display_refres
                 if (device_catalog_load_camera(&catalog->cameras[catalog->camera_count], camera_ids[camera_index],
                                                display_refresh_hz, store))
                 {
+                    CameraEntry* camera = &catalog->cameras[catalog->camera_count];
+                    int same_name_index = 0;
+                    for (int earlier_index = 0; earlier_index < catalog->camera_count; ++earlier_index)
+                    {
+                        same_name_index += SDL_strcmp(catalog->cameras[earlier_index].name, camera->name) == 0 ? 1 : 0;
+                    }
+                    camera->claim_key = capture_device_claim_key(camera->name, same_name_index);
                     ++catalog->camera_count;
                 }
             }
@@ -396,11 +417,11 @@ bool device_catalog_has_playback_device(const DeviceCatalog* catalog, SDL_AudioD
     return device_catalog_has_audio_device(catalog->playback_devices, catalog->playback_device_count, device_id);
 }
 
-const CameraEntry* device_catalog_find_camera_by_name(const DeviceCatalog* catalog, const char* name)
+const CameraEntry* device_catalog_find_free_camera_by_name(const DeviceCatalog* catalog, const char* name)
 {
     for (int camera_index = 0; camera_index < catalog->camera_count; ++camera_index)
     {
-        if (SDL_strcmp(catalog->cameras[camera_index].name, name) == 0)
+        if (!catalog->cameras[camera_index].is_claimed_elsewhere && SDL_strcmp(catalog->cameras[camera_index].name, name) == 0)
         {
             return &catalog->cameras[camera_index];
         }
@@ -474,6 +495,15 @@ const char* const command_line_usage =
     "  --range auto|limited|full    Color range override\n"
     "  --matrix auto|601|709|2020   Color matrix override\n"
     "  --audio-delay <ms>           Audio delay, 0-500\n"
+    "  --filter bilinear|nearest|lanczos|fsr1\n"
+    "                               Scaling filter. FSR 1 applies only when the window enlarges the frame\n"
+    "  --fit fit|fill|stretch|integer|1:1\n"
+    "                               Where the frame goes in the window (default fit)\n"
+    "  --deblock off|edge|dct-fast|dct-high\n"
+    "                               Remove JPEG blocking from MJPEG and OS-decoded modes\n"
+    "  --deblock-strength <x>       Deblock strength, 0.25-3 (default 1)\n"
+    "  --temporal-denoise <x>       Blend still areas with earlier frames, strength 0.01-1\n"
+    "  --sharpen <stops>            Sharpen (RCAS) without FSR 1 enlarging, 0 = sharpest, up to 2\n"
     "  --no-overlay                 Start with the overlay hidden\n"
     "  --undo-range-switch          Test: undo an automatic switch to full range 1 s after it happens\n"
     "  --run-seconds <s>            Run for <s> seconds after the mode opens, print a summary line, exit\n"
@@ -487,6 +517,66 @@ const char* const command_line_usage =
     "  --help                       Show this text\n"
     "Exit codes: 0 ok, 1 startup failure, 2 bad arguments or no matching device or mode,\n"
     "            3 mode delivered under 80% of its frame rate, 4 no frames or screenshot failed\n";
+
+static const char* const settings_deblock_tokens[RENDER_DEBLOCK_COUNT] = {"off", "edge", "dct-fast", "dct-high"};
+
+const char* settings_deblock_token(RenderDeblock deblock)
+{
+    return deblock >= RENDER_DEBLOCK_OFF && deblock < RENDER_DEBLOCK_COUNT ? settings_deblock_tokens[deblock] : "off";
+}
+
+bool settings_parse_deblock_token(const char* text, RenderDeblock* out_deblock)
+{
+    for (int deblock = 0; deblock < RENDER_DEBLOCK_COUNT; ++deblock)
+    {
+        if (SDL_strcasecmp(text, settings_deblock_tokens[deblock]) == 0)
+        {
+            *out_deblock = (RenderDeblock)deblock;
+            return true;
+        }
+    }
+    return false;
+}
+
+static const char* const settings_filter_tokens[RENDER_FILTER_COUNT] = {"bilinear", "nearest", "lanczos", "fsr1"};
+
+const char* settings_filter_token(RenderFilter filter)
+{
+    return filter >= RENDER_FILTER_BILINEAR && filter < RENDER_FILTER_COUNT ? settings_filter_tokens[filter] : "bilinear";
+}
+
+bool settings_parse_filter_token(const char* text, RenderFilter* out_filter)
+{
+    for (int filter = 0; filter < RENDER_FILTER_COUNT; ++filter)
+    {
+        if (SDL_strcasecmp(text, settings_filter_tokens[filter]) == 0)
+        {
+            *out_filter = (RenderFilter)filter;
+            return true;
+        }
+    }
+    return false;
+}
+
+static const char* const settings_fit_mode_tokens[RENDER_FIT_MODE_COUNT] = {"fit", "fill", "stretch", "integer", "1:1"};
+
+const char* settings_fit_mode_token(RenderFitMode fit_mode)
+{
+    return fit_mode >= RENDER_FIT_MODE_FIT && fit_mode < RENDER_FIT_MODE_COUNT ? settings_fit_mode_tokens[fit_mode] : "fit";
+}
+
+bool settings_parse_fit_mode_token(const char* text, RenderFitMode* out_fit_mode)
+{
+    for (int fit_mode = 0; fit_mode < RENDER_FIT_MODE_COUNT; ++fit_mode)
+    {
+        if (SDL_strcasecmp(text, settings_fit_mode_tokens[fit_mode]) == 0)
+        {
+            *out_fit_mode = (RenderFitMode)fit_mode;
+            return true;
+        }
+    }
+    return false;
+}
 
 static bool settings_parse_float(const char* text, float minimum, float maximum, float* out_value)
 {
@@ -630,7 +720,8 @@ const char* settings_matrix_token(ColorMatrix matrix)
 static bool settings_option_takes_value(const char* argument)
 {
     static const char* const options_with_values[] = {
-        "--device", "--mode", "--range", "--matrix", "--audio-delay", "--run-seconds", "--run-recoveries",
+        "--device", "--mode", "--range", "--matrix", "--audio-delay", "--filter", "--fit", "--deblock", "--deblock-strength",
+        "--temporal-denoise", "--sharpen", "--run-seconds", "--run-recoveries",
         "--screenshot", "--screenshot-window", "--screenshot-after", "--dump-yuv", "--input-frame", "--replay", "--replay-end",
     };
     for (size_t option_index = 0; option_index < SDL_arraysize(options_with_values); ++option_index)
@@ -648,6 +739,7 @@ bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_
 {
     SDL_zerop(out_options);
     out_options->audio_delay_ms = -1;
+    out_options->sharpen_stops = -1.0f;
     out_options->screenshot_after_seconds = 3.0f;
     error_message[0] = '\0';
 
@@ -727,6 +819,34 @@ bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_
             float delay_ms = 0.0f;
             is_valid = settings_parse_float(value, 0.0f, (float)AUDIO_MAX_DELAY_MS, &delay_ms);
             out_options->audio_delay_ms = (int)delay_ms;
+        }
+        else if (SDL_strcmp(argument, "--filter") == 0)
+        {
+            is_valid = settings_parse_filter_token(value, &out_options->filter);
+            out_options->has_filter = is_valid;
+        }
+        else if (SDL_strcmp(argument, "--fit") == 0)
+        {
+            is_valid = settings_parse_fit_mode_token(value, &out_options->fit_mode);
+            out_options->has_fit_mode = is_valid;
+        }
+        else if (SDL_strcmp(argument, "--deblock") == 0)
+        {
+            is_valid = settings_parse_deblock_token(value, &out_options->deblock);
+            out_options->has_deblock = is_valid;
+        }
+        else if (SDL_strcmp(argument, "--deblock-strength") == 0)
+        {
+            is_valid = settings_parse_float(value, RENDER_DEBLOCK_STRENGTH_MIN, RENDER_DEBLOCK_STRENGTH_MAX,
+                                            &out_options->deblock_strength);
+        }
+        else if (SDL_strcmp(argument, "--temporal-denoise") == 0)
+        {
+            is_valid = settings_parse_float(value, 0.01f, 1.0f, &out_options->temporal_strength);
+        }
+        else if (SDL_strcmp(argument, "--sharpen") == 0)
+        {
+            is_valid = settings_parse_float(value, 0.0f, RENDER_FSR_SHARPNESS_MAX_STOPS, &out_options->sharpen_stops);
         }
         else if (SDL_strcmp(argument, "--run-seconds") == 0)
         {
@@ -824,6 +944,8 @@ void settings_store_free(SettingsStore* store)
     store->slow_modes = NULL;
     store->slow_mode_count = 0;
     store->slow_mode_capacity = 0;
+    cJSON_Delete(store->saved_tree);
+    store->saved_tree = NULL;
 }
 
 void settings_store_mark_dirty(SettingsStore* store, Uint64 now_ns)
@@ -1018,6 +1140,7 @@ static int settings_store_add_profile(SettingsStore* store, const char* base_nam
     }
     DeviceProfile* profile = &store->profiles[store->profile_count];
     SDL_zerop(profile);
+    picture_adjustments_set_defaults(&profile->picture);
     const char* base = base_name[0] != '\0' ? base_name : "Profile";
     SDL_strlcpy(profile->name, base, sizeof(profile->name));
     for (int suffix = 2; settings_store_has_profile_name(store, profile->name); ++suffix)
@@ -1040,6 +1163,7 @@ static void settings_store_copy_to_profile(DeviceProfile* profile, const Setting
     profile->range_override = settings->range_override;
     profile->matrix_override = settings->matrix_override;
     profile->audio_delay_ms = settings->audio_delay_ms;
+    profile->picture = settings->picture;
 }
 
 static void settings_store_mark_used(SettingsStore* store, DeviceProfile* profile, const char* device_name)
@@ -1054,6 +1178,7 @@ static void settings_reset_device_values(Settings* settings)
     settings->range_override = COLOR_RANGE_UNKNOWN;
     settings->matrix_override = COLOR_MATRIX_UNKNOWN;
     settings->audio_delay_ms = 0;
+    picture_adjustments_set_defaults(&settings->picture);
 }
 
 static void settings_store_load_profile(SettingsStore* store, Settings* settings, const CameraEntry* camera)
@@ -1063,6 +1188,7 @@ static void settings_store_load_profile(SettingsStore* store, Settings* settings
     settings->range_override = profile->range_override;
     settings->matrix_override = profile->matrix_override;
     settings->audio_delay_ms = profile->audio_delay_ms;
+    settings->picture = profile->picture;
     SDL_strlcpy(settings->profile_name, profile->name, sizeof(settings->profile_name));
     // The file does not store the colorspace SDL reports, so match on the rest and take the device's spec.
     const SDL_CameraSpec* wanted = &profile->manual_mode;
@@ -1093,7 +1219,8 @@ static bool settings_device_values_differ(const Settings* left, const Settings* 
 {
     return SDL_memcmp(&left->manual_mode, &right->manual_mode, sizeof(SDL_CameraSpec)) != 0 ||
            left->range_override != right->range_override || left->matrix_override != right->matrix_override ||
-           left->audio_delay_ms != right->audio_delay_ms;
+           left->audio_delay_ms != right->audio_delay_ms ||
+           !picture_adjustments_equal(&left->picture, &right->picture);
 }
 
 // Empty for none, system default or a device no longer present.
@@ -1140,7 +1267,9 @@ void settings_store_apply_changes(SettingsStore* store, Settings* settings, cons
         settings_store_record_device_names(store, settings, previous, catalog, camera, now_ns);
     }
     if (settings->audio_input_follows_camera != previous->audio_input_follows_camera ||
-        settings->overlay_visible != previous->overlay_visible ||
+        settings->overlay_visible != previous->overlay_visible || settings->fullscreen != previous->fullscreen ||
+        settings->exclusive_fullscreen != previous->exclusive_fullscreen || settings->ui_scale != previous->ui_scale ||
+        !render_scaling_equals(&settings->scaling, &previous->scaling) ||
         SDL_strcmp(settings->screenshot_folder, previous->screenshot_folder) != 0)
     {
         settings_store_mark_dirty(store, now_ns);
@@ -1323,6 +1452,43 @@ static cJSON* settings_slow_mode_to_json(const SlowMode* slow_mode)
     return object;
 }
 
+// Picture adjustment fields as the settings file names them, in PictureAdjustments order.
+static const char* const picture_field_keys[] = {"red_gain", "green_gain", "blue_gain", "brightness",
+                                                 "contrast", "saturation", "gamma"};
+#define PICTURE_FIELD_COUNT 7
+SDL_COMPILE_TIME_ASSERT(picture_field_keys, SDL_arraysize(picture_field_keys) == PICTURE_FIELD_COUNT);
+
+static void settings_picture_fields(PictureAdjustments* picture, float* out_fields[PICTURE_FIELD_COUNT])
+{
+    out_fields[0] = &picture->red_gain;
+    out_fields[1] = &picture->green_gain;
+    out_fields[2] = &picture->blue_gain;
+    out_fields[3] = &picture->brightness;
+    out_fields[4] = &picture->contrast;
+    out_fields[5] = &picture->saturation;
+    out_fields[6] = &picture->gamma;
+}
+
+static bool settings_add_picture_to_object(cJSON* object, const PictureAdjustments* picture)
+{
+    cJSON* picture_object = cJSON_AddObjectToObject(object, "picture");
+    if (picture_object == NULL)
+    {
+        return false;
+    }
+    PictureAdjustments copy = *picture;
+    float* fields[PICTURE_FIELD_COUNT];
+    settings_picture_fields(&copy, fields);
+    for (int field_index = 0; field_index < PICTURE_FIELD_COUNT; ++field_index)
+    {
+        if (cJSON_AddNumberToObject(picture_object, picture_field_keys[field_index], (double)*fields[field_index]) == NULL)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 static cJSON* settings_profile_to_json(const DeviceProfile* profile)
 {
     cJSON* object = cJSON_CreateObject();
@@ -1335,7 +1501,8 @@ static cJSON* settings_profile_to_json(const DeviceProfile* profile)
                  cJSON_AddNumberToObject(object, "last_used", (double)profile->last_used) != NULL &&
                  cJSON_AddStringToObject(object, "range", settings_range_token(profile->range_override)) != NULL &&
                  cJSON_AddStringToObject(object, "matrix", settings_matrix_token(profile->matrix_override)) != NULL &&
-                 cJSON_AddNumberToObject(object, "audio_delay_ms", profile->audio_delay_ms) != NULL;
+                 cJSON_AddNumberToObject(object, "audio_delay_ms", profile->audio_delay_ms) != NULL &&
+                 settings_add_picture_to_object(object, &profile->picture);
     if (built && profile->manual_mode.format == SDL_PIXELFORMAT_UNKNOWN)
     {
         built = cJSON_AddNullToObject(object, "mode") != NULL; // Auto.
@@ -1352,10 +1519,9 @@ static cJSON* settings_profile_to_json(const DeviceProfile* profile)
     return object;
 }
 
-// Returns a string from cJSON_Print, freed with cJSON_free, or NULL when out of memory.
-static char* settings_store_to_json(const SettingsStore* store, const Settings* settings)
+// Returns the file contents as a tree, freed with cJSON_Delete, or NULL when out of memory.
+static cJSON* settings_store_to_tree(const SettingsStore* store, const Settings* settings)
 {
-    char* text = NULL;
     cJSON* root = cJSON_CreateObject();
     if (root == NULL)
     {
@@ -1368,7 +1534,18 @@ static char* settings_store_to_json(const SettingsStore* store, const Settings* 
         cJSON_AddStringToObject(root, "audio_input", store->audio_input_name) != NULL &&
         cJSON_AddStringToObject(root, "audio_output", store->audio_output_name) != NULL &&
         cJSON_AddBoolToObject(root, "overlay_visible", settings->overlay_visible) != NULL &&
+        cJSON_AddBoolToObject(root, "fullscreen", settings->fullscreen) != NULL &&
+        cJSON_AddBoolToObject(root, "exclusive_fullscreen", settings->exclusive_fullscreen) != NULL &&
+        cJSON_AddNumberToObject(root, "ui_scale", (double)settings->ui_scale) != NULL &&
         cJSON_AddStringToObject(root, "screenshot_folder", settings->screenshot_folder) != NULL &&
+        cJSON_AddStringToObject(root, "fit_mode", settings_fit_mode_token(settings->scaling.fit_mode)) != NULL &&
+        cJSON_AddStringToObject(root, "upscale_filter", settings_filter_token(settings->scaling.filter)) != NULL &&
+        cJSON_AddNumberToObject(root, "fsr_sharpness_stops", (double)settings->scaling.sharpness_stops) != NULL &&
+        cJSON_AddBoolToObject(root, "sharpen", settings->scaling.sharpen) != NULL &&
+        cJSON_AddStringToObject(root, "deblock", settings_deblock_token(settings->scaling.deblock)) != NULL &&
+        cJSON_AddNumberToObject(root, "deblock_strength", (double)settings->scaling.deblock_strength) != NULL &&
+        cJSON_AddBoolToObject(root, "temporal_denoise", settings->scaling.temporal_denoise) != NULL &&
+        cJSON_AddNumberToObject(root, "temporal_strength", (double)settings->scaling.temporal_strength) != NULL &&
         cJSON_AddNumberToObject(root, "profile_use_counter", (double)store->use_counter) != NULL;
     cJSON* profiles = built ? cJSON_AddArrayToObject(root, "profiles") : NULL;
     if (profiles == NULL)
@@ -1398,11 +1575,11 @@ static char* settings_store_to_json(const SettingsStore* store, const Settings* 
             goto cleanup;
         }
     }
-    text = cJSON_Print(root);
+    return root;
 
 cleanup:
     cJSON_Delete(root);
-    return text;
+    return NULL;
 }
 
 // Field readers keep the default and log a warning when a field is present with the wrong type or value.
@@ -1454,6 +1631,32 @@ static bool settings_json_read_number(const cJSON* object, const char* key, doub
     }
     *out_value = item->valuedouble;
     return true;
+}
+
+// Missing fields keep their defaults, out-of-range values are clamped.
+static void settings_json_read_picture(const cJSON* object, PictureAdjustments* out_picture)
+{
+    const cJSON* picture_object = cJSON_GetObjectItemCaseSensitive(object, "picture");
+    if (picture_object == NULL)
+    {
+        return;
+    }
+    if (!cJSON_IsObject(picture_object))
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings field 'picture' is not an object, ignored");
+        return;
+    }
+    float* fields[PICTURE_FIELD_COUNT];
+    settings_picture_fields(out_picture, fields);
+    for (int field_index = 0; field_index < PICTURE_FIELD_COUNT; ++field_index)
+    {
+        double number = 0.0;
+        if (settings_json_read_number(picture_object, picture_field_keys[field_index], -1000.0, 1000.0, &number))
+        {
+            *fields[field_index] = (float)number;
+        }
+    }
+    picture_adjustments_clamp(out_picture);
 }
 
 // Reads the "mode" object. Returns false and leaves out_mode as it was when it is absent, null or invalid.
@@ -1515,6 +1718,7 @@ static void settings_json_read_profile(SettingsStore* store, const cJSON* object
     {
         profile->audio_delay_ms = (int)number;
     }
+    settings_json_read_picture(object, &profile->picture);
     char token[16] = "";
     settings_json_read_string(object, "range", token, sizeof(token));
     if (token[0] != '\0' && !settings_parse_range_token(token, &profile->range_override))
@@ -1584,7 +1788,53 @@ static bool settings_store_from_json(SettingsStore* store, Settings* settings, c
     settings_json_read_string(root, "audio_input", store->audio_input_name, sizeof(store->audio_input_name));
     settings_json_read_string(root, "audio_output", store->audio_output_name, sizeof(store->audio_output_name));
     settings_json_read_bool(root, "overlay_visible", &settings->overlay_visible);
+    settings_json_read_bool(root, "fullscreen", &settings->fullscreen);
+    settings_json_read_bool(root, "exclusive_fullscreen", &settings->exclusive_fullscreen);
+    double ui_scale = 0.0;
+    if (settings_json_read_number(root, "ui_scale", (double)UI_SCALE_MIN, (double)UI_SCALE_MAX, &ui_scale))
+    {
+        settings->ui_scale = (float)ui_scale;
+    }
     settings_json_read_string(root, "screenshot_folder", settings->screenshot_folder, sizeof(settings->screenshot_folder));
+    char filter_token[16] = "";
+    settings_json_read_string(root, "upscale_filter", filter_token, sizeof(filter_token));
+    if (filter_token[0] != '\0' && !settings_parse_filter_token(filter_token, &settings->scaling.filter))
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings field 'upscale_filter' is '%s', not bilinear, nearest, lanczos or fsr1, ignored",
+                    filter_token);
+    }
+    char fit_mode_token[16] = "";
+    settings_json_read_string(root, "fit_mode", fit_mode_token, sizeof(fit_mode_token));
+    if (fit_mode_token[0] != '\0' && !settings_parse_fit_mode_token(fit_mode_token, &settings->scaling.fit_mode))
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings field 'fit_mode' is '%s', not fit, fill, stretch, integer or 1:1, ignored",
+                    fit_mode_token);
+    }
+    double sharpness_stops = 0.0;
+    if (settings_json_read_number(root, "fsr_sharpness_stops", 0.0, (double)RENDER_FSR_SHARPNESS_MAX_STOPS, &sharpness_stops))
+    {
+        settings->scaling.sharpness_stops = (float)sharpness_stops;
+    }
+    settings_json_read_bool(root, "sharpen", &settings->scaling.sharpen);
+    char deblock_token[16] = "";
+    settings_json_read_string(root, "deblock", deblock_token, sizeof(deblock_token));
+    if (deblock_token[0] != '\0' && !settings_parse_deblock_token(deblock_token, &settings->scaling.deblock))
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings field 'deblock' is '%s', not off, edge, dct-fast or dct-high, ignored",
+                    deblock_token);
+    }
+    double deblock_strength = 0.0;
+    if (settings_json_read_number(root, "deblock_strength", (double)RENDER_DEBLOCK_STRENGTH_MIN,
+                                  (double)RENDER_DEBLOCK_STRENGTH_MAX, &deblock_strength))
+    {
+        settings->scaling.deblock_strength = (float)deblock_strength;
+    }
+    settings_json_read_bool(root, "temporal_denoise", &settings->scaling.temporal_denoise);
+    double temporal_strength = 0.0;
+    if (settings_json_read_number(root, "temporal_strength", 0.0, 1.0, &temporal_strength))
+    {
+        settings->scaling.temporal_strength = (float)temporal_strength;
+    }
     double counter = 0.0;
     if (settings_json_read_number(root, "profile_use_counter", 0.0, 9007199254740992.0, &counter))
     {
@@ -1622,7 +1872,14 @@ static bool settings_store_from_json(SettingsStore* store, Settings* settings, c
 
 // File
 
-bool settings_store_load(SettingsStore* store, Settings* settings)
+// Records what this instance holds now as the merge base for its next save.
+static void settings_store_remember_saved(SettingsStore* store, cJSON* tree)
+{
+    cJSON_Delete(store->saved_tree);
+    store->saved_tree = tree;
+}
+
+static bool settings_store_read_file(SettingsStore* store, Settings* settings)
 {
     if (store->path[0] == '\0')
     {
@@ -1674,14 +1931,219 @@ bool settings_store_load(SettingsStore* store, Settings* settings)
     return false;
 }
 
+bool settings_store_load(SettingsStore* store, Settings* settings)
+{
+    const bool loaded = settings_store_read_file(store, settings);
+    // The base is this build's view of the file, not its text. Saves read the disk file the same way,
+    // so a file that only differs in layout or in fields this build ignores does not count as edited.
+    settings_store_remember_saved(store, settings_store_to_tree(store, settings));
+    return loaded;
+}
+
+// Merge with the file on disk (several instances, issue 64)
+
+static bool settings_merge_is_profiles(const cJSON* array)
+{
+    return SDL_strcmp(array->string, "profiles") == 0;
+}
+
+// The item in array with the same key as item: the name for a profile, the device and mode for a slow
+// mode. NULL when array is NULL or holds no such item.
+static const cJSON* settings_merge_find(const cJSON* array, const cJSON* item, bool is_profile)
+{
+    if (!cJSON_IsArray(array))
+    {
+        return NULL;
+    }
+    const cJSON* candidate = NULL;
+    cJSON_ArrayForEach(candidate, array)
+    {
+        if (is_profile)
+        {
+            const char* name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(item, "name"));
+            const char* candidate_name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(candidate, "name"));
+            if (name != NULL && candidate_name != NULL && SDL_strcmp(name, candidate_name) == 0)
+            {
+                return candidate;
+            }
+            continue;
+        }
+        const char* device = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(item, "device"));
+        const char* candidate_device = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(candidate, "device"));
+        if (device != NULL && candidate_device != NULL && SDL_strcmp(device, candidate_device) == 0 &&
+            cJSON_Compare(cJSON_GetObjectItemCaseSensitive(item, "mode"),
+                          cJSON_GetObjectItemCaseSensitive(candidate, "mode"), true))
+        {
+            return candidate;
+        }
+    }
+    return NULL;
+}
+
+static bool settings_merge_is_unchanged(const cJSON* item, const cJSON* base_item)
+{
+    return base_item != NULL && cJSON_Compare(item, base_item, true);
+}
+
+// merged starts as a copy of ours. An item ours left as it was in base takes the disk version, or goes
+// when the disk no longer has it. An item only the disk has stays unless ours deleted it unchanged.
+static bool settings_merge_keyed_array(cJSON* merged, const cJSON* ours, const cJSON* base, const cJSON* disk)
+{
+    const bool is_profile = settings_merge_is_profiles(merged);
+    int item_index = 0;
+    cJSON* item = merged->child;
+    while (item != NULL)
+    {
+        cJSON* next = item->next;
+        if (settings_merge_is_unchanged(item, settings_merge_find(base, item, is_profile)))
+        {
+            const cJSON* disk_item = settings_merge_find(disk, item, is_profile);
+            if (disk_item == NULL)
+            {
+                cJSON_DeleteItemFromArray(merged, item_index);
+                item = next;
+                continue;
+            }
+            cJSON* copy = cJSON_Duplicate(disk_item, true);
+            if (copy == NULL || !cJSON_ReplaceItemInArray(merged, item_index, copy))
+            {
+                cJSON_Delete(copy);
+                return false;
+            }
+        }
+        ++item_index;
+        item = next;
+    }
+    if (!cJSON_IsArray(disk))
+    {
+        return true;
+    }
+    const cJSON* disk_item = NULL;
+    cJSON_ArrayForEach(disk_item, disk)
+    {
+        if (settings_merge_find(ours, disk_item, is_profile) != NULL ||
+            settings_merge_is_unchanged(disk_item, settings_merge_find(base, disk_item, is_profile)))
+        {
+            continue;
+        }
+        cJSON* copy = cJSON_Duplicate(disk_item, true);
+        if (copy == NULL || !cJSON_AddItemToArray(merged, copy))
+        {
+            cJSON_Delete(copy);
+            return false;
+        }
+    }
+    return true;
+}
+
+// Returns the tree to write: ours merged with the file on disk against base, or a copy of ours when
+// there is nothing to merge with. NULL when out of memory.
+static cJSON* settings_merge_with_disk(const SettingsStore* store, const cJSON* ours)
+{
+    cJSON* merged = cJSON_Duplicate(ours, true);
+    cJSON* disk = NULL;
+    if (merged == NULL || store->saved_tree == NULL)
+    {
+        goto cleanup;
+    }
+    // The disk file goes through this build's reader and writer, so it compares with ours and the base
+    // in the same form: a file another build or a person wrote differs in layout, not only in values.
+    size_t length = 0;
+    char* text = (char*)SDL_LoadFile(store->path, &length);
+    if (text != NULL)
+    {
+        SettingsStore disk_store;
+        Settings disk_settings;
+        settings_store_init(&disk_store, NULL);
+        settings_set_defaults(&disk_settings);
+        if (settings_store_from_json(&disk_store, &disk_settings, text, length))
+        {
+            disk = settings_store_to_tree(&disk_store, &disk_settings);
+        }
+        settings_store_free(&disk_store);
+        SDL_free(text);
+    }
+    if (disk == NULL)
+    {
+        goto cleanup; // Missing, unreadable or corrupt: this instance's values replace it.
+    }
+    if (cJSON_Compare(disk, store->saved_tree, true))
+    {
+        goto cleanup; // No other instance wrote since this one's last load or save.
+    }
+    LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Settings file changed since this window last read it, merging");
+
+    const cJSON* disk_field = NULL;
+    cJSON_ArrayForEach(disk_field, disk)
+    {
+        const char* key = disk_field->string;
+        cJSON* merged_field = cJSON_GetObjectItemCaseSensitive(merged, key);
+        const cJSON* base_field = cJSON_GetObjectItemCaseSensitive(store->saved_tree, key);
+        if (SDL_strcmp(key, "version") == 0)
+        {
+            continue;
+        }
+        if (SDL_strcmp(key, "profiles") == 0 || SDL_strcmp(key, "slow_modes") == 0)
+        {
+            if (cJSON_IsArray(merged_field) && cJSON_IsArray(disk_field) &&
+                !settings_merge_keyed_array(merged_field, cJSON_GetObjectItemCaseSensitive(ours, key), base_field, disk_field))
+            {
+                goto out_of_memory;
+            }
+            continue;
+        }
+        if (merged_field == NULL)
+        {
+            continue; // Both trees come from settings_store_to_tree, so this does not happen.
+        }
+        if (SDL_strcmp(key, "profile_use_counter") == 0)
+        {
+            // Profiles compare last_used against this counter, so it only moves forward.
+            if (cJSON_IsNumber(disk_field) && disk_field->valuedouble > merged_field->valuedouble)
+            {
+                cJSON_SetNumberValue(merged_field, disk_field->valuedouble);
+            }
+            continue;
+        }
+        if (settings_merge_is_unchanged(merged_field, base_field))
+        {
+            cJSON* replacement = cJSON_Duplicate(disk_field, true);
+            if (replacement == NULL || !cJSON_ReplaceItemInObjectCaseSensitive(merged, key, replacement))
+            {
+                cJSON_Delete(replacement);
+                goto out_of_memory;
+            }
+        }
+    }
+    goto cleanup;
+
+out_of_memory:
+    cJSON_Delete(merged);
+    merged = NULL;
+
+cleanup:
+    cJSON_Delete(disk);
+    return merged;
+}
+
 bool settings_store_save(SettingsStore* store, const Settings* settings)
 {
     bool saved = false;
     bool temporary_created = false;
     SDL_IOStream* stream = NULL;
-    char temporary_path[SETTINGS_PATH_CAPACITY + 8];
-    SDL_snprintf(temporary_path, sizeof(temporary_path), "%s.tmp", store->path);
-    char* text = settings_store_to_json(store, settings);
+    cJSON* merged = NULL;
+    char* text = NULL;
+    // Thread IDs are unique across all running processes on Windows and Linux, so instances saving at
+    // the same moment never write the same temporary file.
+    char temporary_path[SETTINGS_PATH_CAPACITY + 32];
+    SDL_snprintf(temporary_path, sizeof(temporary_path), "%s.%" SDL_PRIu64 ".tmp", store->path,
+                 (Uint64)SDL_GetCurrentThreadID());
+    cJSON* ours = settings_store_to_tree(store, settings);
+    // Ceiling: no lock spans the read of the disk file and the rename, so two instances saving within
+    // that window (microseconds, and saves are debounced by SETTINGS_SAVE_DELAY_NS) can still drop the
+    // first one's edits. Upgrade: hold a lock file around the read, merge and rename.
+    merged = ours != NULL ? settings_merge_with_disk(store, ours) : NULL;
+    text = merged != NULL ? cJSON_Print(merged) : NULL;
     if (text == NULL)
     {
         LOG_ERROR(LOG_CHANNEL_DIAGNOSTICS, "Out of memory writing settings");
@@ -1722,6 +2184,10 @@ bool settings_store_save(SettingsStore* store, const Settings* settings)
     }
     saved = true;
     LOG_VERBOSE(LOG_CHANNEL_DIAGNOSTICS, "Settings saved to %s", store->path);
+    // The base is what this instance holds, not the merged file, so items another instance changed keep
+    // counting as untouched here and keep following the disk on later saves.
+    settings_store_remember_saved(store, ours);
+    ours = NULL;
 
 cleanup:
     if (stream != NULL)
@@ -1733,6 +2199,8 @@ cleanup:
         SDL_RemovePath(temporary_path);
     }
     cJSON_free(text);
+    cJSON_Delete(merged);
+    cJSON_Delete(ours);
     // A failed save is not retried until the next change, so a read-only folder logs once per change.
     store->is_dirty = false;
     return saved;
@@ -1878,6 +2346,15 @@ void device_quirks_find_color(const DeviceQuirks* quirks, const char* device_nam
 // Overlay
 
 static const ImVec2_c overlay_zero_size = {0.0f, 0.0f};
+
+// Gap between corner windows and the window edge, in unscaled pixels.
+#define OVERLAY_EDGE_MARGIN 12.0f
+
+// The UI scale main.c applied, for sizes the style does not cover.
+static float overlay_scale(void)
+{
+    return igGetStyle()->FontScaleDpi;
+}
 
 static const char* overlay_range_name(ColorRange range)
 {
@@ -2141,6 +2618,44 @@ static void overlay_draw_profile_controls(Settings* settings, const CameraEntry*
     igEndDisabled();
 }
 
+// "Help choosing settings" (ADR 0007): the trade-offs behind the mode list and the scaling options.
+static void overlay_draw_settings_help(void)
+{
+    if (igSmallButton("Help choosing settings"))
+    {
+        igOpenPopup_Str("Help choosing settings", 0);
+    }
+    if (!igBeginPopup("Help choosing settings", ImGuiWindowFlags_AlwaysAutoResize))
+    {
+        return;
+    }
+    igPushTextWrapPos(560.0f * overlay_scale());
+    igSeparatorText("Uncompressed or compressed");
+    igTextWrapped("Uncompressed modes (NV12, YUY2) show exactly what the device sends and add no decode time. "
+                  "Compressed modes (MJPEG) fit more pixels or frames through USB, but add a few milliseconds of "
+                  "decoding and can show blocks in fine detail. NV12 that Windows decodes from MJPEG counts as "
+                  "compressed. Auto prefers uncompressed when it reaches the same frame rate.");
+    igSeparatorText("Frame rate or resolution");
+    igTextWrapped("For games, frame rate usually matters more: 1080p at 60 fps feels smoother and responds faster than "
+                  "4K at 30 fps. Auto picks the highest frame rate your display can show, then the highest resolution.");
+    igSeparatorText("Detail-heavy sources");
+    igTextWrapped("A desktop, a strategy game or small UI text can look better in a higher-resolution compressed mode "
+                  "than in a lower-resolution uncompressed one, because scaling up blurs text more than light "
+                  "compression does. Try both and keep the one that reads better.");
+    igSeparatorText("Fit and filter");
+    igTextWrapped("Fit keeps the whole picture, Fill crops it to cover the window, Stretch ignores the aspect ratio, "
+                  "Integer scales by whole numbers only, and 1:1 shows source pixels unscaled. Bilinear is smooth, "
+                  "Nearest keeps hard pixel edges for pixel-art and retro sources (exact with Integer), Lanczos is "
+                  "sharper than bilinear at a small GPU cost, and FSR 1 sharpens edges when the window is larger "
+                  "than the video.");
+    igPopTextWrapPos();
+    if (igButton("Close", overlay_zero_size))
+    {
+        igCloseCurrentPopup();
+    }
+    igEndPopup();
+}
+
 static void overlay_draw_video_controls(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
                                         int slow_mode_count)
 {
@@ -2156,7 +2671,11 @@ static void overlay_draw_video_controls(Settings* settings, const DeviceCatalog*
         {
             const CameraEntry* camera = &catalog->cameras[camera_index];
             igPushID_Int(camera_index);
-            if (igSelectable_Bool(camera->name, camera->id == settings->camera_id, 0, overlay_zero_size))
+            char label[DEVICE_NAME_CAPACITY + 32];
+            SDL_snprintf(label, sizeof(label), camera->is_claimed_elsewhere ? "%s (In use by another window)" : "%s",
+                         camera->name);
+            const ImGuiSelectableFlags flags = camera->is_claimed_elsewhere ? ImGuiSelectableFlags_Disabled : 0;
+            if (igSelectable_Bool(label, camera->id == settings->camera_id, flags, overlay_zero_size))
             {
                 if (camera->id != settings->camera_id)
                 {
@@ -2175,6 +2694,7 @@ static void overlay_draw_video_controls(Settings* settings, const DeviceCatalog*
     }
     overlay_draw_profile_controls(settings, selected_camera, store);
     overlay_draw_mode_controls(settings, selected_camera, slow_mode_count);
+    overlay_draw_settings_help();
 }
 
 static void overlay_draw_audio_controls(Settings* settings, const DeviceCatalog* catalog)
@@ -2272,6 +2792,59 @@ static void overlay_draw_color_controls(Settings* settings)
     }
 }
 
+// One picture control: a slider (Ctrl+click types a value) and a reset button.
+static void overlay_draw_picture_slider(const char* label, float* value, float minimum, float maximum, float default_value,
+                                        const char* format)
+{
+    igPushID_Str(label);
+    igSliderFloat(label, value, minimum, maximum, format, ImGuiSliderFlags_AlwaysClamp);
+    igSameLine(0.0f, -1.0f);
+    igBeginDisabled(*value == default_value);
+    if (igSmallButton("Reset"))
+    {
+        *value = default_value;
+    }
+    igEndDisabled();
+    igPopID();
+}
+
+static void overlay_draw_picture_controls(Settings* settings, const OverlayStatus* status)
+{
+    PictureAdjustments* picture = &settings->picture;
+    overlay_draw_picture_slider("Red gain", &picture->red_gain, PICTURE_GAIN_MIN, PICTURE_GAIN_MAX, 1.0f, "%.3f");
+    overlay_draw_picture_slider("Green gain", &picture->green_gain, PICTURE_GAIN_MIN, PICTURE_GAIN_MAX, 1.0f, "%.3f");
+    overlay_draw_picture_slider("Blue gain", &picture->blue_gain, PICTURE_GAIN_MIN, PICTURE_GAIN_MAX, 1.0f, "%.3f");
+    if (settings->eyedropper_active)
+    {
+        if (igButton("Cancel eyedropper (Esc)", overlay_zero_size))
+        {
+            settings->eyedropper_active = false;
+        }
+        igSameLine(0.0f, -1.0f);
+        igTextDisabled("Click something white or light gray in the picture.");
+    }
+    else if (igButton("White balance eyedropper", overlay_zero_size))
+    {
+        settings->eyedropper_active = true;
+    }
+    if (status->eyedropper_message != NULL && status->eyedropper_message[0] != '\0')
+    {
+        igTextDisabled("%s", status->eyedropper_message);
+    }
+    overlay_draw_picture_slider("Brightness", &picture->brightness, -PICTURE_BRIGHTNESS_LIMIT, PICTURE_BRIGHTNESS_LIMIT, 0.0f,
+                                "%+.3f");
+    overlay_draw_picture_slider("Contrast", &picture->contrast, 0.0f, PICTURE_CONTRAST_MAX, 1.0f, "%.3f");
+    overlay_draw_picture_slider("Saturation", &picture->saturation, 0.0f, PICTURE_SATURATION_MAX, 1.0f, "%.3f");
+    overlay_draw_picture_slider("Gamma", &picture->gamma, PICTURE_GAMMA_MIN, PICTURE_GAMMA_MAX, 1.0f, "%.3f");
+    igBeginDisabled(picture_adjustments_are_default(picture));
+    if (igButton("Reset all", overlay_zero_size))
+    {
+        picture_adjustments_set_defaults(picture);
+    }
+    igEndDisabled();
+    igTextDisabled("Saved per device. Ctrl+click a slider to type a value.");
+}
+
 static void overlay_draw_range_switch_notice(Settings* settings)
 {
     const ImVec4_c notice_color = {0.45f, 0.8f, 1.0f, 1.0f};
@@ -2305,6 +2878,80 @@ static void overlay_draw_status(const OverlayStatus* status)
     igText("Present: %s on %s", render_present_mode_name(status->present_mode), status->gpu_driver);
     igText("Color: %s, %s", overlay_range_name(status->effective_range), overlay_matrix_name(status->effective_matrix));
     igText("Audio: %s", status->audio_state);
+}
+
+static void overlay_draw_scaling_controls(Settings* settings)
+{
+    if (igBeginCombo("Fit", render_fit_mode_name(settings->scaling.fit_mode), 0))
+    {
+        for (int fit_index = 0; fit_index < RENDER_FIT_MODE_COUNT; ++fit_index)
+        {
+            const RenderFitMode fit_mode = (RenderFitMode)fit_index;
+            if (igSelectable_Bool(render_fit_mode_name(fit_mode), settings->scaling.fit_mode == fit_mode, 0, overlay_zero_size))
+            {
+                settings->scaling.fit_mode = fit_mode;
+            }
+        }
+        igEndCombo();
+    }
+    if (settings->scaling.fit_mode == RENDER_FIT_MODE_INTEGER && settings->scaling.filter == RENDER_FILTER_NEAREST)
+    {
+        igTextDisabled("Integer with Nearest: every source pixel becomes an exact square block.");
+    }
+    if (igBeginCombo("Filter", render_filter_name(settings->scaling.filter), 0))
+    {
+        for (int filter_index = 0; filter_index < RENDER_FILTER_COUNT; ++filter_index)
+        {
+            const RenderFilter filter = (RenderFilter)filter_index;
+            if (igSelectable_Bool(render_filter_name(filter), settings->scaling.filter == filter, 0, overlay_zero_size))
+            {
+                settings->scaling.filter = filter;
+            }
+        }
+        igEndCombo();
+    }
+    igCheckbox("Sharpen", &settings->scaling.sharpen);
+    if (settings->scaling.filter == RENDER_FILTER_FSR1 || settings->scaling.sharpen)
+    {
+        // Stops run the other way from what a slider suggests, so the slider shows strength instead.
+        float strength = RENDER_FSR_SHARPNESS_MAX_STOPS - settings->scaling.sharpness_stops;
+        if (igSliderFloat("Sharpening", &strength, 0.0f, RENDER_FSR_SHARPNESS_MAX_STOPS, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+        {
+            settings->scaling.sharpness_stops = RENDER_FSR_SHARPNESS_MAX_STOPS - strength;
+        }
+    }
+    if (settings->scaling.filter == RENDER_FILTER_FSR1)
+    {
+        igTextDisabled("AMD FSR 1 sharpens edges when the window is larger than the video. At or below the video's");
+        igTextDisabled("size it draws bilinear, sharpened only when Sharpen is on.");
+    }
+
+    igSeparatorText("Cleanup");
+    if (igBeginCombo("Deblock", render_deblock_name(settings->scaling.deblock), 0))
+    {
+        for (int deblock_index = 0; deblock_index < RENDER_DEBLOCK_COUNT; ++deblock_index)
+        {
+            const RenderDeblock deblock = (RenderDeblock)deblock_index;
+            if (igSelectable_Bool(render_deblock_name(deblock), settings->scaling.deblock == deblock, 0, overlay_zero_size))
+            {
+                settings->scaling.deblock = deblock;
+            }
+        }
+        igEndCombo();
+    }
+    if (settings->scaling.deblock != RENDER_DEBLOCK_OFF)
+    {
+        igSliderFloat("Deblock strength", &settings->scaling.deblock_strength, RENDER_DEBLOCK_STRENGTH_MIN,
+                      RENDER_DEBLOCK_STRENGTH_MAX, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        igTextDisabled("Removes JPEG blocks from MJPEG modes and NV12 that Windows decodes from MJPEG.");
+    }
+    igCheckbox("Temporal denoise", &settings->scaling.temporal_denoise);
+    if (settings->scaling.temporal_denoise)
+    {
+        igSliderFloat("Temporal strength", &settings->scaling.temporal_strength, 0.01f, 1.0f, "%.2f",
+                      ImGuiSliderFlags_AlwaysClamp);
+        igTextDisabled("Blends still areas with earlier frames. Adds no latency, may smear fast motion.");
+    }
 }
 
 static void overlay_draw_screenshot_controls(Settings* settings)
@@ -2348,11 +2995,57 @@ void settings_draw_no_signal(const char* detail)
     igEnd();
 }
 
-void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom)
+static void overlay_draw_window_controls(Settings* settings)
+{
+    static const char* const mode_names[] = {"Windowed", "Borderless fullscreen", "Exclusive fullscreen"};
+    const int selected = !settings->fullscreen ? 0 : settings->exclusive_fullscreen ? 2 : 1;
+    if (igBeginCombo("Window", mode_names[selected], 0))
+    {
+        for (int mode_index = 0; mode_index < (int)SDL_arraysize(mode_names); ++mode_index)
+        {
+            if (igSelectable_Bool(mode_names[mode_index], mode_index == selected, 0, overlay_zero_size))
+            {
+                settings->fullscreen = mode_index != 0;
+                // Windowed keeps the last fullscreen kind, so F11 returns to it.
+                if (mode_index != 0)
+                {
+                    settings->exclusive_fullscreen = mode_index == 2;
+                }
+            }
+        }
+        igEndCombo();
+    }
+    if (selected == 2)
+    {
+        igTextDisabled("Exclusive minimizes when another app takes focus.");
+    }
+
+    // Presets, not a slider: the UI rescales on change, which would move a slider under the mouse.
+    static const float ui_scale_presets[] = {0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f};
+    char preview[16];
+    SDL_snprintf(preview, sizeof(preview), "%d%%", (int)SDL_lroundf(settings->ui_scale * 100.0f));
+    if (igBeginCombo("UI scale", preview, 0))
+    {
+        for (int preset_index = 0; preset_index < (int)SDL_arraysize(ui_scale_presets); ++preset_index)
+        {
+            char label[16];
+            SDL_snprintf(label, sizeof(label), "%d%%", (int)SDL_lroundf(ui_scale_presets[preset_index] * 100.0f));
+            if (igSelectable_Bool(label, settings->ui_scale == ui_scale_presets[preset_index], 0, overlay_zero_size))
+            {
+                settings->ui_scale = ui_scale_presets[preset_index];
+            }
+        }
+        igEndCombo();
+    }
+    igTextDisabled("On top of the display's scaling setting.");
+}
+
+void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom, float top_offset)
 {
     // Right side, so a notice never covers the settings overlay or the range hint at the top left.
     const ImGuiIO* io = igGetIO_Nil();
-    const ImVec2_c position = {io->DisplaySize.x - 12.0f, at_bottom ? io->DisplaySize.y - 12.0f : 12.0f};
+    const float margin = OVERLAY_EDGE_MARGIN * overlay_scale();
+    const ImVec2_c position = {io->DisplaySize.x - margin, at_bottom ? io->DisplaySize.y - margin : margin + top_offset};
     const ImVec2_c pivot = {1.0f, at_bottom ? 1.0f : 0.0f};
     igSetNextWindowPos(position, ImGuiCond_Always, pivot);
     igSetNextWindowBgAlpha(0.75f);
@@ -2366,15 +3059,75 @@ void settings_draw_corner_notice(const char* window_id, const char* text, bool a
     igEnd();
 }
 
+// One button with a hotkey tooltip. Returns true when clicked.
+static bool hover_controls_button(const char* label, const char* tooltip)
+{
+    igSameLine(0.0f, -1.0f);
+    const bool clicked = igButton(label, overlay_zero_size);
+    if (igIsItemHovered(0))
+    {
+        igSetTooltip("%s", tooltip);
+    }
+    return clicked;
+}
+
+HoverControlsResult settings_draw_hover_controls(Settings* settings)
+{
+    HoverControlsResult result = {HOVER_CONTROLS_ACTION_NONE, false, 0.0f};
+    const ImGuiIO* io = igGetIO_Nil();
+    const float margin = OVERLAY_EDGE_MARGIN * overlay_scale();
+    const ImVec2_c position = {io->DisplaySize.x - margin, margin};
+    const ImVec2_c pivot = {1.0f, 0.0f};
+    igSetNextWindowPos(position, ImGuiCond_Always, pivot);
+    igSetNextWindowBgAlpha(0.75f);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                   ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings |
+                                   ImGuiWindowFlags_NoNav;
+    if (igBegin("Hover controls", NULL, flags))
+    {
+        // The first button starts the row, the helper puts the rest on the same line.
+        if (igButton(settings->overlay_visible ? "Hide settings" : "Settings", overlay_zero_size))
+        {
+            settings->overlay_visible = !settings->overlay_visible;
+        }
+        if (igIsItemHovered(0))
+        {
+            igSetTooltip("F1");
+        }
+        if (hover_controls_button("Screenshot", "F12"))
+        {
+            result.action = HOVER_CONTROLS_ACTION_SCREENSHOT;
+        }
+        if (hover_controls_button(settings->fullscreen ? "Windowed" : "Fullscreen", "F11 or Alt+Enter"))
+        {
+            settings->fullscreen = !settings->fullscreen;
+        }
+        if (settings->fullscreen && hover_controls_button("Minimize", "Minimize the window"))
+        {
+            result.action = HOVER_CONTROLS_ACTION_MINIMIZE;
+        }
+        if (settings->fullscreen && hover_controls_button("Exit", "Alt+F4"))
+        {
+            result.action = HOVER_CONTROLS_ACTION_QUIT;
+        }
+        result.is_hovered = igIsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows);
+        const ImVec2_c size = igGetWindowSize();
+        result.height = size.y + 6.0f * overlay_scale();
+    }
+    igEnd();
+    return result;
+}
+
 void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
                            const OverlayStatus* status)
 {
-    const ImVec2_c position = {12.0f, 12.0f};
+    const float margin = OVERLAY_EDGE_MARGIN * overlay_scale();
+    const ImVec2_c position = {margin, margin};
     igSetNextWindowPos(position, ImGuiCond_FirstUseEver, overlay_zero_size);
     igSetNextWindowBgAlpha(0.88f);
     if (igBegin("Capture Viewer", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse))
     {
-        igPushItemWidth(360.0f);
+        igPushItemWidth(360.0f * overlay_scale());
         igSeparatorText("Video");
         overlay_draw_video_controls(settings, catalog, store, status->slow_mode_count);
         igSeparatorText("Audio");
@@ -2385,12 +3138,21 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
             overlay_draw_range_switch_notice(settings);
         }
         overlay_draw_color_controls(settings);
+        if (device_catalog_find_camera(catalog, settings->camera_id) != NULL)
+        {
+            igSeparatorText("Picture");
+            overlay_draw_picture_controls(settings, status);
+        }
+        igSeparatorText("Scaling");
+        overlay_draw_scaling_controls(settings);
+        igSeparatorText("Window");
+        overlay_draw_window_controls(settings);
         igSeparatorText("Screenshots");
         overlay_draw_screenshot_controls(settings);
         igSeparatorText("Status");
         overlay_draw_status(status);
         igSeparator();
-        igTextDisabled("F1 hide this overlay   F11 or Alt+Enter fullscreen   F12 screenshot");
+        igTextDisabled("F1 hide this overlay   F11 or Alt+Enter fullscreen   F12 screenshot   Move the mouse for quick controls");
         igPopItemWidth();
     }
     igEnd();
@@ -2398,7 +3160,8 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
 
 void settings_draw_range_hint(void)
 {
-    const ImVec2_c position = {12.0f, 12.0f};
+    const float margin = OVERLAY_EDGE_MARGIN * overlay_scale();
+    const ImVec2_c position = {margin, margin};
     igSetNextWindowPos(position, ImGuiCond_Always, overlay_zero_size);
     igSetNextWindowBgAlpha(0.75f);
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |

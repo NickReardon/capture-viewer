@@ -5,6 +5,7 @@
 #pragma once
 
 #include "capture.h"
+#include "render.h"
 
 #include <SDL3/SDL_audio.h>
 #include <SDL3/SDL_camera.h>
@@ -16,6 +17,9 @@
 #define DEVICE_NAME_CAPACITY 128
 #define PROFILE_NAME_CAPACITY 64
 #define SCREENSHOT_FOLDER_CAPACITY 512
+// The user's UI scale multiplier, on top of the display's content scale.
+#define UI_SCALE_MIN 0.5f
+#define UI_SCALE_MAX 3.0f
 
 // One-shot profile actions from the overlay. settings_store_apply_changes performs and clears them.
 typedef enum ProfileRequest
@@ -33,12 +37,17 @@ typedef struct Settings
     SDL_AudioDeviceID audio_input_id;   // 0 = none.
     SDL_AudioDeviceID audio_output_id;  // 0 = system default.
     int audio_delay_ms;
+    PictureAdjustments picture;         // Issue #22. Live copy of the active profile's values.
+    bool eyedropper_active;             // The next click on the picture sets white balance. Esc cancels.
     ColorRange range_override;          // UNKNOWN = automatic (ADR 0008).
     ColorMatrix matrix_override;        // UNKNOWN = automatic (ADR 0008).
     bool overlay_visible;
-    bool fullscreen;
+    bool fullscreen;                    // F11 and Alt+Enter toggle this.
+    bool exclusive_fullscreen;          // Kind used when fullscreen: false = borderless, true = exclusive.
+    RenderScaling scaling;              // Upscale filter and FSR 1 sharpness (ADR 0007). Global, not per profile.
+    float ui_scale;                     // Multiplier on the display's content scale. 1 = follow the OS.
     char screenshot_folder[SCREENSHOT_FOLDER_CAPACITY]; // Empty = settings_default_screenshot_folder.
-    // Profiles (issue #11). manual_mode, the two overrides and audio_delay_ms above are the live copy
+    // Profiles (issue #11). manual_mode, the two overrides, audio_delay_ms and picture above are the live copy
     // of the active profile's values.
     int active_profile_index;                 // -1 = none. Index into SettingsStore.profiles.
     char profile_name[PROFILE_NAME_CAPACITY]; // Active profile's name, renamed in place.
@@ -49,6 +58,12 @@ typedef struct Settings
 } Settings;
 
 void settings_set_defaults(Settings* settings);
+
+// Scale for ImGui sizes and fonts, in window coordinates. display_scale and pixel_density are SDL's for
+// the window: on Windows and X11 the density is 1 and the display scale carries the OS setting, on macOS
+// and Wayland the framebuffer scale already covers the density, so only their ratio applies. Clamped to
+// [UI_SCALE_MIN, 4 * UI_SCALE_MAX] so a bad value from the OS or the file cannot make the UI unusable.
+float settings_effective_ui_scale(float display_scale, float pixel_density, float user_scale);
 
 // Screenshots (issue #14). The default folder is "Capture Viewer" in the user's Pictures folder, or in
 // the app's preferences folder where the OS has no Pictures folder. Returns false when neither exists.
@@ -62,11 +77,13 @@ typedef struct CameraEntry
     SDL_CameraID id;
     char name[DEVICE_NAME_CAPACITY];
     SDL_CameraSpec* modes; // Supported modes only, sorted for display.
+    Uint64 claim_key;      // capture_device_claim_key, 0 for the replay source, which is never claimed.
     int mode_count;
     // What Auto opens: the ADR 0007 pick among modes not marked slow, else the best measured slow mode,
     // or -1 when no mode is supported. device_catalog_update_auto_mode recomputes it.
     int preferred_mode_index;
     bool os_may_decode_mjpeg; // CAPTURE_OS_MAY_DECODE_MJPEG, kept per entry so tests can set it.
+    bool is_claimed_elsewhere; // Another viewer instance has it open. Refreshed by the main loop.
 } CameraEntry;
 
 typedef struct AudioDeviceEntry
@@ -102,8 +119,9 @@ bool device_catalog_add_replay_audio(DeviceCatalog* catalog, const CaptureReplay
 const CameraEntry* device_catalog_find_camera(const DeviceCatalog* catalog, SDL_CameraID camera_id);
 bool device_catalog_has_recording_device(const DeviceCatalog* catalog, SDL_AudioDeviceID device_id);
 bool device_catalog_has_playback_device(const DeviceCatalog* catalog, SDL_AudioDeviceID device_id);
-// Exact name lookups, for restoring saved choices. Return NULL or 0 when absent.
-const CameraEntry* device_catalog_find_camera_by_name(const DeviceCatalog* catalog, const char* name);
+// Exact name lookups, for restoring saved choices. Return NULL or 0 when absent. The camera lookup
+// skips devices another viewer instance has open, so a second identical unit can still match.
+const CameraEntry* device_catalog_find_free_camera_by_name(const DeviceCatalog* catalog, const char* name);
 SDL_AudioDeviceID device_catalog_find_audio_id(const AudioDeviceEntry* entries, int count, const char* name);
 const char* device_catalog_find_audio_name(const AudioDeviceEntry* entries, int count, SDL_AudioDeviceID device_id);
 // Recording device whose name contains the camera name or is contained in it, or 0.
@@ -131,6 +149,7 @@ typedef struct DeviceProfile
     ColorRange range_override;
     ColorMatrix matrix_override;
     int audio_delay_ms;
+    PictureAdjustments picture;
 } DeviceProfile;
 
 // A mode that delivered below CAPTURE_UNDER_DELIVERY_RATIO of its advertised rate in Auto (ADR 0007
@@ -163,6 +182,9 @@ struct SettingsStore
     int slow_mode_capacity;
     bool is_dirty;
     Uint64 last_change_ns;
+    // The file contents as this instance last loaded or saved them, the base of the merge on save.
+    // NULL when nothing was loaded or saved, then a save writes this instance's values as they are.
+    struct cJSON* saved_tree;
 };
 
 // Changes are written this long after the last one, so dragging a slider does not write every frame.
@@ -174,7 +196,11 @@ void settings_store_free(SettingsStore* store);
 // logs a warning, is renamed to <path>.bak, and leaves defaults. Returns true when the file was read.
 bool settings_store_load(SettingsStore* store, Settings* settings);
 // Writes a temporary file in the same directory, flushes it to disk, then renames it over the
-// original, so a crash at any point leaves either the old file or the new one.
+// original, so a crash at any point leaves either the old file or the new one. Several instances may
+// share the file, so the save first merges with what is on disk, per item: a top-level field, a profile
+// by name or a slow mode by device and mode. Items this instance changed since its last load or save
+// take its values, and all other items keep the values on disk, so one instance does not undo another's
+// edits.
 bool settings_store_save(SettingsStore* store, const Settings* settings);
 void settings_store_mark_dirty(SettingsStore* store, Uint64 now_ns);
 // Saves when a change is pending and SETTINGS_SAVE_DELAY_NS has passed since the last one.
@@ -271,6 +297,15 @@ typedef struct CommandLineOptions
     ColorRange range;   // UNKNOWN = automatic.
     ColorMatrix matrix; // UNKNOWN = automatic.
     int audio_delay_ms; // -1 = unset.
+    bool has_filter;
+    RenderFilter filter;
+    bool has_fit_mode;
+    RenderFitMode fit_mode;
+    bool has_deblock;
+    RenderDeblock deblock;
+    float deblock_strength;  // 0 = unset.
+    float temporal_strength; // 0 = unset. --temporal-denoise turns temporal denoise on at this strength.
+    float sharpen_stops;     // -1 = unset. --sharpen turns sharpening on at this many stops.
     bool hide_overlay;
     bool undo_range_switch; // Test: undo an automatic switch to full range 1 s after it happens.
     float run_seconds;  // 0 = until closed.
@@ -293,6 +328,15 @@ bool settings_parse_mode_request(const char* text, ModeRequest* out_request);
 int settings_match_mode_request(const CameraEntry* camera, const ModeRequest* request);
 const char* settings_range_token(ColorRange range);
 const char* settings_matrix_token(ColorMatrix matrix);
+// Command line and settings file spelling of a deblock mode: "off", "edge", "dct-fast" or "dct-high".
+const char* settings_deblock_token(RenderDeblock deblock);
+bool settings_parse_deblock_token(const char* text, RenderDeblock* out_deblock);
+// Command line and settings file spelling of a filter: "bilinear" or "fsr1".
+const char* settings_filter_token(RenderFilter filter);
+bool settings_parse_filter_token(const char* text, RenderFilter* out_filter);
+// Command line and settings file spelling of a fit mode: "fit", "fill", "stretch", "integer" or "1:1".
+const char* settings_fit_mode_token(RenderFitMode fit_mode);
+bool settings_parse_fit_mode_token(const char* text, RenderFitMode* out_fit_mode);
 
 // Read-only state shown in the overlay.
 typedef struct OverlayStatus
@@ -314,6 +358,7 @@ typedef struct OverlayStatus
     ColorRange effective_range;
     ColorMatrix effective_matrix;
     bool range_switched_by_detection; // Range detection set Range to Full (ADR 0008). Offers Undo.
+    const char* eyedropper_message;   // Result of the last eyedropper click. Empty = none.
 } OverlayStatus;
 
 // store is NULL when persistence is off for this launch.
@@ -330,4 +375,25 @@ void settings_draw_no_signal(const char* detail);
 // A small window in the top or bottom right corner with one line of text and no inputs: the mode notice at
 // the top, the screenshot result at the bottom. window_id must differ per notice. The caller decides how
 // long it shows and calls it between igNewFrame and igRender.
-void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom);
+// top_offset moves a top notice down, below the hover controls while they show.
+void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom, float top_offset);
+
+// Hover controls (issue #49): a small bar in the top right corner that shows while the mouse moves. Overlay and
+// fullscreen buttons edit settings directly. The rest are actions for the caller.
+typedef enum HoverControlsAction
+{
+    HOVER_CONTROLS_ACTION_NONE,
+    HOVER_CONTROLS_ACTION_SCREENSHOT,
+    HOVER_CONTROLS_ACTION_MINIMIZE,
+    HOVER_CONTROLS_ACTION_QUIT
+} HoverControlsAction;
+
+typedef struct HoverControlsResult
+{
+    HoverControlsAction action;
+    bool is_hovered; // The mouse is over the bar, so it stays up.
+    float height;    // Bar height in ImGui units, for notices below it.
+} HoverControlsResult;
+
+// Minimize and Exit show only in fullscreen, where the window has no title bar.
+HoverControlsResult settings_draw_hover_controls(Settings* settings);

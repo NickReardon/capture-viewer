@@ -25,3 +25,7 @@ ffmpeg_quiet=(ffmpeg -hide_banner -loglevel error -y)
 # device, so 50 cycles take seconds, not minutes. Raw YUY2, because Linux CI builds have no FFmpeg for MJPEG.
 "${ffmpeg_quiet[@]}" -f lavfi -i "testsrc2=s=64x36:r=60" -t 0.1 \
     -pix_fmt yuyv422 -c:v rawvideo "$data_dir/replay_yuy2_64x36_60fps_short.avi"
+# 30 fps MJPEG for frame-rate checks on Windows CI, whose WARP software renderer cannot hold 60 fps
+# in the 1280x720 window (issue #62).
+"${ffmpeg_quiet[@]}" -f lavfi -i "testsrc2=s=64x36:r=30" -t 0.5 \
+    -pix_fmt yuvj422p -c:v mjpeg -q:v 3 "$data_dir/replay_mjpeg_64x36_30fps.avi"

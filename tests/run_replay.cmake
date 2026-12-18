@@ -4,6 +4,9 @@
 # screenshot SECONDS after the mode opens, and checks that the file was written at window size.
 # With -DRECOVERIES=<n> it instead plays the file with --replay-end lost, so each end of the file acts as an
 # unplugged device, and checks that the app reopened it <n> times (issue #9). SECONDS is unused then.
+# With -DFILTER=fsr1 it runs with that upscale filter and also checks that FSR 1 switched on.
+# -DEXTRA_ARGUMENTS="a;b" adds app arguments, and -DEXPECT_LOG=<regex> requires a match in the output.
+# Frame rate is checked only in the summary mode.
 # Prints the app's output, so CTest's SKIP_REGULAR_EXPRESSION can mark a machine without a GPU as skipped.
 
 if(DEFINED WINDOW_SCREENSHOT)
@@ -13,6 +16,13 @@ elseif(DEFINED RECOVERIES)
     set(app_arguments --replay-end lost --run-recoveries ${RECOVERIES} --no-overlay)
 else()
     set(app_arguments --run-seconds ${SECONDS} --no-overlay)
+endif()
+
+if(DEFINED FILTER)
+    list(APPEND app_arguments --filter ${FILTER})
+endif()
+if(DEFINED EXTRA_ARGUMENTS)
+    list(APPEND app_arguments ${EXTRA_ARGUMENTS})
 endif()
 
 execute_process(
@@ -40,6 +50,12 @@ if(DEFINED WINDOW_SCREENSHOT)
     # The window is 1280x720 in points. Display scaling can make it larger in pixels, never smaller.
     if(width LESS 1280 OR height LESS 720)
         message(FATAL_ERROR "Window screenshot is ${width}x${height}, expected at least 1280x720")
+    endif()
+    if(FILTER STREQUAL "fsr1" AND NOT app_output MATCHES "FSR 1 on: ")
+        message(FATAL_ERROR "FSR 1 never switched on")
+    endif()
+    if(DEFINED EXPECT_LOG AND NOT app_output MATCHES "${EXPECT_LOG}")
+        message(FATAL_ERROR "No log line matching '${EXPECT_LOG}'")
     endif()
     message("Window screenshot run passed: ${width}x${height} ${WINDOW_SCREENSHOT}")
     return()
@@ -82,8 +98,18 @@ endif()
 if(skipped GREATER maximum_skipped)
     string(APPEND failures " ${skipped} frames skipped, expected at most ${maximum_skipped};")
 endif()
-if(NOT audio STREQUAL "on")
-    string(APPEND failures " replay audio is off;")
+# -DAUDIO=off for a file without an audio stream.
+if(NOT DEFINED AUDIO)
+    set(AUDIO on)
+endif()
+if(NOT audio STREQUAL AUDIO)
+    string(APPEND failures " replay audio is ${audio}, expected ${AUDIO};")
+endif()
+if(FILTER STREQUAL "fsr1" AND NOT app_output MATCHES "FSR 1 on: ")
+    string(APPEND failures " FSR 1 never switched on;")
+endif()
+if(DEFINED EXPECT_LOG AND NOT app_output MATCHES "${EXPECT_LOG}")
+    string(APPEND failures " no log line matching '${EXPECT_LOG}';")
 endif()
 if(failures)
     message(FATAL_ERROR "Replay run failed:${failures}")

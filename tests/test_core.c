@@ -454,23 +454,301 @@ static void test_color_conversion(void)
     EXPECT_NEAR(rgb[2], 0.0, 0.01);
 }
 
+static bool float_rows_equal(const float* left, const float* right)
+{
+    for (int column = 0; column < 4; ++column)
+    {
+        if (left[column] != right[column])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool color_conversions_equal(const RenderColorConversion* left, const RenderColorConversion* right)
+{
+    return float_rows_equal(left->red_row, right->red_row) && float_rows_equal(left->green_row, right->green_row) &&
+           float_rows_equal(left->blue_row, right->blue_row) && float_rows_equal(left->gamma_row, right->gamma_row);
+}
+
+// Applies a conversion's rows and gamma to one YCbCr sample (0-255), as the present shader does.
+static void apply_conversion(const RenderColorConversion* conversion, float luma, float blue_difference, float red_difference,
+                             float out_rgb[3])
+{
+    render_convert_sample(conversion, luma, blue_difference, red_difference, out_rgb);
+    for (int channel = 0; channel < 3; ++channel)
+    {
+        out_rgb[channel] = SDL_powf(out_rgb[channel], conversion->gamma_row[0]);
+    }
+}
+
+static void test_picture_adjustments(void)
+{
+    RenderColorConversion plain;
+    render_compute_color_conversion(COLOR_MATRIX_BT709, COLOR_RANGE_LIMITED, &plain);
+    EXPECT_TRUE(plain.gamma_row[0] == 1.0f);
+
+    // Defaults leave the conversion bit-identical.
+    PictureAdjustments picture;
+    picture_adjustments_set_defaults(&picture);
+    EXPECT_TRUE(picture_adjustments_are_default(&picture));
+    RenderColorConversion adjusted = plain;
+    render_apply_picture_adjustments(&picture, COLOR_MATRIX_BT709, &adjusted);
+    EXPECT_TRUE(color_conversions_equal(&adjusted, &plain));
+
+    // Limited-range mid gray (126, 128, 128) and an in-gamut orange-red (100, 110, 160).
+    float gray[3];
+    float orange[3];
+    render_convert_sample(&plain, 126.0f, 128.0f, 128.0f, gray);
+    render_convert_sample(&plain, 100.0f, 110.0f, 160.0f, orange);
+
+    // A red gain scales only red.
+    picture.red_gain = 1.5f;
+    adjusted = plain;
+    render_apply_picture_adjustments(&picture, COLOR_MATRIX_BT709, &adjusted);
+    float result[3];
+    apply_conversion(&adjusted, 126.0f, 128.0f, 128.0f, result);
+    EXPECT_NEAR(result[0], gray[0] * 1.5f, 1e-4);
+    EXPECT_NEAR(result[1], gray[1], 1e-4);
+    EXPECT_NEAR(result[2], gray[2], 1e-4);
+
+    // Saturation 0 turns orange-red into gray at its BT.709 luma.
+    picture_adjustments_set_defaults(&picture);
+    picture.saturation = 0.0f;
+    adjusted = plain;
+    render_apply_picture_adjustments(&picture, COLOR_MATRIX_BT709, &adjusted);
+    apply_conversion(&adjusted, 100.0f, 110.0f, 160.0f, result);
+    const float orange_luma = 0.2126f * orange[0] + 0.7152f * orange[1] + 0.0722f * orange[2];
+    EXPECT_NEAR(result[0], orange_luma, 1e-4);
+    EXPECT_NEAR(result[1], orange_luma, 1e-4);
+    EXPECT_NEAR(result[2], orange_luma, 1e-4);
+    // Saturation leaves gray alone.
+    apply_conversion(&adjusted, 126.0f, 128.0f, 128.0f, result);
+    EXPECT_NEAR(result[1], gray[1], 1e-4);
+
+    // Contrast pivots on mid gray, brightness adds.
+    picture_adjustments_set_defaults(&picture);
+    picture.contrast = 2.0f;
+    picture.brightness = 0.1f;
+    adjusted = plain;
+    render_apply_picture_adjustments(&picture, COLOR_MATRIX_BT709, &adjusted);
+    apply_conversion(&adjusted, 126.0f, 128.0f, 128.0f, result);
+    EXPECT_NEAR(result[1], (gray[1] - 0.5f) * 2.0f + 0.5f + 0.1f, 1e-4);
+
+    // Gamma 2 sets the exponent to 1/2 and leaves the rows alone.
+    picture_adjustments_set_defaults(&picture);
+    picture.gamma = 2.0f;
+    adjusted = plain;
+    render_apply_picture_adjustments(&picture, COLOR_MATRIX_BT709, &adjusted);
+    EXPECT_TRUE(float_rows_equal(adjusted.red_row, plain.red_row));
+    EXPECT_NEAR(adjusted.gamma_row[0], 0.5, 1e-6);
+
+    // Clamping brings file values into range.
+    picture.red_gain = 9.0f;
+    picture.contrast = -1.0f;
+    picture.gamma = 0.0f;
+    picture_adjustments_clamp(&picture);
+    EXPECT_TRUE(picture.red_gain == PICTURE_GAIN_MAX && picture.contrast == 0.0f && picture.gamma == PICTURE_GAMMA_MIN);
+}
+
+static void test_eyedropper_gains(void)
+{
+    // A yellow-tinted light gray, as the ShadowCast shows white: gains make it neutral at the same luma.
+    const float tinted[3] = {200.0f / 255.0f, 195.0f / 255.0f, 160.0f / 255.0f};
+    float gains[3] = {0.0f, 0.0f, 0.0f};
+    EXPECT_TRUE(picture_compute_neutral_gains(tinted, COLOR_MATRIX_BT709, gains) == PICTURE_NEUTRAL_OK);
+    const float corrected[3] = {tinted[0] * gains[0], tinted[1] * gains[1], tinted[2] * gains[2]};
+    const float luma_before = 0.2126f * tinted[0] + 0.7152f * tinted[1] + 0.0722f * tinted[2];
+    const float luma_after = 0.2126f * corrected[0] + 0.7152f * corrected[1] + 0.0722f * corrected[2];
+    // Within 1 level of 255.
+    EXPECT_NEAR(corrected[0] * 255.0f, corrected[1] * 255.0f, 1.0);
+    EXPECT_NEAR(corrected[2] * 255.0f, corrected[1] * 255.0f, 1.0);
+    EXPECT_NEAR(luma_after * 255.0f, luma_before * 255.0f, 1.0);
+
+    // Through the real path: the gains in the conversion make the patch's YCbCr come out gray.
+    RenderColorConversion conversion;
+    render_compute_color_conversion(COLOR_MATRIX_BT709, COLOR_RANGE_LIMITED, &conversion);
+    float patch[3];
+    render_convert_sample(&conversion, 170.0f, 110.0f, 135.0f, patch);
+    EXPECT_TRUE(picture_compute_neutral_gains(patch, COLOR_MATRIX_BT709, gains) == PICTURE_NEUTRAL_OK);
+    PictureAdjustments picture;
+    picture_adjustments_set_defaults(&picture);
+    picture.red_gain = gains[0];
+    picture.green_gain = gains[1];
+    picture.blue_gain = gains[2];
+    render_apply_picture_adjustments(&picture, COLOR_MATRIX_BT709, &conversion);
+    float neutral[3];
+    render_convert_sample(&conversion, 170.0f, 110.0f, 135.0f, neutral);
+    EXPECT_NEAR(neutral[0] * 255.0f, neutral[1] * 255.0f, 1.0);
+    EXPECT_NEAR(neutral[2] * 255.0f, neutral[1] * 255.0f, 1.0);
+
+    // Refused: a channel at 250 or above, or luma under 40.
+    const float clipped[3] = {252.0f / 255.0f, 240.0f / 255.0f, 230.0f / 255.0f};
+    EXPECT_TRUE(picture_compute_neutral_gains(clipped, COLOR_MATRIX_BT709, gains) == PICTURE_NEUTRAL_CLIPPED);
+    const float dark[3] = {35.0f / 255.0f, 38.0f / 255.0f, 30.0f / 255.0f};
+    EXPECT_TRUE(picture_compute_neutral_gains(dark, COLOR_MATRIX_BT709, gains) == PICTURE_NEUTRAL_TOO_DARK);
+    // An extreme tint is clamped to the gain range.
+    const float blue_starved[3] = {200.0f / 255.0f, 200.0f / 255.0f, 20.0f / 255.0f};
+    EXPECT_TRUE(picture_compute_neutral_gains(blue_starved, COLOR_MATRIX_BT709, gains) == PICTURE_NEUTRAL_OK);
+    EXPECT_TRUE(gains[2] == PICTURE_GAIN_MAX);
+}
+
+static void expect_rect(SDL_FRect rect, float x, float y, float w, float h)
+{
+    EXPECT_NEAR(rect.x, x, 0.0);
+    EXPECT_NEAR(rect.y, y, 0.0);
+    EXPECT_NEAR(rect.w, w, 0.0);
+    EXPECT_NEAR(rect.h, h, 0.0);
+}
+
 static void test_fit_rect(void)
 {
-    // 16:9 into a 4:3 window letterboxes top and bottom.
-    SDL_FRect rect = render_compute_fit_rect(1920, 1080, 1024, 768);
-    EXPECT_NEAR(rect.w, 1024, 0.0);
-    EXPECT_NEAR(rect.h, 576, 0.0);
-    EXPECT_NEAR(rect.x, 0, 0.0);
-    EXPECT_NEAR(rect.y, 96, 0.0);
+    // Fit: 16:9 into a 4:3 window letterboxes top and bottom.
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_FIT, 1920, 1080, 1024, 768), 0, 96, 1024, 576);
     // 16:9 into an ultrawide pillarboxes left and right, and upscales.
-    rect = render_compute_fit_rect(1920, 1080, 3440, 1440);
-    EXPECT_NEAR(rect.w, 2560, 0.0);
-    EXPECT_NEAR(rect.h, 1440, 0.0);
-    EXPECT_NEAR(rect.x, 440, 0.0);
-    EXPECT_NEAR(rect.y, 0, 0.0);
-    // Degenerate input fills the target.
-    rect = render_compute_fit_rect(0, 0, 800, 600);
-    EXPECT_NEAR(rect.w, 800, 0.0);
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_FIT, 1920, 1080, 3440, 1440), 440, 0, 2560, 1440);
+    // Degenerate input fills the target in every mode.
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_FIT, 0, 0, 800, 600), 0, 0, 800, 600);
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_NATIVE, 640, 480, 0, 0), 0, 0, 0, 0);
+
+    // Fill: covers the window, cropping the sides that overflow (centered, so negative x).
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_FILL, 1920, 1080, 1024, 768), -171, 0, 1365, 768);
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_FILL, 1920, 1080, 3440, 1440), 0, -248, 3440, 1935);
+    // Same aspect: Fill equals Fit.
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_FILL, 1280, 720, 1920, 1080), 0, 0, 1920, 1080);
+
+    // Stretch: the whole window, aspect ignored.
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_STRETCH, 1920, 1080, 1024, 768), 0, 0, 1024, 768);
+
+    // Integer: largest whole scale that fits, centered.
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_INTEGER, 640, 360, 1920, 1080), 0, 0, 1920, 1080);
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_INTEGER, 640, 360, 1900, 1080), 310, 180, 1280, 720);
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_INTEGER, 320, 240, 1280, 720), 160, 0, 960, 720);
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_INTEGER, 64, 36, 1280, 720), 0, 0, 1280, 720);
+    // Does not fit at 1x: falls back to Fit.
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_INTEGER, 1920, 1080, 1280, 720), 0, 0, 1280, 720);
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_INTEGER, 1920, 1080, 1024, 768), 0, 96, 1024, 576);
+
+    // 1:1: source pixels, centered, cropped when the window is smaller.
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_NATIVE, 640, 480, 1280, 720), 320, 120, 640, 480);
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_NATIVE, 1920, 1080, 1280, 720), -320, -180, 1920, 1080);
+    // Odd leftover: the extra pixel goes right and bottom, like Fit.
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_NATIVE, 640, 480, 641, 481), 0, 0, 640, 480);
+
+    // Tokens round trip.
+    for (int fit_index = 0; fit_index < RENDER_FIT_MODE_COUNT; ++fit_index)
+    {
+        RenderFitMode parsed = RENDER_FIT_MODE_COUNT;
+        EXPECT_TRUE(settings_parse_fit_mode_token(settings_fit_mode_token((RenderFitMode)fit_index), &parsed) &&
+                    parsed == (RenderFitMode)fit_index);
+    }
+    RenderFitMode fit_mode = RENDER_FIT_MODE_FIT;
+    EXPECT_TRUE(!settings_parse_fit_mode_token("zoom", &fit_mode) && fit_mode == RENDER_FIT_MODE_FIT);
+}
+
+static float test_bits_to_float(Uint32 bits)
+{
+    float value;
+    SDL_memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+static void test_fsr_scaling(void)
+{
+    // FSR 1 only when the fit rectangle enlarges the frame, never for bilinear or a missing frame.
+    RenderScaling fsr;
+    SDL_zero(fsr);
+    fsr.filter = RENDER_FILTER_FSR1;
+    fsr.sharpness_stops = RENDER_FSR_SHARPNESS_DEFAULT_STOPS;
+    RenderScaling bilinear = fsr;
+    bilinear.filter = RENDER_FILTER_BILINEAR;
+    EXPECT_TRUE(render_uses_fsr(&fsr, 1280, 720, 2560.0f, 1440.0f));
+    EXPECT_TRUE(render_uses_fsr(&fsr, 1280, 720, 1281.0f, 721.0f));
+    EXPECT_TRUE(!render_uses_fsr(&fsr, 1280, 720, 1280.0f, 720.0f));
+    EXPECT_TRUE(!render_uses_fsr(&fsr, 1920, 1080, 1280.0f, 720.0f));
+    EXPECT_TRUE(!render_uses_fsr(&bilinear, 1280, 720, 2560.0f, 1440.0f));
+    EXPECT_TRUE(!render_uses_fsr(NULL, 1280, 720, 2560.0f, 1440.0f));
+    EXPECT_TRUE(!render_uses_fsr(&fsr, 0, 0, 2560.0f, 1440.0f));
+
+    // AMD's FsrEasuCon for 720p to 1440p, worked by hand.
+    Uint32 constants[16];
+    render_compute_easu_constants(1280.0f, 720.0f, 2560.0f, 1440.0f, constants);
+    const double expected[14] = {0.5,           0.5,          -0.25,         -0.25,         1.0 / 1280.0, 1.0 / 720.0,
+                                 1.0 / 1280.0,  -1.0 / 720.0, -1.0 / 1280.0, 2.0 / 720.0,   1.0 / 1280.0, 2.0 / 720.0,
+                                 0.0,           4.0 / 720.0};
+    for (int constant_index = 0; constant_index < 14; ++constant_index)
+    {
+        EXPECT_NEAR(test_bits_to_float(constants[constant_index]), expected[constant_index], 1e-9);
+    }
+    EXPECT_TRUE(constants[14] == 0u && constants[15] == 0u);
+
+    RenderFilter filter = RENDER_FILTER_BILINEAR;
+    EXPECT_TRUE(settings_parse_filter_token("FSR1", &filter) && filter == RENDER_FILTER_FSR1);
+    EXPECT_TRUE(SDL_strcmp(settings_filter_token(filter), "fsr1") == 0);
+    EXPECT_TRUE(settings_parse_filter_token("bilinear", &filter) && filter == RENDER_FILTER_BILINEAR);
+    EXPECT_TRUE(settings_parse_filter_token("Nearest", &filter) && filter == RENDER_FILTER_NEAREST);
+    EXPECT_TRUE(SDL_strcmp(settings_filter_token(filter), "nearest") == 0);
+    EXPECT_TRUE(settings_parse_filter_token("lanczos", &filter) && filter == RENDER_FILTER_LANCZOS);
+    EXPECT_TRUE(!settings_parse_filter_token("bicubic", &filter));
+}
+
+static void test_cleanup_constants(void)
+{
+    // The ShadowCast's luma table starts 8, 6, 5 and its chroma table 1, 9 with 9 below the DC.
+    Uint16 luma[CAPTURE_JPEG_BLOCK_COEFFICIENTS];
+    Uint16 chroma[CAPTURE_JPEG_BLOCK_COEFFICIENTS];
+    for (int index = 0; index < CAPTURE_JPEG_BLOCK_COEFFICIENTS; ++index)
+    {
+        luma[index] = 50;
+        chroma[index] = 50;
+    }
+    luma[0] = 8;
+    luma[1] = 6;
+    luma[8] = 6;
+    chroma[0] = 1;
+    chroma[1] = 9;
+    chroma[8] = 9;
+
+    RenderCleanupConstants constants;
+    render_compute_cleanup_constants(luma, 1.0f, 0.5f, 1280, 720, &constants);
+    // Half a quantization step in 0-1 units.
+    EXPECT_NEAR(constants.thresholds[0], 4.0 / 255.0, 1e-7);
+    EXPECT_NEAR(constants.thresholds[1], 3.0 / 255.0, 1e-7);
+    EXPECT_NEAR(constants.thresholds[63], 25.0 / 255.0, 1e-7);
+    EXPECT_NEAR(constants.edge_alpha, 8.0 / 255.0, 1e-7);
+    EXPECT_NEAR(constants.edge_beta, 4.0 / 255.0, 1e-7);
+    EXPECT_NEAR(constants.history_weight, 0.45, 1e-6);
+    EXPECT_NEAR(constants.motion_threshold, 6.0 / 255.0, 1e-7);
+    EXPECT_TRUE(constants.plane_width == 1280 && constants.plane_height == 720 && constants.shift_count == 0);
+
+    // Chroma's coarse AC steps set the edge threshold, not its fine DC step. Strength scales and clamps.
+    render_compute_cleanup_constants(chroma, 2.0f, 1.0f, 640, 720, &constants);
+    EXPECT_NEAR(constants.edge_alpha, 18.0 / 255.0, 1e-7);
+    EXPECT_NEAR(constants.thresholds[1], 9.0 / 255.0, 1e-7);
+    EXPECT_NEAR(constants.history_weight, 0.9, 1e-6);
+    render_compute_cleanup_constants(chroma, 10.0f, 5.0f, 640, 720, &constants);
+    EXPECT_NEAR(constants.thresholds[1], RENDER_DEBLOCK_STRENGTH_MAX * 4.5 / 255.0, 1e-7);
+    EXPECT_NEAR(constants.history_weight, 0.9, 1e-6);
+
+    // The struct must match the shader's constant buffer: 16 float4s, then two 16-byte rows.
+    EXPECT_TRUE(sizeof(RenderCleanupConstants) == 288);
+
+    RenderDeblock deblock = RENDER_DEBLOCK_OFF;
+    EXPECT_TRUE(settings_parse_deblock_token("DCT-High", &deblock) && deblock == RENDER_DEBLOCK_DCT_HIGH);
+    EXPECT_TRUE(SDL_strcmp(settings_deblock_token(RENDER_DEBLOCK_DCT_FAST), "dct-fast") == 0);
+    EXPECT_TRUE(settings_parse_deblock_token("edge", &deblock) && deblock == RENDER_DEBLOCK_EDGE);
+    EXPECT_TRUE(!settings_parse_deblock_token("strong", &deblock));
+    EXPECT_TRUE(SDL_strcmp(render_deblock_name(RENDER_DEBLOCK_OFF), "Off") == 0);
+
+    Settings defaults;
+    settings_set_defaults(&defaults);
+    EXPECT_TRUE(defaults.scaling.deblock == RENDER_DEBLOCK_OFF && !defaults.scaling.temporal_denoise &&
+                !defaults.scaling.sharpen);
+    Settings changed = defaults;
+    EXPECT_TRUE(render_scaling_equals(&defaults.scaling, &changed.scaling));
+    changed.scaling.temporal_strength = 0.75f;
+    EXPECT_TRUE(!render_scaling_equals(&defaults.scaling, &changed.scaling));
 }
 
 static void test_audio_queue_policy(void)
@@ -524,7 +802,8 @@ static void test_command_line(void)
     char* full_arguments[] = {"capture_viewer", "--device", "ShadowCast", "--mode", "1280x720@59.94:mjpeg", "--range",
                               "full", "--matrix", "709", "--audio-delay", "40", "--no-overlay", "--run-seconds", "10",
                               "--screenshot", "out.png", "--screenshot-after", "2", "--dump-yuv", "planes",
-                              "--screenshot-window", "window.png"};
+                              "--screenshot-window", "window.png", "--filter", "fsr1", "--deblock", "dct-fast",
+                              "--deblock-strength", "1.5", "--temporal-denoise", "0.3", "--sharpen", "0.5", "--fit", "1:1"};
     EXPECT_TRUE(settings_parse_command_line((int)SDL_arraysize(full_arguments), full_arguments, &options, error_message,
                                             sizeof(error_message)));
     EXPECT_TRUE(SDL_strcmp(options.device_name, "ShadowCast") == 0);
@@ -537,15 +816,32 @@ static void test_command_line(void)
     EXPECT_NEAR(options.screenshot_after_seconds, 2.0, 1e-6);
     EXPECT_TRUE(SDL_strcmp(options.screenshot_path, "out.png") == 0 && SDL_strcmp(options.dump_yuv_path, "planes") == 0);
     EXPECT_TRUE(SDL_strcmp(options.window_screenshot_path, "window.png") == 0);
+    EXPECT_TRUE(options.has_filter && options.filter == RENDER_FILTER_FSR1);
+    EXPECT_TRUE(options.has_fit_mode && options.fit_mode == RENDER_FIT_MODE_NATIVE);
+    EXPECT_TRUE(options.has_deblock && options.deblock == RENDER_DEBLOCK_DCT_FAST);
+    EXPECT_NEAR(options.deblock_strength, 1.5, 1e-6);
+    EXPECT_NEAR(options.temporal_strength, 0.3, 1e-6);
+    EXPECT_NEAR(options.sharpen_stops, 0.5, 1e-6);
 
     char* defaults[] = {"capture_viewer"};
     EXPECT_TRUE(settings_parse_command_line(1, defaults, &options, error_message, sizeof(error_message)));
-    EXPECT_TRUE(!options.has_mode && options.audio_delay_ms == -1 && options.run_seconds == 0.0f);
+    EXPECT_TRUE(!options.has_mode && options.audio_delay_ms == -1 && options.run_seconds == 0.0f && !options.has_filter &&
+                !options.has_fit_mode);
+    EXPECT_TRUE(!options.has_deblock && options.deblock_strength == 0.0f && options.temporal_strength == 0.0f &&
+                options.sharpen_stops < 0.0f);
+    char* bad_deblock[] = {"capture_viewer", "--deblock", "strong"};
+    EXPECT_TRUE(!settings_parse_command_line(3, bad_deblock, &options, error_message, sizeof(error_message)));
+    char* bad_temporal[] = {"capture_viewer", "--temporal-denoise", "0"};
+    EXPECT_TRUE(!settings_parse_command_line(3, bad_temporal, &options, error_message, sizeof(error_message)));
 
     char* unknown[] = {"capture_viewer", "--bogus"};
     EXPECT_TRUE(!settings_parse_command_line(2, unknown, &options, error_message, sizeof(error_message)));
     char* missing_value[] = {"capture_viewer", "--mode"};
     EXPECT_TRUE(!settings_parse_command_line(2, missing_value, &options, error_message, sizeof(error_message)));
+    char* bad_filter[] = {"capture_viewer", "--filter", "bicubic"};
+    EXPECT_TRUE(!settings_parse_command_line(3, bad_filter, &options, error_message, sizeof(error_message)));
+    char* bad_fit[] = {"capture_viewer", "--fit", "zoom"};
+    EXPECT_TRUE(!settings_parse_command_line(3, bad_fit, &options, error_message, sizeof(error_message)));
     char* bad_delay[] = {"capture_viewer", "--audio-delay", "900"};
     EXPECT_TRUE(!settings_parse_command_line(3, bad_delay, &options, error_message, sizeof(error_message)));
     char* dump_without_screenshot[] = {"capture_viewer", "--dump-yuv", "planes"};
@@ -595,6 +891,23 @@ static void test_command_line(void)
     EXPECT_TRUE(settings_match_mode_request(&camera, &request) == -1);
 }
 
+static void test_ui_scale(void)
+{
+    // Windows or X11 at 200%: density 1, the display scale carries the setting.
+    EXPECT_NEAR(settings_effective_ui_scale(2.0f, 1.0f, 1.0f), 2.0, 1e-6);
+    // Retina or Wayland at 2x: the framebuffer scale covers it, no second scale.
+    EXPECT_NEAR(settings_effective_ui_scale(2.0f, 2.0f, 1.0f), 1.0, 1e-6);
+    // Wayland at 150% with a 2x buffer: 0.75 of the density left for the UI. Never below the floor.
+    EXPECT_NEAR(settings_effective_ui_scale(1.5f, 2.0f, 1.0f), 0.75, 1e-6);
+    EXPECT_NEAR(settings_effective_ui_scale(0.5f, 2.0f, 1.0f), UI_SCALE_MIN, 1e-6);
+    // The user's multiplier stacks on the OS scale.
+    EXPECT_NEAR(settings_effective_ui_scale(1.5f, 1.0f, 1.25f), 1.875, 1e-6);
+    // SDL returns 0 on failure, and a bad multiplier falls back to 1.
+    EXPECT_NEAR(settings_effective_ui_scale(0.0f, 0.0f, 1.0f), 1.0, 1e-6);
+    EXPECT_NEAR(settings_effective_ui_scale(2.0f, 1.0f, 0.0f), 2.0, 1e-6);
+    EXPECT_NEAR(settings_effective_ui_scale(2.0f, 1.0f, 50.0f), 2.0, 1e-6);
+}
+
 static void test_screenshot_file_path(void)
 {
     SDL_DateTime time;
@@ -620,6 +933,37 @@ static void test_screenshot_file_path(void)
                 SDL_strcmp(path, "C:\\shots\\capture-viewer_2026-03-07_09-05-04-042.png") == 0);
     char small[16];
     EXPECT_TRUE(!settings_screenshot_file_path("shots", &time, small, sizeof(small)));
+}
+
+// Device claims between instances (issue 64). A second claim in the same process stands in for
+// another instance: a named mutex and an flock on a separate open file both refuse it.
+static void test_device_claims(void)
+{
+    const Uint64 first_key = capture_device_claim_key("Claim Test Device", 0);
+    const Uint64 second_key = capture_device_claim_key("Claim Test Device", 1);
+    EXPECT_TRUE(first_key != 0 && first_key != second_key);
+    EXPECT_TRUE(first_key == capture_device_claim_key("Claim Test Device", 0));
+
+    CaptureDeviceClaim claim;
+    CaptureDeviceClaim other_claim;
+    SDL_zero(claim);
+    SDL_zero(other_claim);
+    EXPECT_TRUE(!capture_is_device_claimed(first_key));
+    EXPECT_TRUE(capture_claim_device(&claim, first_key) && claim.key == first_key);
+    EXPECT_TRUE(capture_is_device_claimed(first_key));
+    EXPECT_TRUE(!capture_claim_device(&other_claim, first_key) && other_claim.key == 0);
+
+    // Moving to another device releases the first.
+    EXPECT_TRUE(capture_claim_device(&claim, second_key) && claim.key == second_key);
+    EXPECT_TRUE(!capture_is_device_claimed(first_key) && capture_is_device_claimed(second_key));
+    // A refused claim keeps the one already held.
+    EXPECT_TRUE(capture_claim_device(&other_claim, first_key));
+    EXPECT_TRUE(!capture_claim_device(&claim, first_key) && claim.key == second_key);
+    EXPECT_TRUE(capture_is_device_claimed(second_key));
+
+    capture_release_device_claim(&claim);
+    capture_release_device_claim(&other_claim);
+    EXPECT_TRUE(!capture_is_device_claimed(first_key) && !capture_is_device_claimed(second_key));
 }
 
 static void test_device_name_matching(void)
@@ -650,9 +994,9 @@ static void settings_test_paths(const char* name, char* folder, size_t folder_si
     SDL_RemovePath(folder); // Fails when not empty, the files below are removed one by one first.
     SDL_CreateDirectory(folder);
     SDL_snprintf(path, path_size, "%ssettings.json", folder);
-    char extra[600];
+    char extra[640];
     SDL_RemovePath(path);
-    SDL_snprintf(extra, sizeof(extra), "%s.tmp", path);
+    SDL_snprintf(extra, sizeof(extra), "%s.%" SDL_PRIu64 ".tmp", path, (Uint64)SDL_GetCurrentThreadID());
     SDL_RemovePath(extra);
     SDL_snprintf(extra, sizeof(extra), "%s.bak", path);
     SDL_RemovePath(extra);
@@ -676,7 +1020,18 @@ static void test_settings_round_trip(void)
     SDL_strlcpy(store.audio_output_name, "Speakers", sizeof(store.audio_output_name));
     settings.audio_input_follows_camera = false;
     settings.overlay_visible = false;
+    settings.fullscreen = true;
+    settings.exclusive_fullscreen = true;
+    settings.ui_scale = 1.5f;
     SDL_strlcpy(settings.screenshot_folder, "D:/Shots", sizeof(settings.screenshot_folder));
+    settings.scaling.filter = RENDER_FILTER_FSR1;
+    settings.scaling.fit_mode = RENDER_FIT_MODE_INTEGER;
+    settings.scaling.sharpness_stops = 0.75f;
+    settings.scaling.sharpen = true;
+    settings.scaling.deblock = RENDER_DEBLOCK_DCT_HIGH;
+    settings.scaling.deblock_strength = 1.75f;
+    settings.scaling.temporal_denoise = true;
+    settings.scaling.temporal_strength = 0.25f;
     settings.profile_request = PROFILE_REQUEST_NONE;
     // Two profiles through the public path: a device switch, an edit (creates one), save as new.
     SDL_CameraSpec modes[] = {make_spec(SDL_PIXELFORMAT_NV12, 1920, 1080, 60), make_spec(SDL_PIXELFORMAT_MJPG, 3840, 2160, 30)};
@@ -700,6 +1055,8 @@ static void test_settings_round_trip(void)
     settings.range_override = COLOR_RANGE_FULL;
     settings.matrix_override = COLOR_MATRIX_BT601;
     settings.audio_delay_ms = 120;
+    settings.picture.red_gain = 0.875f;
+    settings.picture.gamma = 1.25f;
     settings_store_apply_changes(&store, &settings, &previous, &catalog, false, 0);
     previous = settings;
     settings.profile_request = PROFILE_REQUEST_SAVE_AS_NEW;
@@ -721,7 +1078,14 @@ static void test_settings_round_trip(void)
     EXPECT_TRUE(SDL_strcmp(loaded_store.video_device_name, "Cam Link 4K") == 0);
     EXPECT_TRUE(SDL_strcmp(loaded_store.audio_output_name, "Speakers") == 0);
     EXPECT_TRUE(!loaded.audio_input_follows_camera && !loaded.overlay_visible);
+    EXPECT_TRUE(loaded.fullscreen && loaded.exclusive_fullscreen);
+    EXPECT_NEAR(loaded.ui_scale, 1.5, 1e-6);
     EXPECT_TRUE(SDL_strcmp(loaded.screenshot_folder, "D:/Shots") == 0);
+    EXPECT_TRUE(loaded.scaling.filter == RENDER_FILTER_FSR1 && loaded.scaling.fit_mode == RENDER_FIT_MODE_INTEGER);
+    EXPECT_NEAR(loaded.scaling.sharpness_stops, 0.75, 1e-6);
+    EXPECT_TRUE(loaded.scaling.sharpen && loaded.scaling.deblock == RENDER_DEBLOCK_DCT_HIGH && loaded.scaling.temporal_denoise);
+    EXPECT_NEAR(loaded.scaling.deblock_strength, 1.75, 1e-6);
+    EXPECT_NEAR(loaded.scaling.temporal_strength, 0.25, 1e-6);
     EXPECT_TRUE(loaded_store.use_counter == saved_counter);
     EXPECT_TRUE(loaded_store.profile_count == 2);
     // Matched without the colorspace SDL reports, which the file does not keep.
@@ -740,6 +1104,7 @@ static void test_settings_round_trip(void)
                     first->manual_mode.framerate_denominator == 1);
         EXPECT_TRUE(first->range_override == COLOR_RANGE_FULL && first->matrix_override == COLOR_MATRIX_BT601);
         EXPECT_TRUE(first->audio_delay_ms == 120 && second->audio_delay_ms == 120);
+        EXPECT_TRUE(first->picture.red_gain == 0.875f && first->picture.gamma == 1.25f && first->picture.blue_gain == 1.0f);
         EXPECT_TRUE(second->last_used > first->last_used);
     }
     // Applying a loaded profile takes the device's own spec, so the mode matches what the catalog offers.
@@ -758,10 +1123,11 @@ static void test_settings_corrupt_and_interrupted_files(void)
     char folder[512];
     char path[600];
     char backup_path[620];
-    char temporary_path[620];
+    char temporary_path[640];
     settings_test_paths("corrupt", folder, sizeof(folder), path, sizeof(path));
     SDL_snprintf(backup_path, sizeof(backup_path), "%s.bak", path);
-    SDL_snprintf(temporary_path, sizeof(temporary_path), "%s.tmp", path);
+    SDL_snprintf(temporary_path, sizeof(temporary_path), "%s.%" SDL_PRIu64 ".tmp", path,
+                 (Uint64)SDL_GetCurrentThreadID());
 
     // Truncated JSON, as a write without the temporary file could leave: kept as .bak, defaults used.
     EXPECT_TRUE(write_text_file(path, "{\"version\": 1, \"profiles\": [{\"name\": \"Half"));
@@ -775,9 +1141,11 @@ static void test_settings_corrupt_and_interrupted_files(void)
     settings_store_free(&store);
 
     // A crash between writing the temporary file and the rename leaves the old file whole. Its
-    // leftover is ignored on load and replaced by the next save.
+    // leftover is ignored on load, and the next save's own temporary file is gone after the rename.
     EXPECT_TRUE(write_text_file(path, "{\"version\": 1, \"video_device\": \"Old\", \"overlay_visible\": false}"));
-    EXPECT_TRUE(write_text_file(temporary_path, "{\"version\": 1, \"video_dev"));
+    char leftover_path[640];
+    SDL_snprintf(leftover_path, sizeof(leftover_path), "%s.1.tmp", path); // Another process's crash.
+    EXPECT_TRUE(write_text_file(leftover_path, "{\"version\": 1, \"video_dev"));
     settings_store_init(&store, path);
     settings_set_defaults(&settings);
     EXPECT_TRUE(settings_store_load(&store, &settings));
@@ -785,6 +1153,7 @@ static void test_settings_corrupt_and_interrupted_files(void)
     SDL_strlcpy(store.video_device_name, "New", sizeof(store.video_device_name));
     EXPECT_TRUE(settings_store_save(&store, &settings));
     EXPECT_TRUE(!path_exists(temporary_path));
+    SDL_RemovePath(leftover_path);
     settings_store_free(&store);
     settings_store_init(&store, path);
     settings_set_defaults(&settings);
@@ -818,6 +1187,106 @@ static void test_settings_corrupt_and_interrupted_files(void)
     EXPECT_TRUE(!settings_store_load(&store, &settings));
     EXPECT_TRUE(path_exists(backup_path));
     settings_store_free(&store);
+}
+
+// Two instances share one settings file (issue 64). Each save keeps the other's edits.
+static DeviceProfile* find_profile(SettingsStore* store, const char* name)
+{
+    for (int profile_index = 0; profile_index < store->profile_count; ++profile_index)
+    {
+        if (SDL_strcmp(store->profiles[profile_index].name, name) == 0)
+        {
+            return &store->profiles[profile_index];
+        }
+    }
+    return NULL;
+}
+
+static void remove_profile(SettingsStore* store, const char* name)
+{
+    DeviceProfile* profile = find_profile(store, name);
+    if (profile != NULL)
+    {
+        const int profile_index = (int)(profile - store->profiles);
+        SDL_memmove(profile, profile + 1, (size_t)(store->profile_count - profile_index - 1) * sizeof(DeviceProfile));
+        --store->profile_count;
+    }
+}
+
+static void test_settings_two_instances(void)
+{
+    char folder[512];
+    char path[600];
+    settings_test_paths("two_instances", folder, sizeof(folder), path, sizeof(path));
+    EXPECT_TRUE(write_text_file(path, "{\"version\": 1, \"screenshot_folder\": \"S0\", \"profile_use_counter\": 3,"
+                                      " \"profiles\": ["
+                                      "{\"name\": \"Card A\", \"device\": \"Card A\", \"last_used\": 1, \"audio_delay_ms\": 10},"
+                                      "{\"name\": \"Card B\", \"device\": \"Card B\", \"last_used\": 2, \"audio_delay_ms\": 20},"
+                                      "{\"name\": \"Old\", \"device\": \"Card A\", \"last_used\": 3, \"audio_delay_ms\": 30}]}"));
+
+    SettingsStore first_store;
+    SettingsStore second_store;
+    Settings first;
+    Settings second;
+    settings_store_init(&first_store, path);
+    settings_store_init(&second_store, path);
+    settings_set_defaults(&first);
+    settings_set_defaults(&second);
+    EXPECT_TRUE(settings_store_load(&first_store, &first));
+    EXPECT_TRUE(settings_store_load(&second_store, &second));
+    EXPECT_TRUE(first_store.profile_count == 3 && second_store.profile_count == 3);
+
+    // Nothing changed on disk: a save writes this instance's values as they are.
+    first.overlay_visible = false;
+    EXPECT_TRUE(settings_store_save(&first_store, &first));
+
+    // The first instance edits its card's profile and deletes one. The second edits its own card's
+    // profile, a field and renames Old, starting from the file as it was before the first saved.
+    find_profile(&first_store, "Card A")->audio_delay_ms = 111;
+    remove_profile(&first_store, "Old");
+    first_store.use_counter = 5;
+    EXPECT_TRUE(settings_store_save(&first_store, &first));
+    find_profile(&second_store, "Card B")->audio_delay_ms = 222;
+    SDL_strlcpy(second.screenshot_folder, "S1", sizeof(second.screenshot_folder));
+    DeviceProfile* renamed = find_profile(&second_store, "Old");
+    EXPECT_TRUE(renamed != NULL);
+    if (renamed != NULL)
+    {
+        SDL_strlcpy(renamed->name, "New", sizeof(renamed->name));
+    }
+    EXPECT_TRUE(settings_store_save(&second_store, &second));
+
+    // The second instance renamed Old to New: its own edit (New) wins, and the first's delete of the
+    // unchanged Old stands.
+    SettingsStore check_store;
+    Settings check;
+    settings_store_init(&check_store, path);
+    settings_set_defaults(&check);
+    EXPECT_TRUE(settings_store_load(&check_store, &check));
+    EXPECT_TRUE(check_store.profile_count == 3);
+    EXPECT_TRUE(find_profile(&check_store, "Card A") != NULL && find_profile(&check_store, "Card A")->audio_delay_ms == 111);
+    EXPECT_TRUE(find_profile(&check_store, "Card B") != NULL && find_profile(&check_store, "Card B")->audio_delay_ms == 222);
+    EXPECT_TRUE(find_profile(&check_store, "New") != NULL && find_profile(&check_store, "Old") == NULL);
+    EXPECT_TRUE(!check.overlay_visible && SDL_strcmp(check.screenshot_folder, "S1") == 0);
+    EXPECT_TRUE(check_store.use_counter == 5);
+    settings_store_free(&check_store);
+
+    // A later save from the first instance, which still holds the old Card B and S0 in memory, keeps
+    // the second's values because the first never changed them.
+    first.fullscreen = true;
+    EXPECT_TRUE(settings_store_save(&first_store, &first));
+    settings_store_init(&check_store, path);
+    settings_set_defaults(&check);
+    EXPECT_TRUE(settings_store_load(&check_store, &check));
+    EXPECT_TRUE(check_store.profile_count == 3 && find_profile(&check_store, "New") != NULL);
+    EXPECT_TRUE(find_profile(&check_store, "Card B") != NULL && find_profile(&check_store, "Card B")->audio_delay_ms == 222);
+    EXPECT_TRUE(check.fullscreen && SDL_strcmp(check.screenshot_folder, "S1") == 0);
+    settings_store_free(&check_store);
+
+    settings_store_free(&first_store);
+    settings_store_free(&second_store);
+    SDL_RemovePath(path);
+    SDL_RemovePath(folder);
 }
 
 static void test_settings_profiles(void)
@@ -887,13 +1356,19 @@ static void test_settings_profiles(void)
     APPLY(true);
     EXPECT_TRUE(store.profiles[1].audio_delay_ms == 140 && store.profiles[0].audio_delay_ms == 80);
 
+    settings.picture.saturation = 1.5f;
+    APPLY(true);
+    EXPECT_TRUE(store.profiles[1].picture.saturation == 1.5f && store.profiles[0].picture.saturation == 1.0f);
+
     // Switching away and back applies the most recently used profile for that device.
     settings.camera_id = 2;
     APPLY(true);
     EXPECT_TRUE(settings.active_profile_index == -1 && settings.audio_delay_ms == 0 && settings.manual_mode.format == 0);
+    EXPECT_TRUE(picture_adjustments_are_default(&settings.picture));
     settings.camera_id = 1;
     APPLY(true);
     EXPECT_TRUE(settings.active_profile_index == 1 && settings.audio_delay_ms == 140);
+    EXPECT_TRUE(settings.picture.saturation == 1.5f);
     EXPECT_TRUE(SDL_strcmp(settings.profile_name, "Console 2") == 0);
 
     // Picking the other profile loads it and makes it the most recent for this device.
@@ -936,6 +1411,11 @@ static void test_settings_profiles(void)
     settings.audio_output_id = 0;
     APPLY(true);
     EXPECT_TRUE(store.audio_output_name[0] == '\0');
+    // Window mode is global: a change marks the file dirty and leaves the profile alone.
+    store.is_dirty = false;
+    settings.exclusive_fullscreen = true;
+    APPLY(false);
+    EXPECT_TRUE(store.is_dirty && store.profiles[settings.active_profile_index].audio_delay_ms == settings.audio_delay_ms);
 #undef APPLY
 
     // Debounced save: not before the delay. The path is invalid, so the failed save clears the flag.
@@ -1018,6 +1498,74 @@ static void test_replay_still(void)
     }
 }
 
+static void test_jpeg_quantization(void)
+{
+    Uint16 luma[CAPTURE_JPEG_BLOCK_COEFFICIENTS];
+    Uint16 chroma[CAPTURE_JPEG_BLOCK_COEFFICIENTS];
+
+    // A hand-built header: an 8-bit table in slot 0 (zigzag index i holds i + 1), a 16-bit table in slot 1
+    // (zigzag index i holds 300 + i), and a frame header whose luma uses slot 0 and chroma slot 1.
+    Uint8 packet[2 + (4 + 1 + 64) + (4 + 1 + 128) + (2 + 2 + 6 + 3 * 3) + 4];
+    size_t length = 0;
+    packet[length++] = 0xFF;
+    packet[length++] = 0xD8;
+    packet[length++] = 0xFF;
+    packet[length++] = 0xDB;
+    packet[length++] = 0x00;
+    packet[length++] = 2 + 1 + 64;
+    packet[length++] = 0x00;
+    for (int index = 0; index < 64; ++index)
+    {
+        packet[length++] = (Uint8)(index + 1);
+    }
+    packet[length++] = 0xFF;
+    packet[length++] = 0xDB;
+    packet[length++] = 0x00;
+    packet[length++] = 2 + 1 + 128;
+    packet[length++] = 0x11;
+    for (int index = 0; index < 64; ++index)
+    {
+        packet[length++] = (Uint8)((300 + index) >> 8);
+        packet[length++] = (Uint8)((300 + index) & 0xFF);
+    }
+    const Uint8 frame_header[] = {0xFF, 0xC0, 0x00, 17,   8,    0x00, 0x10, 0x00, 0x10, 3,
+                                  1,    0x21, 0,    2,    0x11, 1,    3,    0x11, 1};
+    SDL_memcpy(packet + length, frame_header, sizeof(frame_header));
+    length += sizeof(frame_header);
+    const Uint8 scan_start[] = {0xFF, 0xDA, 0x00, 0x02};
+    SDL_memcpy(packet + length, scan_start, sizeof(scan_start));
+    length += sizeof(scan_start);
+    EXPECT_TRUE(length == sizeof(packet));
+
+    EXPECT_TRUE(capture_parse_jpeg_quantization(packet, length, luma, chroma));
+    // Zigzag index 1 is natural index 1, zigzag 2 is natural 8, zigzag 63 is natural 63.
+    EXPECT_TRUE(luma[0] == 1 && luma[1] == 2 && luma[8] == 3 && luma[63] == 64);
+    EXPECT_TRUE(chroma[0] == 300 && chroma[1] == 301 && chroma[8] == 302 && chroma[63] == 363);
+
+    // Truncated inside the second table, and a frame header naming an undefined slot, both fail.
+    EXPECT_TRUE(!capture_parse_jpeg_quantization(packet, 40 + 64, luma, chroma));
+    packet[2 + 69 + 133 + 12] = 0x02; // Luma component's slot -> 2.
+    EXPECT_TRUE(!capture_parse_jpeg_quantization(packet, length, luma, chroma));
+    EXPECT_TRUE(!capture_parse_jpeg_quantization(packet, 1, luma, chroma));
+
+    // The committed card-style packet: one table that every component uses.
+    size_t file_size = 0;
+    Uint8* file = (Uint8*)SDL_LoadFile(CAPTURE_VIEWER_TEST_DATA_DIR "/still_gray_64x32_422.mjpg", &file_size);
+    EXPECT_TRUE(file != NULL);
+    if (file != NULL)
+    {
+        EXPECT_TRUE(capture_parse_jpeg_quantization(file, file_size, luma, chroma));
+        EXPECT_TRUE(luma[0] == 8 && luma[1] == 4 && luma[8] == 4 && luma[63] == 20);
+        EXPECT_TRUE(SDL_memcmp(luma, chroma, sizeof(luma)) == 0);
+        SDL_free(file);
+    }
+
+    // Quality 75: half the standard's example steps.
+    capture_default_jpeg_quantization(luma, chroma);
+    EXPECT_TRUE(luma[0] == 8 && luma[1] == 6 && luma[63] == 50);
+    EXPECT_TRUE(chroma[0] == 9 && chroma[63] == 50);
+}
+
 static void test_replay_timing_helpers(void)
 {
     // 59.94 fps: frame 60000 lands exactly on 1001 s, with no accumulated rounding.
@@ -1049,6 +1597,27 @@ static void test_replay_timing_helpers(void)
     EXPECT_TRUE(capture_replay_audio_bytes_at(&source, 10000) == 0);
     EXPECT_TRUE(capture_replay_audio_bytes_at(&source, 30000) == 4);
     EXPECT_TRUE(capture_replay_audio_bytes_at(&source, 10 * SDL_NS_PER_SECOND) == 96000);
+}
+
+// Issue #55: the ShadowCast pads 1080p60 with 4-byte start-then-end-of-image packets between real frames.
+static void test_mjpeg_empty_packets(void)
+{
+    const Uint8 empty[] = {0xFF, 0xD8, 0xFF, 0xD9};
+    EXPECT_TRUE(!capture_mjpeg_packet_has_scan(empty, sizeof(empty)));
+    // Headers but no scan, with a fill byte before the end-of-image marker.
+    const Uint8 headers_only[] = {0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xFF, 0xD9};
+    EXPECT_TRUE(!capture_mjpeg_packet_has_scan(headers_only, sizeof(headers_only)));
+    // A real frame's header walk reaches start-of-scan, also through a restart-interval segment.
+    const Uint8 with_scan[] = {0xFF, 0xD8, 0xFF, 0xDD, 0x00, 0x04, 0x00, 0x10, 0xFF, 0xDA, 0x00, 0x02, 0x12, 0xFF, 0xD9};
+    EXPECT_TRUE(capture_mjpeg_packet_has_scan(with_scan, sizeof(with_scan)));
+    // Malformed or cut-short packets go to the decoder, which reports them.
+    const Uint8 not_jpeg[] = {0x00, 0x00, 0xFF, 0xD9};
+    EXPECT_TRUE(capture_mjpeg_packet_has_scan(not_jpeg, sizeof(not_jpeg)));
+    const Uint8 cut_short[] = {0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00};
+    EXPECT_TRUE(capture_mjpeg_packet_has_scan(cut_short, sizeof(cut_short)));
+    const Uint8 bad_length[] = {0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x01, 0xFF, 0xD9};
+    EXPECT_TRUE(capture_mjpeg_packet_has_scan(bad_length, sizeof(bad_length)));
+    EXPECT_TRUE(capture_mjpeg_packet_has_scan(empty, 2));
 }
 
 static void test_replay_avi_load(void)
@@ -1131,7 +1700,7 @@ static ReplayRunResult run_replay(const char* path, CaptureReplayEnd end_behavio
     const Uint32 wake_event_type = SDL_RegisterEvents(1);
     CaptureContext capture;
     EXPECT_TRUE(capture_start(&capture, wake_event_type, &source));
-    EXPECT_TRUE(capture_request_open(&capture, CAPTURE_REPLAY_SOURCE_ID, &source.spec));
+    EXPECT_TRUE(capture_request_open(&capture, CAPTURE_REPLAY_SOURCE_ID, &source.spec, false));
     Uint8 previous_luma[64 * 36];
     SDL_zeroa(previous_luma);
     const Uint64 end_ns = SDL_GetTicksNS() + run_ns;
@@ -1350,18 +1919,27 @@ int main(int argc, char* argv[])
     test_frame_sample();
     test_range_detection();
     test_color_conversion();
+    test_picture_adjustments();
+    test_eyedropper_gains();
     test_fit_rect();
+    test_fsr_scaling();
+    test_cleanup_constants();
     test_audio_queue_policy();
     test_mode_picker();
     test_command_line();
+    test_ui_scale();
     test_screenshot_file_path();
     test_device_name_matching();
+    test_device_claims();
     test_settings_round_trip();
     test_settings_corrupt_and_interrupted_files();
+    test_settings_two_instances();
     test_settings_profiles();
     test_device_quirks();
     test_replay_still();
+    test_jpeg_quantization();
     test_replay_timing_helpers();
+    test_mjpeg_empty_packets();
     test_replay_avi_load();
     if (SDL_Init(SDL_INIT_EVENTS))
     {

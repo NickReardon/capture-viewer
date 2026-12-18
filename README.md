@@ -29,7 +29,18 @@ Humans and coding agents follow [AGENTS.md](AGENTS.md).
 
 Needs CMake 3.25 or later, Ninja and [vcpkg](https://github.com/microsoft/vcpkg) with `VCPKG_ROOT` set. vcpkg builds SDL3, FFmpeg and cJSON from `vcpkg.json` on the first configure, which takes a while. Dear ImGui and cimgui are fetched by CMake.
 
-**Windows** (from a Developer PowerShell or "x64 Native Tools" prompt for Visual Studio 2022):
+**Windows, one step:** run `build.cmd` (double-click works) or `.\build.ps1` from any PowerShell. It enters the x64 developer environment of the newest Visual Studio (2022 or later), sets `VCPKG_ROOT` after it (the developer environment points it at the Visual Studio bundled vcpkg), then configures and builds `windows-debug`.
+
+```
+.\build.ps1                                      # Debug build
+.\build.ps1 -Run                                 # build, then launch
+.\build.ps1 -Config Release -Run --no-overlay    # Release; unknown arguments go to the app
+.\build.ps1 -VcpkgRoot D:\tools\vcpkg            # vcpkg somewhere the script does not look
+```
+
+vcpkg is found from `-VcpkgRoot`, then `CAPTURE_VIEWER_VCPKG_ROOT`, then `VCPKG_ROOT` as set before the script ran, then a `vcpkg.exe` on `PATH`, then `D:\vcpkg`, `C:\vcpkg`, `C:\src\vcpkg` and `%USERPROFILE%\vcpkg`.
+
+**Windows, by hand** (from a Developer PowerShell or "x64 Native Tools" prompt for Visual Studio 2022, with `VCPKG_ROOT` set after the prompt opens):
 
 ```
 cmake --preset windows-release
@@ -49,11 +60,11 @@ cmake --build --preset linux-debug
 
 The `ci-*` presets build without the Linux desktop feature, so their SDL has no window or audio backend. They exist for compiling and unit tests.
 
-**Shaders** are compiled offline. After editing `shaders/present.hlsl`, run `tools/compile_shaders.sh` with DXC on `PATH` (or `DXC=/path/to/dxc`) and commit the regenerated `src/present_shaders.h`.
+**Shaders** are compiled offline. After editing a file in `shaders/`, run `tools/compile_shaders.sh spirv` with a DXC that has SPIR-V codegen and `tools/compile_shaders.sh dxil` with one that signs DXIL (the Windows SDK's, from Git Bash), then commit the regenerated `src/present_shaders_spirv.h` and `src/present_shaders_dxil.h`. See the script's header for details.
 
 ## Using it
 
-The overlay opens on start. Pick the video device and, if the audio input was not matched automatically, the capture card's audio input. Raise **Audio delay** until sound lines up with the picture. **F1** hides the overlay and the cursor, **F11** or **Alt+Enter** toggles borderless fullscreen.
+The overlay opens on start. Pick the video device and, if the audio input was not matched automatically, the capture card's audio input. Raise **Audio delay** until sound lines up with the picture. **F1** hides the overlay and the cursor, **F11** or **Alt+Enter** toggles fullscreen. **Window** in the overlay picks windowed, borderless fullscreen or exclusive fullscreen, and the choice is saved. Exclusive fullscreen keeps the desktop resolution and refresh rate and minimizes when another app takes focus.
 
 Mode, color and audio delay are saved in a **profile**. The first change on a device creates one named after it, and switching to a device applies the profile last used with it. With several profiles, pick one under **Profile**: green marks profiles used with this device, yellow ones from a device with a similar name. Settings are saved to `settings.json` in `%APPDATA%\capture-viewer\` on Windows and `~/.local/share/capture-viewer/` on Linux. A damaged file is kept as `settings.json.bak` and the app starts with defaults. Launches with command line options neither read nor write it.
 

@@ -50,6 +50,7 @@ typedef struct AutoModeProbe
     bool is_measuring;
     Uint64 start_ns;       // First frame seen after the open, 0 until it arrives.
     Uint64 start_sequence;
+    Uint64 start_empty_packet_total;
     int demotion_count;    // Demotions since the last open the user caused.
 } AutoModeProbe;
 
@@ -58,6 +59,8 @@ typedef struct AutoModeProbe
 
 // Long enough to average out a slow start, short enough that a bad pick is replaced quickly.
 #define AUTO_MODE_PROBE_SECONDS 3u
+// Packets, real and empty, before empty MJPEG packets give an early verdict. Half a second at 60 fps.
+#define AUTO_MODE_EMPTY_PACKET_SAMPLE 30u
 
 // Lost device and no-signal recovery (issue #9). Main thread only. Every reopen goes through the command
 // flag like any other open (ADR 0004).
@@ -101,6 +104,12 @@ typedef struct App
     char active_mode[96];
     SDL_CameraSpec requested_spec;
     const CaptureFrame* pending_frame; // Main thread's pool slot, valid until the next take.
+    // The newest taken frame, kept after it is presented for the eyedropper. Main's slot stays main's
+    // until the next take, so reading its planes is safe. NULL once the video is cleared.
+    const CaptureFrame* shown_frame;
+    char eyedropper_message[128];
+    SDL_Cursor* eyedropper_cursor;  // Crosshair, created at startup. NULL leaves the arrow.
+    bool eyedropper_cursor_shown;
     // Copied from the last frame so color resolution never reads a slot the capture thread may own.
     ColorRange last_reported_range;
     ColorMatrix last_reported_matrix;
@@ -132,6 +141,14 @@ typedef struct App
     // Corner notice for screenshot results (issue #14).
     char screenshot_notice[COMMAND_LINE_PATH_CAPACITY + 64];
     Uint64 screenshot_notice_until_ns; // 0 = not shown.
+    // Hover controls (issue #49): shown while the mouse moves, until then.
+    Uint64 hover_controls_until_ns; // 0 = hidden.
+    HoverControlsAction hover_controls_action;
+    // UI scale (issue #63). The style before scaling, since ScaleAllSizes multiplies what is there.
+    float ui_scale;      // Applied scale, 0 before the first apply.
+    ImGuiStyle base_style;
+    ImFont* bitmap_font; // Loaded on first use. Pixel-clean at 13 px only.
+    ImFont* vector_font; // Loaded on first use. Sharp at larger sizes.
 
     // Command line test run.
     const CommandLineOptions* options;
@@ -142,6 +159,8 @@ typedef struct App
     bool window_screenshot_done;
     Uint64 started_ns;
     Uint64 capture_opened_ns;
+    CaptureDeviceClaim device_claim; // The video device this instance has open, so others leave it alone.
+    Uint64 claims_checked_ns;        // When CameraEntry.is_claimed_elsewhere was last refreshed.
     int exit_code;
 } App;
 
@@ -210,6 +229,26 @@ static CameraEntry* app_find_camera(App* app, SDL_CameraID camera_id)
     return NULL;
 }
 
+// Instances (issue 64)
+
+#define DEVICE_CLAIM_CHECK_INTERVAL_NS (2 * SDL_NS_PER_SECOND)
+
+static void app_refresh_claimed_devices(App* app)
+{
+    app->claims_checked_ns = SDL_GetTicksNS();
+    for (int camera_index = 0; camera_index < app->catalog.camera_count; ++camera_index)
+    {
+        CameraEntry* camera = &app->catalog.cameras[camera_index];
+        const bool is_claimed_elsewhere = camera->claim_key != 0 && camera->claim_key != app->device_claim.key &&
+                                          capture_is_device_claimed(camera->claim_key);
+        if (is_claimed_elsewhere != camera->is_claimed_elsewhere)
+        {
+            camera->is_claimed_elsewhere = is_claimed_elsewhere;
+            app->window_needs_redraw = true; // The device picker shows it.
+        }
+    }
+}
+
 static bool app_is_automatic_mode(const App* app)
 {
     return app->settings.manual_mode.format == SDL_PIXELFORMAT_UNKNOWN;
@@ -243,6 +282,25 @@ static bool app_resolve_capture_spec(const App* app, SDL_CameraSpec* out_spec)
     return true;
 }
 
+// True when the current camera's spec is NV12 the OS likely decodes from MJPEG, so its frames carry
+// JPEG artifacts that deblocking can treat.
+static bool app_is_spec_likely_decoded(const App* app, const SDL_CameraSpec* spec)
+{
+    const CameraEntry* camera = device_catalog_find_camera(&app->catalog, app->settings.camera_id);
+    if (camera == NULL)
+    {
+        return false;
+    }
+    for (int mode_index = 0; mode_index < camera->mode_count; ++mode_index)
+    {
+        if (SDL_memcmp(&camera->modes[mode_index], spec, sizeof(SDL_CameraSpec)) == 0)
+        {
+            return camera_mode_is_likely_decoded(camera, mode_index);
+        }
+    }
+    return false;
+}
+
 // The device to use after a catalog refresh: the current one while it is present and is the one the
 // user saved, otherwise the saved one when present, otherwise the fallback. A change made in the overlay
 // that the settings diff has not recorded yet (current differs from previous) is kept.
@@ -274,15 +332,20 @@ static void app_select_default_devices(App* app)
     const Settings before = *settings;
 
     // Names, not IDs, because two identical units share a name and the user may have picked the second.
+    // Devices another instance has open count as absent.
     const CameraEntry* current_camera = device_catalog_find_camera(&app->catalog, settings->camera_id);
-    const CameraEntry* saved_camera = device_catalog_find_camera_by_name(&app->catalog, store->video_device_name);
+    if (current_camera != NULL && current_camera->is_claimed_elsewhere)
+    {
+        current_camera = NULL;
+    }
+    const CameraEntry* saved_camera = device_catalog_find_free_camera_by_name(&app->catalog, store->video_device_name);
     const bool is_saved_camera = current_camera != NULL && SDL_strcmp(current_camera->name, store->video_device_name) == 0;
     if (current_camera == NULL && app->recovery.is_active)
     {
         // Wait for the lost device rather than switch to another one. A replugged device comes back under a
         // new id with the same name. It is the same device, so the id changes without a device switch and
         // its profile and manual mode stay (ADR 0007).
-        const CameraEntry* returned_camera = device_catalog_find_camera_by_name(&app->catalog, app->recovery.device_name);
+        const CameraEntry* returned_camera = device_catalog_find_free_camera_by_name(&app->catalog, app->recovery.device_name);
         if (returned_camera != NULL)
         {
             LOG_INFO(LOG_CHANNEL_DEVICE, "%s is back in the device list", returned_camera->name);
@@ -297,7 +360,14 @@ static void app_select_default_devices(App* app)
     else if (current_camera == NULL ||
         (saved_camera != NULL && !is_saved_camera && settings->camera_id == previous->camera_id))
     {
-        const SDL_CameraID fallback_id = app->catalog.camera_count > 0 ? app->catalog.cameras[0].id : 0;
+        SDL_CameraID fallback_id = 0;
+        for (int camera_index = 0; camera_index < app->catalog.camera_count && fallback_id == 0; ++camera_index)
+        {
+            if (!app->catalog.cameras[camera_index].is_claimed_elsewhere)
+            {
+                fallback_id = app->catalog.cameras[camera_index].id;
+            }
+        }
         const SDL_CameraID camera_id = saved_camera != NULL ? saved_camera->id : fallback_id;
         if (camera_id != settings->camera_id)
         {
@@ -325,6 +395,34 @@ static void app_select_default_devices(App* app)
     {
         app->device_changed_by_app = true;
     }
+}
+
+// Claims the device before it opens. When another instance holds it, marks it, picks another device
+// the way a catalog refresh does and returns false.
+// Ceiling: the claim moves to the new device when the open is requested, a few milliseconds before the
+// capture thread closes the old one, so another instance picking the old device in that window opens it
+// shared. Upgrade: release the old claim on CAPTURE_EVENT_OPENED for the new device.
+static bool app_claim_camera(App* app, SDL_CameraID camera_id)
+{
+    CameraEntry* camera = app_find_camera(app, camera_id);
+    if (camera == NULL || camera->claim_key == 0)
+    {
+        capture_release_device_claim(&app->device_claim); // The replay source needs no claim.
+        return true;
+    }
+    if (camera->claim_key == app->device_claim.key)
+    {
+        return true;
+    }
+    if (capture_claim_device(&app->device_claim, camera->claim_key))
+    {
+        LOG_INFO(LOG_CHANNEL_DEVICE, "Claimed '%s' for this window", camera->name);
+        return true;
+    }
+    LOG_WARNING(LOG_CHANNEL_DEVICE, "'%s' is in use by another window, choosing another device", camera->name);
+    camera->is_claimed_elsewhere = true;
+    app_select_default_devices(app);
+    return false;
 }
 
 static void app_resolve_color(const App* app, ColorRange* out_range, ColorMatrix* out_matrix)
@@ -429,6 +527,99 @@ static void app_load_quirks(App* app)
 
 static void app_end_recovery(App* app, const char* reason);
 
+// Windowed, borderless fullscreen or exclusive fullscreen on the window's display (issue #42).
+// Exclusive uses the desktop resolution and refresh, so ADR 0007's display-refresh rule sees the same rate in
+// every mode. SDL_GPU presents through a flip-model swapchain in both fullscreen kinds, so on Windows exclusive
+// differs from borderless only in owning the display mode and minimizing on focus loss.
+// Ceiling: no refresh-rate matching to the capture rate. Upgrade: a mode picker, after an ADR 0009 revisit.
+static void app_apply_window_mode(App* app)
+{
+    const Settings* settings = &app->settings;
+    const SDL_DisplayMode* fullscreen_mode = NULL;
+    SDL_DisplayMode closest_mode;
+    if (settings->exclusive_fullscreen)
+    {
+        const SDL_DisplayID display = SDL_GetDisplayForWindow(app->window);
+        const SDL_DisplayMode* desktop_mode = SDL_GetDesktopDisplayMode(display);
+        if (desktop_mode != NULL && SDL_GetClosestFullscreenDisplayMode(display, desktop_mode->w, desktop_mode->h,
+                                                                        desktop_mode->refresh_rate, true, &closest_mode))
+        {
+            fullscreen_mode = &closest_mode;
+        }
+        else
+        {
+            LOG_WARNING(LOG_CHANNEL_RENDER, "No exclusive fullscreen mode (%s), using borderless", SDL_GetError());
+        }
+    }
+    if (!SDL_SetWindowFullscreenMode(app->window, fullscreen_mode))
+    {
+        LOG_WARNING(LOG_CHANNEL_RENDER, "SDL_SetWindowFullscreenMode failed: %s", SDL_GetError());
+    }
+    if (!SDL_SetWindowFullscreen(app->window, settings->fullscreen))
+    {
+        LOG_WARNING(LOG_CHANNEL_RENDER, "SDL_SetWindowFullscreen failed: %s", SDL_GetError());
+    }
+    if (!settings->fullscreen)
+    {
+        LOG_INFO(LOG_CHANNEL_RENDER, "Window mode: windowed");
+    }
+    else if (fullscreen_mode != NULL)
+    {
+        LOG_INFO(LOG_CHANNEL_RENDER, "Window mode: exclusive fullscreen %dx%d@%.2f Hz", fullscreen_mode->w,
+                 fullscreen_mode->h, (double)fullscreen_mode->refresh_rate);
+    }
+    else
+    {
+        LOG_INFO(LOG_CHANNEL_RENDER, "Window mode: borderless fullscreen");
+    }
+}
+
+// Sizes and fonts follow the display's content scale times the user's multiplier. Runs between frames
+// only: at startup, on a settings change and on SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED.
+static void app_apply_ui_scale(App* app)
+{
+    if (!app->imgui_ready)
+    {
+        return;
+    }
+    const float display_scale = SDL_GetWindowDisplayScale(app->window);
+    const float pixel_density = SDL_GetWindowPixelDensity(app->window);
+    const float scale = settings_effective_ui_scale(display_scale, pixel_density, app->settings.ui_scale);
+    if (scale == app->ui_scale)
+    {
+        return;
+    }
+    ImGuiStyle* style = igGetStyle();
+    *style = app->base_style;
+    ImGuiStyle_ScaleAllSizes(style, scale);
+    style->FontScaleDpi = scale;
+
+    // Font size in framebuffer pixels decides the font, with the threshold ImGui's AddFontDefault uses.
+    ImGuiIO* io = igGetIO_Nil();
+    const float font_pixels = 13.0f * scale * (pixel_density > 0.0f ? pixel_density : 1.0f);
+    const bool wants_vector = font_pixels >= 15.0f;
+    ImFont** font_slot = wants_vector ? &app->vector_font : &app->bitmap_font;
+    if (*font_slot == NULL)
+    {
+        *font_slot = wants_vector ? ImFontAtlas_AddFontDefaultVector(io->Fonts, NULL)
+                                  : ImFontAtlas_AddFontDefaultBitmap(io->Fonts, NULL);
+    }
+    if (*font_slot != NULL)
+    {
+        io->FontDefault = *font_slot;
+    }
+    else
+    {
+        LOG_WARNING(LOG_CHANNEL_RENDER, "Default %s font failed to load, keeping the current font",
+                    wants_vector ? "vector" : "bitmap");
+    }
+
+    LOG_INFO(LOG_CHANNEL_RENDER, "UI scale %.2f (display %.2f, pixel density %.2f, user %.2f), %s font", scale,
+             display_scale, pixel_density, app->settings.ui_scale, wants_vector ? "vector" : "bitmap");
+    app->ui_scale = scale;
+    app->window_needs_redraw = true;
+}
+
 // Settings diff (ADR 0005). Every side effect of a settings change happens here.
 
 static void settings_apply_changes(App* app)
@@ -493,12 +684,17 @@ static void settings_apply_changes(App* app)
         {
             if (capture_request_close(&app->capture))
             {
+                capture_release_device_claim(&app->device_claim);
                 app->capture_reconfigure_pending = false;
                 app->capture_state = settings->camera_id == 0 ? "No device" : "No supported mode";
                 app->active_mode[0] = '\0';
             }
         }
-        else if (capture_request_open(&app->capture, settings->camera_id, &spec))
+        else if (!app_claim_camera(app, settings->camera_id))
+        {
+            // app_claim_camera picked another device. The open stays pending for it.
+        }
+        else if (capture_request_open(&app->capture, settings->camera_id, &spec, app_is_spec_likely_decoded(app, &spec)))
         {
             app->capture_reconfigure_pending = false;
             app->is_device_closed = false;
@@ -523,27 +719,46 @@ static void settings_apply_changes(App* app)
         LOG_INFO(LOG_CHANNEL_AUDIO, "Audio delay %d ms", settings->audio_delay_ms);
     }
 
-    if (settings->fullscreen != previous->fullscreen)
+    if (settings->fullscreen != previous->fullscreen ||
+        (settings->fullscreen && settings->exclusive_fullscreen != previous->exclusive_fullscreen))
     {
-        // Borderless fullscreen on the window's display. Exclusive fullscreen is a later ADR (0009).
-        if (!SDL_SetWindowFullscreen(app->window, settings->fullscreen))
-        {
-            LOG_WARNING(LOG_CHANNEL_RENDER, "SDL_SetWindowFullscreen failed: %s", SDL_GetError());
-        }
+        app_apply_window_mode(app);
+    }
+
+    if (settings->ui_scale != previous->ui_scale)
+    {
+        app_apply_ui_scale(app);
     }
 
     if (settings->overlay_visible != previous->overlay_visible)
     {
-        // A hidden overlay hides the cursor too, so it does not sit over the game.
-        if (settings->overlay_visible)
-        {
-            SDL_ShowCursor();
-        }
-        else
-        {
-            SDL_HideCursor();
-        }
+        app->window_needs_redraw = true; // app_update_cursor follows the change.
+    }
+
+    if (!render_scaling_equals(&settings->scaling, &previous->scaling))
+    {
+        const RenderScaling* scaling = &settings->scaling;
+        LOG_INFO(LOG_CHANNEL_RENDER,
+                 "Picture filters: fit %s, upscale %s, sharpen %s, sharpness %.2f stops, deblock %s at %.2f, temporal denoise %s at %.2f",
+                 render_fit_mode_name(scaling->fit_mode), render_filter_name(scaling->filter), scaling->sharpen ? "on" : "off",
+                 (double)scaling->sharpness_stops,
+                 render_deblock_name(scaling->deblock), (double)scaling->deblock_strength,
+                 scaling->temporal_denoise ? "on" : "off", (double)scaling->temporal_strength);
         app->window_needs_redraw = true;
+    }
+
+    if (!picture_adjustments_equal(&settings->picture, &previous->picture))
+    {
+        // Verbose: a slider drag changes it every frame.
+        LOG_VERBOSE(LOG_CHANNEL_RENDER, "Picture: gains %.3f %.3f %.3f, brightness %+.3f, contrast %.3f, saturation %.3f, gamma %.3f",
+                    (double)settings->picture.red_gain, (double)settings->picture.green_gain, (double)settings->picture.blue_gain,
+                    (double)settings->picture.brightness, (double)settings->picture.contrast,
+                    (double)settings->picture.saturation, (double)settings->picture.gamma);
+        app->window_needs_redraw = true;
+    }
+    if (settings->eyedropper_active != previous->eyedropper_active && settings->eyedropper_active)
+    {
+        app->eyedropper_message[0] = '\0';
     }
 
     if (settings->range_override != previous->range_override || settings->matrix_override != previous->matrix_override)
@@ -589,16 +804,27 @@ static void app_probe_auto_mode(App* app, const CaptureFrame* frame)
     {
         probe->start_ns = now_ns;
         probe->start_sequence = frame->sequence;
+        probe->start_empty_packet_total = frame->empty_packet_total;
         return;
     }
     const Uint64 elapsed_ns = now_ns - probe->start_ns;
-    if (elapsed_ns < AUTO_MODE_PROBE_SECONDS * SDL_NS_PER_SECOND)
+    const Uint64 real_frames = frame->sequence - probe->start_sequence;
+    const Uint64 empty_packets = frame->empty_packet_total - probe->start_empty_packet_total;
+    const Uint64 packets = real_frames + empty_packets;
+    // A device that pads its real frames with empty packets states its real rate exactly, so a mode that
+    // falls short is judged in half a second instead of the full window (issue #55).
+    const float advertised_frame_rate = capture_spec_frame_rate(&app->requested_spec);
+    const float real_share = packets > 0 ? (float)((double)real_frames / (double)packets) : 1.0f;
+    const bool is_padded_short = empty_packets > 0 && packets >= AUTO_MODE_EMPTY_PACKET_SAMPLE &&
+                                 advertised_frame_rate > 0.0f && real_share < CAPTURE_UNDER_DELIVERY_RATIO;
+    if (!is_padded_short && elapsed_ns < AUTO_MODE_PROBE_SECONDS * SDL_NS_PER_SECOND)
     {
         return;
     }
     probe->is_measuring = false;
     const float delivered_frame_rate =
-        (float)((double)(frame->sequence - probe->start_sequence) * 1.0e9 / (double)elapsed_ns);
+        is_padded_short ? advertised_frame_rate * real_share
+                        : (float)((double)real_frames * 1.0e9 / (double)elapsed_ns);
     CameraEntry* camera = app_find_camera(app, app->settings.camera_id);
     if (camera == NULL || !app_is_automatic_mode(app))
     {
@@ -617,8 +843,16 @@ static void app_probe_auto_mode(App* app, const CaptureFrame* frame)
     {
         return; // The catalog changed since the open, the next open probes again.
     }
-    LOG_INFO(LOG_CHANNEL_CAPTURE, "Auto: %s delivered %.1f fps over %u s", app->active_mode, (double)delivered_frame_rate,
-             AUTO_MODE_PROBE_SECONDS);
+    if (is_padded_short)
+    {
+        LOG_INFO(LOG_CHANNEL_CAPTURE, "Auto: %s delivered %.1f fps, %llu of %llu packets empty", app->active_mode,
+                 (double)delivered_frame_rate, (unsigned long long)empty_packets, (unsigned long long)packets);
+    }
+    else
+    {
+        LOG_INFO(LOG_CHANNEL_CAPTURE, "Auto: %s delivered %.1f fps over %u s", app->active_mode, (double)delivered_frame_rate,
+                 AUTO_MODE_PROBE_SECONDS);
+    }
     const int slow_mode_count = app->store.slow_mode_count;
     if (settings_auto_mode_measured(&app->store, camera, mode_index, delivered_frame_rate, app_display_refresh_hz(app),
                                     &probe->demotion_count))
@@ -672,6 +906,7 @@ static void app_show_no_signal(App* app, const char* reason)
     }
     // Never keep the last frame up as if it were live.
     app->pending_frame = NULL;
+    app->shown_frame = NULL;
     render_clear_video(&app->render);
     // The Auto probe window restarts at the next frame, so the gap does not read as a slow mode.
     app->auto_probe.start_ns = 0;
@@ -880,6 +1115,7 @@ static void app_handle_capture_event(App* app, Sint32 code)
         app->is_device_closed = true;
         app->capture_state = "Open failed, see log";
         render_clear_video(&app->render);
+        app->shown_frame = NULL;
         app->window_needs_redraw = true;
         if (app->is_test_run)
         {
@@ -894,16 +1130,110 @@ static void app_handle_capture_event(App* app, Sint32 code)
         app->is_device_running = false;
         app->is_device_closed = true;
         render_clear_video(&app->render);
+        app->shown_frame = NULL;
         app->window_needs_redraw = true;
         break;
     case CAPTURE_EVENT_DEVICE_LOST:
         app->is_device_running = false;
         app->is_device_closed = true;
+        render_clear_video(&app->render);
+        app->shown_frame = NULL;
+        app->window_needs_redraw = true;
         app_begin_recovery(app, "device lost or permission denied");
         break;
     default:
         break;
     }
+}
+
+// Eyedropper white balance (issue #22)
+
+// 5x5 source pixels around the click.
+#define EYEDROPPER_PATCH_RADIUS 2
+
+static void app_set_eyedropper_message(App* app, const char* text)
+{
+    SDL_strlcpy(app->eyedropper_message, text, sizeof(app->eyedropper_message));
+    LOG_INFO(LOG_CHANNEL_RENDER, "Eyedropper: %s", text);
+    app->window_needs_redraw = true;
+}
+
+// A click while the eyedropper is on. Clicks outside the picture are ignored and keep it on, as does a
+// refused patch, so the user can pick again.
+static void app_pick_white_balance(App* app, float window_x, float window_y)
+{
+    const CaptureFrame* frame = app->shown_frame;
+    if (frame == NULL || frame->width <= 0 || frame->height <= 0)
+    {
+        app_set_eyedropper_message(app, "No picture to sample yet.");
+        return;
+    }
+    int pixel_width = 0;
+    int pixel_height = 0;
+    SDL_GetWindowSizeInPixels(app->window, &pixel_width, &pixel_height);
+    const float density = SDL_GetWindowPixelDensity(app->window);
+    const float pixel_x = window_x * (density > 0.0f ? density : 1.0f);
+    const float pixel_y = window_y * (density > 0.0f ? density : 1.0f);
+    // The same layout the present pass draws. Fill and 1:1 can place it past the window's edges.
+    const SDL_FRect fit_rect = render_compute_fit_rect(app->settings.scaling.fit_mode, frame->width, frame->height,
+                                                       pixel_width, pixel_height);
+    if (fit_rect.w <= 0.0f || fit_rect.h <= 0.0f || pixel_x < fit_rect.x || pixel_y < fit_rect.y ||
+        pixel_x >= fit_rect.x + fit_rect.w || pixel_y >= fit_rect.y + fit_rect.h)
+    {
+        return;
+    }
+    const int center_x = (int)((pixel_x - fit_rect.x) * (float)frame->width / fit_rect.w);
+    const int center_y = (int)((pixel_y - fit_rect.y) * (float)frame->height / fit_rect.h);
+
+    int luma_sum = 0;
+    int blue_difference_sum = 0;
+    int red_difference_sum = 0;
+    int sample_count = 0;
+    for (int offset_y = -EYEDROPPER_PATCH_RADIUS; offset_y <= EYEDROPPER_PATCH_RADIUS; ++offset_y)
+    {
+        for (int offset_x = -EYEDROPPER_PATCH_RADIUS; offset_x <= EYEDROPPER_PATCH_RADIUS; ++offset_x)
+        {
+            // capture_frame_sample clamps at the frame edges.
+            const CaptureSample sample = capture_frame_sample(frame, center_x + offset_x, center_y + offset_y);
+            luma_sum += sample.luma;
+            blue_difference_sum += sample.blue_difference;
+            red_difference_sum += sample.red_difference;
+            ++sample_count;
+        }
+    }
+    // The colors the user sees before any picture adjustment.
+    ColorRange range;
+    ColorMatrix matrix;
+    app_resolve_color(app, &range, &matrix);
+    RenderColorConversion conversion;
+    render_compute_color_conversion(matrix, range, &conversion);
+    float patch_rgb[3];
+    render_convert_sample(&conversion, (float)luma_sum / (float)sample_count, (float)blue_difference_sum / (float)sample_count,
+                          (float)red_difference_sum / (float)sample_count, patch_rgb);
+
+    float gains[3];
+    char message[sizeof(app->eyedropper_message)];
+    switch (picture_compute_neutral_gains(patch_rgb, matrix, gains))
+    {
+    case PICTURE_NEUTRAL_OK:
+        app->settings.picture.red_gain = gains[0];
+        app->settings.picture.green_gain = gains[1];
+        app->settings.picture.blue_gain = gains[2];
+        app->settings.eyedropper_active = false;
+        SDL_snprintf(message, sizeof(message), "White balance from (%d, %d): gains %.3f %.3f %.3f.", center_x, center_y,
+                     (double)gains[0], (double)gains[1], (double)gains[2]);
+        break;
+    case PICTURE_NEUTRAL_CLIPPED:
+        SDL_snprintf(message, sizeof(message), "That spot is clipped (RGB %.0f %.0f %.0f). Pick a light gray instead.",
+                     (double)(patch_rgb[0] * 255.0f), (double)(patch_rgb[1] * 255.0f), (double)(patch_rgb[2] * 255.0f));
+        break;
+    case PICTURE_NEUTRAL_TOO_DARK:
+    default:
+        SDL_snprintf(message, sizeof(message), "That spot is too dark (RGB %.0f %.0f %.0f). Pick a light gray instead.",
+                     (double)(patch_rgb[0] * 255.0f), (double)(patch_rgb[1] * 255.0f), (double)(patch_rgb[2] * 255.0f));
+        break;
+    }
+    app_set_eyedropper_message(app, message);
 }
 
 // Screenshots (issue #14)
@@ -991,7 +1321,11 @@ static void app_handle_key(App* app, const SDL_KeyboardEvent* key)
     {
         return;
     }
-    if (key->key == SDLK_F1)
+    if (key->key == SDLK_ESCAPE && app->settings.eyedropper_active)
+    {
+        app->settings.eyedropper_active = false;
+    }
+    else if (key->key == SDLK_F1)
     {
         app->settings.overlay_visible = !app->settings.overlay_visible;
     }
@@ -1005,9 +1339,46 @@ static void app_handle_key(App* app, const SDL_KeyboardEvent* key)
     }
 }
 
+#define HOVER_CONTROLS_NS ((Uint64)2500 * SDL_NS_PER_MS)
+
+// The cursor shows only with the overlay or the hover controls, so it does not sit over the game.
+static void app_update_cursor(App* app)
+{
+    const bool wants_cursor = app->settings.overlay_visible || app->hover_controls_until_ns != 0;
+    if (wants_cursor && !SDL_CursorVisible())
+    {
+        SDL_ShowCursor();
+    }
+    else if (!wants_cursor && SDL_CursorVisible())
+    {
+        SDL_HideCursor();
+    }
+    // The crosshair only on the switch, so ImGui's own cursors (text, resize) work the rest of the time.
+    // ImGui's backend caches the cursor it set, so it neither overrides the crosshair nor restores the
+    // arrow after it: both are done here.
+    const bool wants_crosshair = app->settings.eyedropper_active && app->eyedropper_cursor != NULL;
+    if (wants_crosshair != app->eyedropper_cursor_shown)
+    {
+        app->eyedropper_cursor_shown = wants_crosshair;
+        SDL_SetCursor(wants_crosshair ? app->eyedropper_cursor : SDL_GetDefaultCursor());
+        if (app->imgui_ready)
+        {
+            ImGuiIO* io = igGetIO_Nil();
+            if (wants_crosshair)
+            {
+                io->ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+            }
+            else
+            {
+                io->ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
+            }
+        }
+    }
+}
+
 static void app_handle_event(App* app, const SDL_Event* event)
 {
-    if (app->imgui_ready && app->settings.overlay_visible)
+    if (app->imgui_ready && (app->settings.overlay_visible || app->hover_controls_until_ns != 0))
     {
         ui_backend_process_event(event);
     }
@@ -1035,6 +1406,33 @@ static void app_handle_event(App* app, const SDL_Event* event)
         break;
     case SDL_EVENT_KEY_DOWN:
         app_handle_key(app, &event->key);
+        break;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        if (app->settings.eyedropper_active && event->button.button == SDL_BUTTON_LEFT)
+        {
+            const bool imgui_has_input = app->imgui_ready && (app->settings.overlay_visible || app->hover_controls_until_ns != 0);
+            if (!imgui_has_input || !igGetIO_Nil()->WantCaptureMouse)
+            {
+                app_pick_white_balance(app, event->button.x, event->button.y);
+            }
+        }
+        break;
+    case SDL_EVENT_MOUSE_MOTION:
+        if (app->hover_controls_until_ns == 0)
+        {
+            app->window_needs_redraw = true;
+        }
+        app->hover_controls_until_ns = SDL_GetTicksNS() + HOVER_CONTROLS_NS;
+        break;
+    case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+        if (app->hover_controls_until_ns != 0)
+        {
+            app->hover_controls_until_ns = 1; // Expires on the next check.
+        }
+        break;
+    case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+        // Moved to another monitor, or the OS scaling setting changed.
+        app_apply_ui_scale(app);
         break;
     case SDL_EVENT_WINDOW_EXPOSED:
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
@@ -1098,6 +1496,7 @@ static void app_refresh_dirty_catalogs(App* app)
     }
     app->camera_catalog_dirty = false;
     app->audio_catalog_dirty = false;
+    app_refresh_claimed_devices(app);
     app_select_default_devices(app);
 }
 
@@ -1226,8 +1625,9 @@ static bool app_draw(App* app)
     }
     const bool draw_screenshot_notice = app->screenshot_notice_until_ns != 0;
     const bool draw_no_signal = app->is_signal_lost || app->recovery.is_active;
-    const bool draw_overlay =
-        app->settings.overlay_visible || draw_range_hint || draw_screenshot_notice || draw_mode_notice || draw_no_signal;
+    const bool draw_hover_controls = app->hover_controls_until_ns != 0;
+    const bool draw_overlay = app->settings.overlay_visible || draw_range_hint || draw_screenshot_notice || draw_mode_notice ||
+                              draw_no_signal || draw_hover_controls;
     if (draw_overlay)
     {
         ui_backend_new_frame();
@@ -1272,19 +1672,34 @@ static bool app_draw(App* app)
         status.effective_range = range;
         status.effective_matrix = matrix;
         status.range_switched_by_detection = app->range_switched_by_detection;
+        status.eyedropper_message = app->eyedropper_message;
         settings_draw_overlay(&app->settings, &app->catalog, app->store.path[0] != '\0' ? &app->store : NULL, &status);
     }
     if (draw_range_hint)
     {
         settings_draw_range_hint();
     }
+    float top_right_offset = 0.0f;
+    if (draw_hover_controls)
+    {
+        const HoverControlsResult result = settings_draw_hover_controls(&app->settings);
+        if (result.is_hovered)
+        {
+            app->hover_controls_until_ns = SDL_GetTicksNS() + HOVER_CONTROLS_NS;
+        }
+        if (result.action != HOVER_CONTROLS_ACTION_NONE)
+        {
+            app->hover_controls_action = result.action;
+        }
+        top_right_offset = result.height;
+    }
     if (draw_mode_notice)
     {
-        settings_draw_corner_notice("Mode notice", app->mode_notice, false);
+        settings_draw_corner_notice("Mode notice", app->mode_notice, false, top_right_offset);
     }
     if (draw_screenshot_notice)
     {
-        settings_draw_corner_notice("Screenshot notice", app->screenshot_notice, true);
+        settings_draw_corner_notice("Screenshot notice", app->screenshot_notice, true, 0.0f);
     }
     if (draw_overlay)
     {
@@ -1293,7 +1708,9 @@ static bool app_draw(App* app)
 
     RenderColorConversion color;
     render_compute_color_conversion(matrix, range, &color);
-    const RenderResult result = render_frame(&app->render, app->pending_frame, &color, draw_overlay ? &overlay : NULL);
+    render_apply_picture_adjustments(&app->settings.picture, matrix, &color);
+    const RenderResult result =
+        render_frame(&app->render, app->pending_frame, &color, &app->settings.scaling, draw_overlay ? &overlay : NULL);
     if (result == RENDER_RESULT_SWAPCHAIN_BUSY)
     {
         return true;
@@ -1324,6 +1741,7 @@ static bool app_init_imgui(App* app)
     style->WindowRounding = 6.0f;
     style->FrameRounding = 4.0f;
     style->WindowBorderSize = 0.0f;
+    app->base_style = *style;
     if (!ui_backend_init(app->window, app->render.device, render_swapchain_format(&app->render)))
     {
         LOG_ERROR(LOG_CHANNEL_RENDER, "ImGui backend init failed");
@@ -1345,6 +1763,7 @@ static void app_shutdown(App* app)
     device_quirks_free(&app->quirks);
     audio_close(&app->audio);
     capture_stop(&app->capture);
+    capture_release_device_claim(&app->device_claim);
     // After audio_close and capture_stop, so neither thread still uses its audio stream.
     capture_replay_source_free(&app->replay_source);
     app->has_replay_source = false;
@@ -1356,6 +1775,11 @@ static void app_shutdown(App* app)
     }
     render_shutdown(&app->render);
     device_catalog_free(&app->catalog);
+    if (app->eyedropper_cursor != NULL)
+    {
+        SDL_DestroyCursor(app->eyedropper_cursor);
+        app->eyedropper_cursor = NULL;
+    }
     if (app->window != NULL)
     {
         SDL_DestroyWindow(app->window);
@@ -1391,6 +1815,11 @@ static bool app_init(App* app)
     {
         goto failed;
     }
+    app->eyedropper_cursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_CROSSHAIR);
+    if (app->eyedropper_cursor == NULL)
+    {
+        LOG_WARNING(LOG_CHANNEL_RENDER, "No crosshair cursor (%s), the eyedropper keeps the arrow", SDL_GetError());
+    }
     const Uint32 wake_event_type = SDL_RegisterEvents(1);
     const CaptureReplaySource* replay_source = app->has_replay_source ? &app->replay_source : NULL;
     audio_set_replay_input(&app->audio, app->replay_source.audio_stream);
@@ -1422,6 +1851,11 @@ static bool app_init(App* app)
             settings_store_load(&app->store, &app->settings);
         }
     }
+    if (app->settings.fullscreen)
+    {
+        app_apply_window_mode(app); // Restores a saved fullscreen state.
+    }
+    app_apply_ui_scale(app); // Before the first ImGui frame, so it starts at the right size.
     app->settings_previous = app->settings;
     app->capture_state = "No device";
     // The first loop iteration loads both catalogs, after SDL's startup burst of device-added events.
@@ -1446,18 +1880,27 @@ static void app_apply_command_line(App* app)
 
     if (options->device_name[0] != '\0')
     {
+        // The first match no other instance has open, else the first match.
         const CameraEntry* match = NULL;
         for (int camera_index = 0; camera_index < app->catalog.camera_count; ++camera_index)
         {
-            if (SDL_strcasestr(app->catalog.cameras[camera_index].name, options->device_name) != NULL)
+            const CameraEntry* camera = &app->catalog.cameras[camera_index];
+            if (SDL_strcasestr(camera->name, options->device_name) != NULL &&
+                (match == NULL || (match->is_claimed_elsewhere && !camera->is_claimed_elsewhere)))
             {
-                match = &app->catalog.cameras[camera_index];
-                break;
+                match = camera;
             }
         }
         if (match == NULL)
         {
             LOG_ERROR(LOG_CHANNEL_DEVICE, "No video device matches '%s'. Run with --list-modes to see them.", options->device_name);
+            app->exit_code = 2;
+            app->running = false;
+            return;
+        }
+        if (match->is_claimed_elsewhere)
+        {
+            LOG_ERROR(LOG_CHANNEL_DEVICE, "Video device '%s' is in use by another window", match->name);
             app->exit_code = 2;
             app->running = false;
             return;
@@ -1491,6 +1934,32 @@ static void app_apply_command_line(App* app)
     if (options->hide_overlay)
     {
         settings->overlay_visible = false;
+    }
+    if (options->has_filter)
+    {
+        settings->scaling.filter = options->filter;
+    }
+    if (options->has_fit_mode)
+    {
+        settings->scaling.fit_mode = options->fit_mode;
+    }
+    if (options->has_deblock)
+    {
+        settings->scaling.deblock = options->deblock;
+    }
+    if (options->deblock_strength > 0.0f)
+    {
+        settings->scaling.deblock_strength = options->deblock_strength;
+    }
+    if (options->temporal_strength > 0.0f)
+    {
+        settings->scaling.temporal_denoise = true;
+        settings->scaling.temporal_strength = options->temporal_strength;
+    }
+    if (options->sharpen_stops >= 0.0f)
+    {
+        settings->scaling.sharpen = true;
+        settings->scaling.sharpness_stops = options->sharpen_stops;
     }
 }
 
@@ -1561,7 +2030,8 @@ static void app_advance_test_run(App* app, const CaptureFrame* presented_frame)
         app_resolve_color(app, &range, &matrix);
         RenderColorConversion color;
         render_compute_color_conversion(matrix, range, &color);
-        bool succeeded = render_save_screenshot(&app->render, &color, options->screenshot_path);
+        render_apply_picture_adjustments(&app->settings.picture, matrix, &color);
+        bool succeeded = render_save_screenshot(&app->render, &color, app->settings.scaling.filter, options->screenshot_path);
         if (options->dump_yuv_path[0] != '\0')
         {
             succeeded &= app_dump_frame_planes(presented_frame, options->dump_yuv_path);
@@ -1673,6 +2143,35 @@ static void app_list_modes(void)
     SDL_Quit();
 }
 
+// Actions from the hover controls run after the draw, outside the ImGui frame.
+static void app_run_hover_controls_action(App* app)
+{
+    const HoverControlsAction action = app->hover_controls_action;
+    app->hover_controls_action = HOVER_CONTROLS_ACTION_NONE;
+    switch (action)
+    {
+    case HOVER_CONTROLS_ACTION_SCREENSHOT:
+        // Hide the bar first, so the screenshot shows the picture and not the button that took it.
+        app->hover_controls_until_ns = 0;
+        app->window_needs_redraw = true;
+        app_request_hotkey_screenshot(app);
+        break;
+    case HOVER_CONTROLS_ACTION_MINIMIZE:
+        app->hover_controls_until_ns = 0;
+        if (!SDL_MinimizeWindow(app->window))
+        {
+            LOG_WARNING(LOG_CHANNEL_RENDER, "SDL_MinimizeWindow failed: %s", SDL_GetError());
+        }
+        break;
+    case HOVER_CONTROLS_ACTION_QUIT:
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Quit requested from the hover controls");
+        app->running = false;
+        break;
+    case HOVER_CONTROLS_ACTION_NONE:
+        break;
+    }
+}
+
 static void app_run(App* app)
 {
     bool retry_soon = false;
@@ -1691,7 +2190,7 @@ static void app_run(App* app)
             // Polls the screenshot's download fence and save thread.
             timeout_ms = 5;
         }
-        else if (app->settings.overlay_visible && !is_minimized)
+        else if ((app->settings.overlay_visible || app->hover_controls_until_ns != 0) && !is_minimized)
         {
             timeout_ms = 16;
         }
@@ -1705,6 +2204,10 @@ static void app_run(App* app)
         }
 
         app_refresh_dirty_catalogs(app);
+        if (SDL_GetTicksNS() - app->claims_checked_ns >= DEVICE_CLAIM_CHECK_INTERVAL_NS)
+        {
+            app_refresh_claimed_devices(app);
+        }
         if (!app->command_line_applied)
         {
             app_apply_command_line(app);
@@ -1721,6 +2224,7 @@ static void app_run(App* app)
             app_on_frame_arrived(app, latest_frame);
             // An unpresented pending frame is simply replaced. The sequence gap counts it as skipped.
             app->pending_frame = latest_frame;
+            app->shown_frame = latest_frame;
             app->last_reported_range = latest_frame->reported_range;
             app->last_reported_matrix = latest_frame->reported_matrix;
             app->last_frame_height = latest_frame->height;
@@ -1751,6 +2255,14 @@ static void app_run(App* app)
             app->window_needs_redraw = true;
         }
 
+        if (app->hover_controls_until_ns != 0 && SDL_GetTicksNS() >= app->hover_controls_until_ns)
+        {
+            // One more draw takes the controls off, even when no frames arrive.
+            app->hover_controls_until_ns = 0;
+            app->window_needs_redraw = true;
+        }
+        app_update_cursor(app);
+
         if (is_minimized)
         {
             // Drop frames while minimized, there is nothing to present to.
@@ -1759,7 +2271,8 @@ static void app_run(App* app)
             continue;
         }
         const CaptureFrame* presented_frame = NULL;
-        if (app->pending_frame != NULL || app->window_needs_redraw || app->settings.overlay_visible || retry_soon)
+        if (app->pending_frame != NULL || app->window_needs_redraw || app->settings.overlay_visible ||
+            app->hover_controls_until_ns != 0 || retry_soon)
         {
             const CaptureFrame* drawn_frame = app->pending_frame;
             retry_soon = app_draw(app);
@@ -1768,6 +2281,7 @@ static void app_run(App* app)
                 presented_frame = drawn_frame;
             }
         }
+        app_run_hover_controls_action(app);
         if (app->is_test_run)
         {
             app_advance_test_run(app, presented_frame);
