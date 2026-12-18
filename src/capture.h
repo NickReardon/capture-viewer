@@ -311,3 +311,33 @@ bool capture_request_open(CaptureContext* context, SDL_CameraID camera_id, const
 bool capture_request_close(CaptureContext* context);
 CaptureFrame* capture_take_latest_frame(CaptureContext* context);
 bool capture_has_mjpeg_support(void);
+
+// Device claims between viewer instances (issue 64)
+//
+// Several instances may run at once, each on its own video device. An instance claims the device it
+// opens, so another instance does not open it too: on Windows a second open of a camera can succeed
+// through camera sharing and then deliver frames it cannot decode. The claim is a named mutex on
+// Windows and an flock on a lock file in the settings folder elsewhere. The OS drops both when the
+// process exits, crashed or not.
+
+typedef struct CaptureDeviceClaim
+{
+    Uint64 key; // 0 = nothing claimed.
+#ifdef _WIN32
+    void* mutex;
+#else
+    int lock_file; // Valid only while key is not 0.
+#endif
+} CaptureDeviceClaim;
+
+// Identifies a device across processes by its name and its position among devices with that name.
+// Ceiling: two identical units are told apart only by SDL's enumeration order, which every process
+// sees the same while nothing is plugged in or out. Upgrade: a per-unit ID, if SDL ever exposes one.
+Uint64 capture_device_claim_key(const char* device_name, int same_name_index);
+// Claims key, then releases the earlier claim. Returns false and keeps the earlier claim when another
+// instance holds key or the claim could not be made.
+bool capture_claim_device(CaptureDeviceClaim* claim, Uint64 key);
+void capture_release_device_claim(CaptureDeviceClaim* claim);
+// True when some instance holds key. The caller's own claim reads as held too, so callers skip their
+// own key.
+bool capture_is_device_claimed(Uint64 key);

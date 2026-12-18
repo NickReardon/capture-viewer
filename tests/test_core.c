@@ -432,7 +432,6 @@ static void test_color_conversion(void)
     EXPECT_NEAR(rgb[2], 0.0, 0.01);
 }
 
-// Applies a conversion's rows and gamma to one YCbCr sample (0-255), as the present shader does.
 static bool float_rows_equal(const float* left, const float* right)
 {
     for (int column = 0; column < 4; ++column)
@@ -451,6 +450,7 @@ static bool color_conversions_equal(const RenderColorConversion* left, const Ren
            float_rows_equal(left->blue_row, right->blue_row) && float_rows_equal(left->gamma_row, right->gamma_row);
 }
 
+// Applies a conversion's rows and gamma to one YCbCr sample (0-255), as the present shader does.
 static void apply_conversion(const RenderColorConversion* conversion, float luma, float blue_difference, float red_difference,
                              float out_rgb[3])
 {
@@ -572,23 +572,57 @@ static void test_eyedropper_gains(void)
     EXPECT_TRUE(gains[2] == PICTURE_GAIN_MAX);
 }
 
+static void expect_rect(SDL_FRect rect, float x, float y, float w, float h)
+{
+    EXPECT_NEAR(rect.x, x, 0.0);
+    EXPECT_NEAR(rect.y, y, 0.0);
+    EXPECT_NEAR(rect.w, w, 0.0);
+    EXPECT_NEAR(rect.h, h, 0.0);
+}
+
 static void test_fit_rect(void)
 {
-    // 16:9 into a 4:3 window letterboxes top and bottom.
-    SDL_FRect rect = render_compute_fit_rect(1920, 1080, 1024, 768);
-    EXPECT_NEAR(rect.w, 1024, 0.0);
-    EXPECT_NEAR(rect.h, 576, 0.0);
-    EXPECT_NEAR(rect.x, 0, 0.0);
-    EXPECT_NEAR(rect.y, 96, 0.0);
+    // Fit: 16:9 into a 4:3 window letterboxes top and bottom.
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_FIT, 1920, 1080, 1024, 768), 0, 96, 1024, 576);
     // 16:9 into an ultrawide pillarboxes left and right, and upscales.
-    rect = render_compute_fit_rect(1920, 1080, 3440, 1440);
-    EXPECT_NEAR(rect.w, 2560, 0.0);
-    EXPECT_NEAR(rect.h, 1440, 0.0);
-    EXPECT_NEAR(rect.x, 440, 0.0);
-    EXPECT_NEAR(rect.y, 0, 0.0);
-    // Degenerate input fills the target.
-    rect = render_compute_fit_rect(0, 0, 800, 600);
-    EXPECT_NEAR(rect.w, 800, 0.0);
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_FIT, 1920, 1080, 3440, 1440), 440, 0, 2560, 1440);
+    // Degenerate input fills the target in every mode.
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_FIT, 0, 0, 800, 600), 0, 0, 800, 600);
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_NATIVE, 640, 480, 0, 0), 0, 0, 0, 0);
+
+    // Fill: covers the window, cropping the sides that overflow (centered, so negative x).
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_FILL, 1920, 1080, 1024, 768), -171, 0, 1365, 768);
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_FILL, 1920, 1080, 3440, 1440), 0, -248, 3440, 1935);
+    // Same aspect: Fill equals Fit.
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_FILL, 1280, 720, 1920, 1080), 0, 0, 1920, 1080);
+
+    // Stretch: the whole window, aspect ignored.
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_STRETCH, 1920, 1080, 1024, 768), 0, 0, 1024, 768);
+
+    // Integer: largest whole scale that fits, centered.
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_INTEGER, 640, 360, 1920, 1080), 0, 0, 1920, 1080);
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_INTEGER, 640, 360, 1900, 1080), 310, 180, 1280, 720);
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_INTEGER, 320, 240, 1280, 720), 160, 0, 960, 720);
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_INTEGER, 64, 36, 1280, 720), 0, 0, 1280, 720);
+    // Does not fit at 1x: falls back to Fit.
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_INTEGER, 1920, 1080, 1280, 720), 0, 0, 1280, 720);
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_INTEGER, 1920, 1080, 1024, 768), 0, 96, 1024, 576);
+
+    // 1:1: source pixels, centered, cropped when the window is smaller.
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_NATIVE, 640, 480, 1280, 720), 320, 120, 640, 480);
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_NATIVE, 1920, 1080, 1280, 720), -320, -180, 1920, 1080);
+    // Odd leftover: the extra pixel goes right and bottom, like Fit.
+    expect_rect(render_compute_fit_rect(RENDER_FIT_MODE_NATIVE, 640, 480, 641, 481), 0, 0, 640, 480);
+
+    // Tokens round trip.
+    for (int fit_index = 0; fit_index < RENDER_FIT_MODE_COUNT; ++fit_index)
+    {
+        RenderFitMode parsed = RENDER_FIT_MODE_COUNT;
+        EXPECT_TRUE(settings_parse_fit_mode_token(settings_fit_mode_token((RenderFitMode)fit_index), &parsed) &&
+                    parsed == (RenderFitMode)fit_index);
+    }
+    RenderFitMode fit_mode = RENDER_FIT_MODE_FIT;
+    EXPECT_TRUE(!settings_parse_fit_mode_token("zoom", &fit_mode) && fit_mode == RENDER_FIT_MODE_FIT);
 }
 
 static float test_bits_to_float(Uint32 bits)
@@ -631,7 +665,10 @@ static void test_fsr_scaling(void)
     EXPECT_TRUE(settings_parse_filter_token("FSR1", &filter) && filter == RENDER_FILTER_FSR1);
     EXPECT_TRUE(SDL_strcmp(settings_filter_token(filter), "fsr1") == 0);
     EXPECT_TRUE(settings_parse_filter_token("bilinear", &filter) && filter == RENDER_FILTER_BILINEAR);
-    EXPECT_TRUE(!settings_parse_filter_token("lanczos", &filter));
+    EXPECT_TRUE(settings_parse_filter_token("Nearest", &filter) && filter == RENDER_FILTER_NEAREST);
+    EXPECT_TRUE(SDL_strcmp(settings_filter_token(filter), "nearest") == 0);
+    EXPECT_TRUE(settings_parse_filter_token("lanczos", &filter) && filter == RENDER_FILTER_LANCZOS);
+    EXPECT_TRUE(!settings_parse_filter_token("bicubic", &filter));
 }
 
 static void test_cleanup_constants(void)
@@ -744,7 +781,7 @@ static void test_command_line(void)
                               "full", "--matrix", "709", "--audio-delay", "40", "--no-overlay", "--run-seconds", "10",
                               "--screenshot", "out.png", "--screenshot-after", "2", "--dump-yuv", "planes",
                               "--screenshot-window", "window.png", "--filter", "fsr1", "--deblock", "dct-fast",
-                              "--deblock-strength", "1.5", "--temporal-denoise", "0.3", "--sharpen", "0.5"};
+                              "--deblock-strength", "1.5", "--temporal-denoise", "0.3", "--sharpen", "0.5", "--fit", "1:1"};
     EXPECT_TRUE(settings_parse_command_line((int)SDL_arraysize(full_arguments), full_arguments, &options, error_message,
                                             sizeof(error_message)));
     EXPECT_TRUE(SDL_strcmp(options.device_name, "ShadowCast") == 0);
@@ -758,6 +795,7 @@ static void test_command_line(void)
     EXPECT_TRUE(SDL_strcmp(options.screenshot_path, "out.png") == 0 && SDL_strcmp(options.dump_yuv_path, "planes") == 0);
     EXPECT_TRUE(SDL_strcmp(options.window_screenshot_path, "window.png") == 0);
     EXPECT_TRUE(options.has_filter && options.filter == RENDER_FILTER_FSR1);
+    EXPECT_TRUE(options.has_fit_mode && options.fit_mode == RENDER_FIT_MODE_NATIVE);
     EXPECT_TRUE(options.has_deblock && options.deblock == RENDER_DEBLOCK_DCT_FAST);
     EXPECT_NEAR(options.deblock_strength, 1.5, 1e-6);
     EXPECT_NEAR(options.temporal_strength, 0.3, 1e-6);
@@ -765,7 +803,8 @@ static void test_command_line(void)
 
     char* defaults[] = {"capture_viewer"};
     EXPECT_TRUE(settings_parse_command_line(1, defaults, &options, error_message, sizeof(error_message)));
-    EXPECT_TRUE(!options.has_mode && options.audio_delay_ms == -1 && options.run_seconds == 0.0f && !options.has_filter);
+    EXPECT_TRUE(!options.has_mode && options.audio_delay_ms == -1 && options.run_seconds == 0.0f && !options.has_filter &&
+                !options.has_fit_mode);
     EXPECT_TRUE(!options.has_deblock && options.deblock_strength == 0.0f && options.temporal_strength == 0.0f &&
                 options.sharpen_stops < 0.0f);
     char* bad_deblock[] = {"capture_viewer", "--deblock", "strong"};
@@ -777,8 +816,10 @@ static void test_command_line(void)
     EXPECT_TRUE(!settings_parse_command_line(2, unknown, &options, error_message, sizeof(error_message)));
     char* missing_value[] = {"capture_viewer", "--mode"};
     EXPECT_TRUE(!settings_parse_command_line(2, missing_value, &options, error_message, sizeof(error_message)));
-    char* bad_filter[] = {"capture_viewer", "--filter", "lanczos"};
+    char* bad_filter[] = {"capture_viewer", "--filter", "bicubic"};
     EXPECT_TRUE(!settings_parse_command_line(3, bad_filter, &options, error_message, sizeof(error_message)));
+    char* bad_fit[] = {"capture_viewer", "--fit", "zoom"};
+    EXPECT_TRUE(!settings_parse_command_line(3, bad_fit, &options, error_message, sizeof(error_message)));
     char* bad_delay[] = {"capture_viewer", "--audio-delay", "900"};
     EXPECT_TRUE(!settings_parse_command_line(3, bad_delay, &options, error_message, sizeof(error_message)));
     char* dump_without_screenshot[] = {"capture_viewer", "--dump-yuv", "planes"};
@@ -867,6 +908,37 @@ static void test_screenshot_file_path(void)
     EXPECT_TRUE(!settings_screenshot_file_path("shots", &time, small, sizeof(small)));
 }
 
+// Device claims between instances (issue 64). A second claim in the same process stands in for
+// another instance: a named mutex and an flock on a separate open file both refuse it.
+static void test_device_claims(void)
+{
+    const Uint64 first_key = capture_device_claim_key("Claim Test Device", 0);
+    const Uint64 second_key = capture_device_claim_key("Claim Test Device", 1);
+    EXPECT_TRUE(first_key != 0 && first_key != second_key);
+    EXPECT_TRUE(first_key == capture_device_claim_key("Claim Test Device", 0));
+
+    CaptureDeviceClaim claim;
+    CaptureDeviceClaim other_claim;
+    SDL_zero(claim);
+    SDL_zero(other_claim);
+    EXPECT_TRUE(!capture_is_device_claimed(first_key));
+    EXPECT_TRUE(capture_claim_device(&claim, first_key) && claim.key == first_key);
+    EXPECT_TRUE(capture_is_device_claimed(first_key));
+    EXPECT_TRUE(!capture_claim_device(&other_claim, first_key) && other_claim.key == 0);
+
+    // Moving to another device releases the first.
+    EXPECT_TRUE(capture_claim_device(&claim, second_key) && claim.key == second_key);
+    EXPECT_TRUE(!capture_is_device_claimed(first_key) && capture_is_device_claimed(second_key));
+    // A refused claim keeps the one already held.
+    EXPECT_TRUE(capture_claim_device(&other_claim, first_key));
+    EXPECT_TRUE(!capture_claim_device(&claim, first_key) && claim.key == second_key);
+    EXPECT_TRUE(capture_is_device_claimed(second_key));
+
+    capture_release_device_claim(&claim);
+    capture_release_device_claim(&other_claim);
+    EXPECT_TRUE(!capture_is_device_claimed(first_key) && !capture_is_device_claimed(second_key));
+}
+
 static void test_device_name_matching(void)
 {
     EXPECT_TRUE(device_names_match("Game Capture HD60 X", "Digital Audio Interface (Game Capture HD60 X)"));
@@ -895,9 +967,9 @@ static void settings_test_paths(const char* name, char* folder, size_t folder_si
     SDL_RemovePath(folder); // Fails when not empty, the files below are removed one by one first.
     SDL_CreateDirectory(folder);
     SDL_snprintf(path, path_size, "%ssettings.json", folder);
-    char extra[600];
+    char extra[640];
     SDL_RemovePath(path);
-    SDL_snprintf(extra, sizeof(extra), "%s.tmp", path);
+    SDL_snprintf(extra, sizeof(extra), "%s.%" SDL_PRIu64 ".tmp", path, (Uint64)SDL_GetCurrentThreadID());
     SDL_RemovePath(extra);
     SDL_snprintf(extra, sizeof(extra), "%s.bak", path);
     SDL_RemovePath(extra);
@@ -926,6 +998,7 @@ static void test_settings_round_trip(void)
     settings.ui_scale = 1.5f;
     SDL_strlcpy(settings.screenshot_folder, "D:/Shots", sizeof(settings.screenshot_folder));
     settings.scaling.filter = RENDER_FILTER_FSR1;
+    settings.scaling.fit_mode = RENDER_FIT_MODE_INTEGER;
     settings.scaling.sharpness_stops = 0.75f;
     settings.scaling.sharpen = true;
     settings.scaling.deblock = RENDER_DEBLOCK_DCT_HIGH;
@@ -981,7 +1054,7 @@ static void test_settings_round_trip(void)
     EXPECT_TRUE(loaded.fullscreen && loaded.exclusive_fullscreen);
     EXPECT_NEAR(loaded.ui_scale, 1.5, 1e-6);
     EXPECT_TRUE(SDL_strcmp(loaded.screenshot_folder, "D:/Shots") == 0);
-    EXPECT_TRUE(loaded.scaling.filter == RENDER_FILTER_FSR1);
+    EXPECT_TRUE(loaded.scaling.filter == RENDER_FILTER_FSR1 && loaded.scaling.fit_mode == RENDER_FIT_MODE_INTEGER);
     EXPECT_NEAR(loaded.scaling.sharpness_stops, 0.75, 1e-6);
     EXPECT_TRUE(loaded.scaling.sharpen && loaded.scaling.deblock == RENDER_DEBLOCK_DCT_HIGH && loaded.scaling.temporal_denoise);
     EXPECT_NEAR(loaded.scaling.deblock_strength, 1.75, 1e-6);
@@ -1023,10 +1096,11 @@ static void test_settings_corrupt_and_interrupted_files(void)
     char folder[512];
     char path[600];
     char backup_path[620];
-    char temporary_path[620];
+    char temporary_path[640];
     settings_test_paths("corrupt", folder, sizeof(folder), path, sizeof(path));
     SDL_snprintf(backup_path, sizeof(backup_path), "%s.bak", path);
-    SDL_snprintf(temporary_path, sizeof(temporary_path), "%s.tmp", path);
+    SDL_snprintf(temporary_path, sizeof(temporary_path), "%s.%" SDL_PRIu64 ".tmp", path,
+                 (Uint64)SDL_GetCurrentThreadID());
 
     // Truncated JSON, as a write without the temporary file could leave: kept as .bak, defaults used.
     EXPECT_TRUE(write_text_file(path, "{\"version\": 1, \"profiles\": [{\"name\": \"Half"));
@@ -1040,9 +1114,11 @@ static void test_settings_corrupt_and_interrupted_files(void)
     settings_store_free(&store);
 
     // A crash between writing the temporary file and the rename leaves the old file whole. Its
-    // leftover is ignored on load and replaced by the next save.
+    // leftover is ignored on load, and the next save's own temporary file is gone after the rename.
     EXPECT_TRUE(write_text_file(path, "{\"version\": 1, \"video_device\": \"Old\", \"overlay_visible\": false}"));
-    EXPECT_TRUE(write_text_file(temporary_path, "{\"version\": 1, \"video_dev"));
+    char leftover_path[640];
+    SDL_snprintf(leftover_path, sizeof(leftover_path), "%s.1.tmp", path); // Another process's crash.
+    EXPECT_TRUE(write_text_file(leftover_path, "{\"version\": 1, \"video_dev"));
     settings_store_init(&store, path);
     settings_set_defaults(&settings);
     EXPECT_TRUE(settings_store_load(&store, &settings));
@@ -1050,6 +1126,7 @@ static void test_settings_corrupt_and_interrupted_files(void)
     SDL_strlcpy(store.video_device_name, "New", sizeof(store.video_device_name));
     EXPECT_TRUE(settings_store_save(&store, &settings));
     EXPECT_TRUE(!path_exists(temporary_path));
+    SDL_RemovePath(leftover_path);
     settings_store_free(&store);
     settings_store_init(&store, path);
     settings_set_defaults(&settings);
@@ -1083,6 +1160,106 @@ static void test_settings_corrupt_and_interrupted_files(void)
     EXPECT_TRUE(!settings_store_load(&store, &settings));
     EXPECT_TRUE(path_exists(backup_path));
     settings_store_free(&store);
+}
+
+// Two instances share one settings file (issue 64). Each save keeps the other's edits.
+static DeviceProfile* find_profile(SettingsStore* store, const char* name)
+{
+    for (int profile_index = 0; profile_index < store->profile_count; ++profile_index)
+    {
+        if (SDL_strcmp(store->profiles[profile_index].name, name) == 0)
+        {
+            return &store->profiles[profile_index];
+        }
+    }
+    return NULL;
+}
+
+static void remove_profile(SettingsStore* store, const char* name)
+{
+    DeviceProfile* profile = find_profile(store, name);
+    if (profile != NULL)
+    {
+        const int profile_index = (int)(profile - store->profiles);
+        SDL_memmove(profile, profile + 1, (size_t)(store->profile_count - profile_index - 1) * sizeof(DeviceProfile));
+        --store->profile_count;
+    }
+}
+
+static void test_settings_two_instances(void)
+{
+    char folder[512];
+    char path[600];
+    settings_test_paths("two_instances", folder, sizeof(folder), path, sizeof(path));
+    EXPECT_TRUE(write_text_file(path, "{\"version\": 1, \"screenshot_folder\": \"S0\", \"profile_use_counter\": 3,"
+                                      " \"profiles\": ["
+                                      "{\"name\": \"Card A\", \"device\": \"Card A\", \"last_used\": 1, \"audio_delay_ms\": 10},"
+                                      "{\"name\": \"Card B\", \"device\": \"Card B\", \"last_used\": 2, \"audio_delay_ms\": 20},"
+                                      "{\"name\": \"Old\", \"device\": \"Card A\", \"last_used\": 3, \"audio_delay_ms\": 30}]}"));
+
+    SettingsStore first_store;
+    SettingsStore second_store;
+    Settings first;
+    Settings second;
+    settings_store_init(&first_store, path);
+    settings_store_init(&second_store, path);
+    settings_set_defaults(&first);
+    settings_set_defaults(&second);
+    EXPECT_TRUE(settings_store_load(&first_store, &first));
+    EXPECT_TRUE(settings_store_load(&second_store, &second));
+    EXPECT_TRUE(first_store.profile_count == 3 && second_store.profile_count == 3);
+
+    // Nothing changed on disk: a save writes this instance's values as they are.
+    first.overlay_visible = false;
+    EXPECT_TRUE(settings_store_save(&first_store, &first));
+
+    // The first instance edits its card's profile and deletes one. The second edits its own card's
+    // profile, a field and renames Old, starting from the file as it was before the first saved.
+    find_profile(&first_store, "Card A")->audio_delay_ms = 111;
+    remove_profile(&first_store, "Old");
+    first_store.use_counter = 5;
+    EXPECT_TRUE(settings_store_save(&first_store, &first));
+    find_profile(&second_store, "Card B")->audio_delay_ms = 222;
+    SDL_strlcpy(second.screenshot_folder, "S1", sizeof(second.screenshot_folder));
+    DeviceProfile* renamed = find_profile(&second_store, "Old");
+    EXPECT_TRUE(renamed != NULL);
+    if (renamed != NULL)
+    {
+        SDL_strlcpy(renamed->name, "New", sizeof(renamed->name));
+    }
+    EXPECT_TRUE(settings_store_save(&second_store, &second));
+
+    // The second instance renamed Old to New: its own edit (New) wins, and the first's delete of the
+    // unchanged Old stands.
+    SettingsStore check_store;
+    Settings check;
+    settings_store_init(&check_store, path);
+    settings_set_defaults(&check);
+    EXPECT_TRUE(settings_store_load(&check_store, &check));
+    EXPECT_TRUE(check_store.profile_count == 3);
+    EXPECT_TRUE(find_profile(&check_store, "Card A") != NULL && find_profile(&check_store, "Card A")->audio_delay_ms == 111);
+    EXPECT_TRUE(find_profile(&check_store, "Card B") != NULL && find_profile(&check_store, "Card B")->audio_delay_ms == 222);
+    EXPECT_TRUE(find_profile(&check_store, "New") != NULL && find_profile(&check_store, "Old") == NULL);
+    EXPECT_TRUE(!check.overlay_visible && SDL_strcmp(check.screenshot_folder, "S1") == 0);
+    EXPECT_TRUE(check_store.use_counter == 5);
+    settings_store_free(&check_store);
+
+    // A later save from the first instance, which still holds the old Card B and S0 in memory, keeps
+    // the second's values because the first never changed them.
+    first.fullscreen = true;
+    EXPECT_TRUE(settings_store_save(&first_store, &first));
+    settings_store_init(&check_store, path);
+    settings_set_defaults(&check);
+    EXPECT_TRUE(settings_store_load(&check_store, &check));
+    EXPECT_TRUE(check_store.profile_count == 3 && find_profile(&check_store, "New") != NULL);
+    EXPECT_TRUE(find_profile(&check_store, "Card B") != NULL && find_profile(&check_store, "Card B")->audio_delay_ms == 222);
+    EXPECT_TRUE(check.fullscreen && SDL_strcmp(check.screenshot_folder, "S1") == 0);
+    settings_store_free(&check_store);
+
+    settings_store_free(&first_store);
+    settings_store_free(&second_store);
+    SDL_RemovePath(path);
+    SDL_RemovePath(folder);
 }
 
 static void test_settings_profiles(void)
@@ -1725,8 +1902,10 @@ int main(int argc, char* argv[])
     test_ui_scale();
     test_screenshot_file_path();
     test_device_name_matching();
+    test_device_claims();
     test_settings_round_trip();
     test_settings_corrupt_and_interrupted_files();
+    test_settings_two_instances();
     test_settings_profiles();
     test_device_quirks();
     test_replay_still();

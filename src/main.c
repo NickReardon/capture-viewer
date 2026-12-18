@@ -131,6 +131,8 @@ typedef struct App
     bool window_screenshot_done;
     Uint64 started_ns;
     Uint64 capture_opened_ns;
+    CaptureDeviceClaim device_claim; // The video device this instance has open, so others leave it alone.
+    Uint64 claims_checked_ns;        // When CameraEntry.is_claimed_elsewhere was last refreshed.
     int exit_code;
 } App;
 
@@ -197,6 +199,26 @@ static CameraEntry* app_find_camera(App* app, SDL_CameraID camera_id)
         }
     }
     return NULL;
+}
+
+// Instances (issue 64)
+
+#define DEVICE_CLAIM_CHECK_INTERVAL_NS (2 * SDL_NS_PER_SECOND)
+
+static void app_refresh_claimed_devices(App* app)
+{
+    app->claims_checked_ns = SDL_GetTicksNS();
+    for (int camera_index = 0; camera_index < app->catalog.camera_count; ++camera_index)
+    {
+        CameraEntry* camera = &app->catalog.cameras[camera_index];
+        const bool is_claimed_elsewhere = camera->claim_key != 0 && camera->claim_key != app->device_claim.key &&
+                                          capture_is_device_claimed(camera->claim_key);
+        if (is_claimed_elsewhere != camera->is_claimed_elsewhere)
+        {
+            camera->is_claimed_elsewhere = is_claimed_elsewhere;
+            app->window_needs_redraw = true; // The device picker shows it.
+        }
+    }
 }
 
 static bool app_is_automatic_mode(const App* app)
@@ -282,13 +304,25 @@ static void app_select_default_devices(App* app)
     const Settings before = *settings;
 
     // Names, not IDs, because two identical units share a name and the user may have picked the second.
+    // Devices another instance has open count as absent.
     const CameraEntry* current_camera = device_catalog_find_camera(&app->catalog, settings->camera_id);
-    const CameraEntry* saved_camera = device_catalog_find_camera_by_name(&app->catalog, store->video_device_name);
+    if (current_camera != NULL && current_camera->is_claimed_elsewhere)
+    {
+        current_camera = NULL;
+    }
+    const CameraEntry* saved_camera = device_catalog_find_free_camera_by_name(&app->catalog, store->video_device_name);
     const bool is_saved_camera = current_camera != NULL && SDL_strcmp(current_camera->name, store->video_device_name) == 0;
     if (current_camera == NULL ||
         (saved_camera != NULL && !is_saved_camera && settings->camera_id == previous->camera_id))
     {
-        const SDL_CameraID fallback_id = app->catalog.camera_count > 0 ? app->catalog.cameras[0].id : 0;
+        SDL_CameraID fallback_id = 0;
+        for (int camera_index = 0; camera_index < app->catalog.camera_count && fallback_id == 0; ++camera_index)
+        {
+            if (!app->catalog.cameras[camera_index].is_claimed_elsewhere)
+            {
+                fallback_id = app->catalog.cameras[camera_index].id;
+            }
+        }
         const SDL_CameraID camera_id = saved_camera != NULL ? saved_camera->id : fallback_id;
         if (camera_id != settings->camera_id)
         {
@@ -316,6 +350,34 @@ static void app_select_default_devices(App* app)
     {
         app->device_changed_by_app = true;
     }
+}
+
+// Claims the device before it opens. When another instance holds it, marks it, picks another device
+// the way a catalog refresh does and returns false.
+// Ceiling: the claim moves to the new device when the open is requested, a few milliseconds before the
+// capture thread closes the old one, so another instance picking the old device in that window opens it
+// shared. Upgrade: release the old claim on CAPTURE_EVENT_OPENED for the new device.
+static bool app_claim_camera(App* app, SDL_CameraID camera_id)
+{
+    CameraEntry* camera = app_find_camera(app, camera_id);
+    if (camera == NULL || camera->claim_key == 0)
+    {
+        capture_release_device_claim(&app->device_claim); // The replay source needs no claim.
+        return true;
+    }
+    if (camera->claim_key == app->device_claim.key)
+    {
+        return true;
+    }
+    if (capture_claim_device(&app->device_claim, camera->claim_key))
+    {
+        LOG_INFO(LOG_CHANNEL_DEVICE, "Claimed '%s' for this window", camera->name);
+        return true;
+    }
+    LOG_WARNING(LOG_CHANNEL_DEVICE, "'%s' is in use by another window, choosing another device", camera->name);
+    camera->is_claimed_elsewhere = true;
+    app_select_default_devices(app);
+    return false;
 }
 
 static void app_resolve_color(const App* app, ColorRange* out_range, ColorMatrix* out_matrix)
@@ -574,10 +636,15 @@ static void settings_apply_changes(App* app)
         {
             if (capture_request_close(&app->capture))
             {
+                capture_release_device_claim(&app->device_claim);
                 app->capture_reconfigure_pending = false;
                 app->capture_state = settings->camera_id == 0 ? "No device" : "No supported mode";
                 app->active_mode[0] = '\0';
             }
+        }
+        else if (!app_claim_camera(app, settings->camera_id))
+        {
+            // app_claim_camera picked another device. The open stays pending for it.
         }
         else if (capture_request_open(&app->capture, settings->camera_id, &spec, app_is_spec_likely_decoded(app, &spec)))
         {
@@ -623,8 +690,9 @@ static void settings_apply_changes(App* app)
     {
         const RenderScaling* scaling = &settings->scaling;
         LOG_INFO(LOG_CHANNEL_RENDER,
-                 "Picture filters: upscale %s, sharpen %s, sharpness %.2f stops, deblock %s at %.2f, temporal denoise %s at %.2f",
-                 render_filter_name(scaling->filter), scaling->sharpen ? "on" : "off", (double)scaling->sharpness_stops,
+                 "Picture filters: fit %s, upscale %s, sharpen %s, sharpness %.2f stops, deblock %s at %.2f, temporal denoise %s at %.2f",
+                 render_fit_mode_name(scaling->fit_mode), render_filter_name(scaling->filter), scaling->sharpen ? "on" : "off",
+                 (double)scaling->sharpness_stops,
                  render_deblock_name(scaling->deblock), (double)scaling->deblock_strength,
                  scaling->temporal_denoise ? "on" : "off", (double)scaling->temporal_strength);
         app->window_needs_redraw = true;
@@ -849,9 +917,9 @@ static void app_pick_white_balance(App* app, float window_x, float window_y)
     const float density = SDL_GetWindowPixelDensity(app->window);
     const float pixel_x = window_x * (density > 0.0f ? density : 1.0f);
     const float pixel_y = window_y * (density > 0.0f ? density : 1.0f);
-    // Ceiling: assumes the Fit layout the present pass draws today. Upgrade: share the fit mode with
-    // render once #23 adds Fill, Integer and 1:1.
-    const SDL_FRect fit_rect = render_compute_fit_rect(frame->width, frame->height, pixel_width, pixel_height);
+    // The same layout the present pass draws. Fill and 1:1 can place it past the window's edges.
+    const SDL_FRect fit_rect = render_compute_fit_rect(app->settings.scaling.fit_mode, frame->width, frame->height,
+                                                       pixel_width, pixel_height);
     if (fit_rect.w <= 0.0f || fit_rect.h <= 0.0f || pixel_x < fit_rect.x || pixel_y < fit_rect.y ||
         pixel_x >= fit_rect.x + fit_rect.w || pixel_y >= fit_rect.y + fit_rect.h)
     {
@@ -1165,6 +1233,7 @@ static void app_refresh_dirty_catalogs(App* app)
     }
     app->camera_catalog_dirty = false;
     app->audio_catalog_dirty = false;
+    app_refresh_claimed_devices(app);
     app_select_default_devices(app);
 }
 
@@ -1416,6 +1485,7 @@ static void app_shutdown(App* app)
     device_quirks_free(&app->quirks);
     audio_close(&app->audio);
     capture_stop(&app->capture);
+    capture_release_device_claim(&app->device_claim);
     // After audio_close and capture_stop, so neither thread still uses its audio stream.
     capture_replay_source_free(&app->replay_source);
     app->has_replay_source = false;
@@ -1532,18 +1602,27 @@ static void app_apply_command_line(App* app)
 
     if (options->device_name[0] != '\0')
     {
+        // The first match no other instance has open, else the first match.
         const CameraEntry* match = NULL;
         for (int camera_index = 0; camera_index < app->catalog.camera_count; ++camera_index)
         {
-            if (SDL_strcasestr(app->catalog.cameras[camera_index].name, options->device_name) != NULL)
+            const CameraEntry* camera = &app->catalog.cameras[camera_index];
+            if (SDL_strcasestr(camera->name, options->device_name) != NULL &&
+                (match == NULL || (match->is_claimed_elsewhere && !camera->is_claimed_elsewhere)))
             {
-                match = &app->catalog.cameras[camera_index];
-                break;
+                match = camera;
             }
         }
         if (match == NULL)
         {
             LOG_ERROR(LOG_CHANNEL_DEVICE, "No video device matches '%s'. Run with --list-modes to see them.", options->device_name);
+            app->exit_code = 2;
+            app->running = false;
+            return;
+        }
+        if (match->is_claimed_elsewhere)
+        {
+            LOG_ERROR(LOG_CHANNEL_DEVICE, "Video device '%s' is in use by another window", match->name);
             app->exit_code = 2;
             app->running = false;
             return;
@@ -1581,6 +1660,10 @@ static void app_apply_command_line(App* app)
     if (options->has_filter)
     {
         settings->scaling.filter = options->filter;
+    }
+    if (options->has_fit_mode)
+    {
+        settings->scaling.fit_mode = options->fit_mode;
     }
     if (options->has_deblock)
     {
@@ -1659,7 +1742,7 @@ static void app_advance_test_run(App* app, const CaptureFrame* presented_frame)
         RenderColorConversion color;
         render_compute_color_conversion(matrix, range, &color);
         render_apply_picture_adjustments(&app->settings.picture, matrix, &color);
-        bool succeeded = render_save_screenshot(&app->render, &color, options->screenshot_path);
+        bool succeeded = render_save_screenshot(&app->render, &color, app->settings.scaling.filter, options->screenshot_path);
         if (options->dump_yuv_path[0] != '\0')
         {
             succeeded &= app_dump_frame_planes(presented_frame, options->dump_yuv_path);
@@ -1831,6 +1914,10 @@ static void app_run(App* app)
         }
 
         app_refresh_dirty_catalogs(app);
+        if (SDL_GetTicksNS() - app->claims_checked_ns >= DEVICE_CLAIM_CHECK_INTERVAL_NS)
+        {
+            app_refresh_claimed_devices(app);
+        }
         if (!app->command_line_applied)
         {
             app_apply_command_line(app);

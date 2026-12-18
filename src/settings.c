@@ -268,6 +268,13 @@ void device_catalog_refresh_cameras(DeviceCatalog* catalog, float display_refres
                 if (device_catalog_load_camera(&catalog->cameras[catalog->camera_count], camera_ids[camera_index],
                                                display_refresh_hz, store))
                 {
+                    CameraEntry* camera = &catalog->cameras[catalog->camera_count];
+                    int same_name_index = 0;
+                    for (int earlier_index = 0; earlier_index < catalog->camera_count; ++earlier_index)
+                    {
+                        same_name_index += SDL_strcmp(catalog->cameras[earlier_index].name, camera->name) == 0 ? 1 : 0;
+                    }
+                    camera->claim_key = capture_device_claim_key(camera->name, same_name_index);
                     ++catalog->camera_count;
                 }
             }
@@ -410,11 +417,11 @@ bool device_catalog_has_playback_device(const DeviceCatalog* catalog, SDL_AudioD
     return device_catalog_has_audio_device(catalog->playback_devices, catalog->playback_device_count, device_id);
 }
 
-const CameraEntry* device_catalog_find_camera_by_name(const DeviceCatalog* catalog, const char* name)
+const CameraEntry* device_catalog_find_free_camera_by_name(const DeviceCatalog* catalog, const char* name)
 {
     for (int camera_index = 0; camera_index < catalog->camera_count; ++camera_index)
     {
-        if (SDL_strcmp(catalog->cameras[camera_index].name, name) == 0)
+        if (!catalog->cameras[camera_index].is_claimed_elsewhere && SDL_strcmp(catalog->cameras[camera_index].name, name) == 0)
         {
             return &catalog->cameras[camera_index];
         }
@@ -488,7 +495,10 @@ const char* const command_line_usage =
     "  --range auto|limited|full    Color range override\n"
     "  --matrix auto|601|709|2020   Color matrix override\n"
     "  --audio-delay <ms>           Audio delay, 0-500\n"
-    "  --filter bilinear|fsr1       Upscale filter. FSR 1 applies only when the window enlarges the frame\n"
+    "  --filter bilinear|nearest|lanczos|fsr1\n"
+    "                               Scaling filter. FSR 1 applies only when the window enlarges the frame\n"
+    "  --fit fit|fill|stretch|integer|1:1\n"
+    "                               Where the frame goes in the window (default fit)\n"
     "  --deblock off|edge|dct-fast|dct-high\n"
     "                               Remove JPEG blocking from MJPEG and OS-decoded modes\n"
     "  --deblock-strength <x>       Deblock strength, 0.25-3 (default 1)\n"
@@ -526,22 +536,42 @@ bool settings_parse_deblock_token(const char* text, RenderDeblock* out_deblock)
     return false;
 }
 
+static const char* const settings_filter_tokens[RENDER_FILTER_COUNT] = {"bilinear", "nearest", "lanczos", "fsr1"};
+
 const char* settings_filter_token(RenderFilter filter)
 {
-    return filter == RENDER_FILTER_FSR1 ? "fsr1" : "bilinear";
+    return filter >= RENDER_FILTER_BILINEAR && filter < RENDER_FILTER_COUNT ? settings_filter_tokens[filter] : "bilinear";
 }
 
 bool settings_parse_filter_token(const char* text, RenderFilter* out_filter)
 {
-    if (SDL_strcasecmp(text, "fsr1") == 0)
+    for (int filter = 0; filter < RENDER_FILTER_COUNT; ++filter)
     {
-        *out_filter = RENDER_FILTER_FSR1;
-        return true;
+        if (SDL_strcasecmp(text, settings_filter_tokens[filter]) == 0)
+        {
+            *out_filter = (RenderFilter)filter;
+            return true;
+        }
     }
-    if (SDL_strcasecmp(text, "bilinear") == 0)
+    return false;
+}
+
+static const char* const settings_fit_mode_tokens[RENDER_FIT_MODE_COUNT] = {"fit", "fill", "stretch", "integer", "1:1"};
+
+const char* settings_fit_mode_token(RenderFitMode fit_mode)
+{
+    return fit_mode >= RENDER_FIT_MODE_FIT && fit_mode < RENDER_FIT_MODE_COUNT ? settings_fit_mode_tokens[fit_mode] : "fit";
+}
+
+bool settings_parse_fit_mode_token(const char* text, RenderFitMode* out_fit_mode)
+{
+    for (int fit_mode = 0; fit_mode < RENDER_FIT_MODE_COUNT; ++fit_mode)
     {
-        *out_filter = RENDER_FILTER_BILINEAR;
-        return true;
+        if (SDL_strcasecmp(text, settings_fit_mode_tokens[fit_mode]) == 0)
+        {
+            *out_fit_mode = (RenderFitMode)fit_mode;
+            return true;
+        }
     }
     return false;
 }
@@ -688,7 +718,7 @@ const char* settings_matrix_token(ColorMatrix matrix)
 static bool settings_option_takes_value(const char* argument)
 {
     static const char* const options_with_values[] = {
-        "--device", "--mode", "--range", "--matrix", "--audio-delay", "--filter", "--deblock", "--deblock-strength",
+        "--device", "--mode", "--range", "--matrix", "--audio-delay", "--filter", "--fit", "--deblock", "--deblock-strength",
         "--temporal-denoise", "--sharpen", "--run-seconds",
         "--screenshot", "--screenshot-window", "--screenshot-after", "--dump-yuv", "--input-frame", "--replay", "--replay-end",
     };
@@ -792,6 +822,11 @@ bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_
         {
             is_valid = settings_parse_filter_token(value, &out_options->filter);
             out_options->has_filter = is_valid;
+        }
+        else if (SDL_strcmp(argument, "--fit") == 0)
+        {
+            is_valid = settings_parse_fit_mode_token(value, &out_options->fit_mode);
+            out_options->has_fit_mode = is_valid;
         }
         else if (SDL_strcmp(argument, "--deblock") == 0)
         {
@@ -900,6 +935,8 @@ void settings_store_free(SettingsStore* store)
     store->slow_modes = NULL;
     store->slow_mode_count = 0;
     store->slow_mode_capacity = 0;
+    cJSON_Delete(store->saved_tree);
+    store->saved_tree = NULL;
 }
 
 void settings_store_mark_dirty(SettingsStore* store, Uint64 now_ns)
@@ -1473,10 +1510,9 @@ static cJSON* settings_profile_to_json(const DeviceProfile* profile)
     return object;
 }
 
-// Returns a string from cJSON_Print, freed with cJSON_free, or NULL when out of memory.
-static char* settings_store_to_json(const SettingsStore* store, const Settings* settings)
+// Returns the file contents as a tree, freed with cJSON_Delete, or NULL when out of memory.
+static cJSON* settings_store_to_tree(const SettingsStore* store, const Settings* settings)
 {
-    char* text = NULL;
     cJSON* root = cJSON_CreateObject();
     if (root == NULL)
     {
@@ -1493,6 +1529,7 @@ static char* settings_store_to_json(const SettingsStore* store, const Settings* 
         cJSON_AddBoolToObject(root, "exclusive_fullscreen", settings->exclusive_fullscreen) != NULL &&
         cJSON_AddNumberToObject(root, "ui_scale", (double)settings->ui_scale) != NULL &&
         cJSON_AddStringToObject(root, "screenshot_folder", settings->screenshot_folder) != NULL &&
+        cJSON_AddStringToObject(root, "fit_mode", settings_fit_mode_token(settings->scaling.fit_mode)) != NULL &&
         cJSON_AddStringToObject(root, "upscale_filter", settings_filter_token(settings->scaling.filter)) != NULL &&
         cJSON_AddNumberToObject(root, "fsr_sharpness_stops", (double)settings->scaling.sharpness_stops) != NULL &&
         cJSON_AddBoolToObject(root, "sharpen", settings->scaling.sharpen) != NULL &&
@@ -1529,11 +1566,11 @@ static char* settings_store_to_json(const SettingsStore* store, const Settings* 
             goto cleanup;
         }
     }
-    text = cJSON_Print(root);
+    return root;
 
 cleanup:
     cJSON_Delete(root);
-    return text;
+    return NULL;
 }
 
 // Field readers keep the default and log a warning when a field is present with the wrong type or value.
@@ -1754,8 +1791,15 @@ static bool settings_store_from_json(SettingsStore* store, Settings* settings, c
     settings_json_read_string(root, "upscale_filter", filter_token, sizeof(filter_token));
     if (filter_token[0] != '\0' && !settings_parse_filter_token(filter_token, &settings->scaling.filter))
     {
-        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings field 'upscale_filter' is '%s', not bilinear or fsr1, ignored",
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings field 'upscale_filter' is '%s', not bilinear, nearest, lanczos or fsr1, ignored",
                     filter_token);
+    }
+    char fit_mode_token[16] = "";
+    settings_json_read_string(root, "fit_mode", fit_mode_token, sizeof(fit_mode_token));
+    if (fit_mode_token[0] != '\0' && !settings_parse_fit_mode_token(fit_mode_token, &settings->scaling.fit_mode))
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings field 'fit_mode' is '%s', not fit, fill, stretch, integer or 1:1, ignored",
+                    fit_mode_token);
     }
     double sharpness_stops = 0.0;
     if (settings_json_read_number(root, "fsr_sharpness_stops", 0.0, (double)RENDER_FSR_SHARPNESS_MAX_STOPS, &sharpness_stops))
@@ -1819,7 +1863,14 @@ static bool settings_store_from_json(SettingsStore* store, Settings* settings, c
 
 // File
 
-bool settings_store_load(SettingsStore* store, Settings* settings)
+// Records what this instance holds now as the merge base for its next save.
+static void settings_store_remember_saved(SettingsStore* store, cJSON* tree)
+{
+    cJSON_Delete(store->saved_tree);
+    store->saved_tree = tree;
+}
+
+static bool settings_store_read_file(SettingsStore* store, Settings* settings)
 {
     if (store->path[0] == '\0')
     {
@@ -1871,14 +1922,219 @@ bool settings_store_load(SettingsStore* store, Settings* settings)
     return false;
 }
 
+bool settings_store_load(SettingsStore* store, Settings* settings)
+{
+    const bool loaded = settings_store_read_file(store, settings);
+    // The base is this build's view of the file, not its text. Saves read the disk file the same way,
+    // so a file that only differs in layout or in fields this build ignores does not count as edited.
+    settings_store_remember_saved(store, settings_store_to_tree(store, settings));
+    return loaded;
+}
+
+// Merge with the file on disk (several instances, issue 64)
+
+static bool settings_merge_is_profiles(const cJSON* array)
+{
+    return SDL_strcmp(array->string, "profiles") == 0;
+}
+
+// The item in array with the same key as item: the name for a profile, the device and mode for a slow
+// mode. NULL when array is NULL or holds no such item.
+static const cJSON* settings_merge_find(const cJSON* array, const cJSON* item, bool is_profile)
+{
+    if (!cJSON_IsArray(array))
+    {
+        return NULL;
+    }
+    const cJSON* candidate = NULL;
+    cJSON_ArrayForEach(candidate, array)
+    {
+        if (is_profile)
+        {
+            const char* name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(item, "name"));
+            const char* candidate_name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(candidate, "name"));
+            if (name != NULL && candidate_name != NULL && SDL_strcmp(name, candidate_name) == 0)
+            {
+                return candidate;
+            }
+            continue;
+        }
+        const char* device = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(item, "device"));
+        const char* candidate_device = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(candidate, "device"));
+        if (device != NULL && candidate_device != NULL && SDL_strcmp(device, candidate_device) == 0 &&
+            cJSON_Compare(cJSON_GetObjectItemCaseSensitive(item, "mode"),
+                          cJSON_GetObjectItemCaseSensitive(candidate, "mode"), true))
+        {
+            return candidate;
+        }
+    }
+    return NULL;
+}
+
+static bool settings_merge_is_unchanged(const cJSON* item, const cJSON* base_item)
+{
+    return base_item != NULL && cJSON_Compare(item, base_item, true);
+}
+
+// merged starts as a copy of ours. An item ours left as it was in base takes the disk version, or goes
+// when the disk no longer has it. An item only the disk has stays unless ours deleted it unchanged.
+static bool settings_merge_keyed_array(cJSON* merged, const cJSON* ours, const cJSON* base, const cJSON* disk)
+{
+    const bool is_profile = settings_merge_is_profiles(merged);
+    int item_index = 0;
+    cJSON* item = merged->child;
+    while (item != NULL)
+    {
+        cJSON* next = item->next;
+        if (settings_merge_is_unchanged(item, settings_merge_find(base, item, is_profile)))
+        {
+            const cJSON* disk_item = settings_merge_find(disk, item, is_profile);
+            if (disk_item == NULL)
+            {
+                cJSON_DeleteItemFromArray(merged, item_index);
+                item = next;
+                continue;
+            }
+            cJSON* copy = cJSON_Duplicate(disk_item, true);
+            if (copy == NULL || !cJSON_ReplaceItemInArray(merged, item_index, copy))
+            {
+                cJSON_Delete(copy);
+                return false;
+            }
+        }
+        ++item_index;
+        item = next;
+    }
+    if (!cJSON_IsArray(disk))
+    {
+        return true;
+    }
+    const cJSON* disk_item = NULL;
+    cJSON_ArrayForEach(disk_item, disk)
+    {
+        if (settings_merge_find(ours, disk_item, is_profile) != NULL ||
+            settings_merge_is_unchanged(disk_item, settings_merge_find(base, disk_item, is_profile)))
+        {
+            continue;
+        }
+        cJSON* copy = cJSON_Duplicate(disk_item, true);
+        if (copy == NULL || !cJSON_AddItemToArray(merged, copy))
+        {
+            cJSON_Delete(copy);
+            return false;
+        }
+    }
+    return true;
+}
+
+// Returns the tree to write: ours merged with the file on disk against base, or a copy of ours when
+// there is nothing to merge with. NULL when out of memory.
+static cJSON* settings_merge_with_disk(const SettingsStore* store, const cJSON* ours)
+{
+    cJSON* merged = cJSON_Duplicate(ours, true);
+    cJSON* disk = NULL;
+    if (merged == NULL || store->saved_tree == NULL)
+    {
+        goto cleanup;
+    }
+    // The disk file goes through this build's reader and writer, so it compares with ours and the base
+    // in the same form: a file another build or a person wrote differs in layout, not only in values.
+    size_t length = 0;
+    char* text = (char*)SDL_LoadFile(store->path, &length);
+    if (text != NULL)
+    {
+        SettingsStore disk_store;
+        Settings disk_settings;
+        settings_store_init(&disk_store, NULL);
+        settings_set_defaults(&disk_settings);
+        if (settings_store_from_json(&disk_store, &disk_settings, text, length))
+        {
+            disk = settings_store_to_tree(&disk_store, &disk_settings);
+        }
+        settings_store_free(&disk_store);
+        SDL_free(text);
+    }
+    if (disk == NULL)
+    {
+        goto cleanup; // Missing, unreadable or corrupt: this instance's values replace it.
+    }
+    if (cJSON_Compare(disk, store->saved_tree, true))
+    {
+        goto cleanup; // No other instance wrote since this one's last load or save.
+    }
+    LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Settings file changed since this window last read it, merging");
+
+    const cJSON* disk_field = NULL;
+    cJSON_ArrayForEach(disk_field, disk)
+    {
+        const char* key = disk_field->string;
+        cJSON* merged_field = cJSON_GetObjectItemCaseSensitive(merged, key);
+        const cJSON* base_field = cJSON_GetObjectItemCaseSensitive(store->saved_tree, key);
+        if (SDL_strcmp(key, "version") == 0)
+        {
+            continue;
+        }
+        if (SDL_strcmp(key, "profiles") == 0 || SDL_strcmp(key, "slow_modes") == 0)
+        {
+            if (cJSON_IsArray(merged_field) && cJSON_IsArray(disk_field) &&
+                !settings_merge_keyed_array(merged_field, cJSON_GetObjectItemCaseSensitive(ours, key), base_field, disk_field))
+            {
+                goto out_of_memory;
+            }
+            continue;
+        }
+        if (merged_field == NULL)
+        {
+            continue; // Both trees come from settings_store_to_tree, so this does not happen.
+        }
+        if (SDL_strcmp(key, "profile_use_counter") == 0)
+        {
+            // Profiles compare last_used against this counter, so it only moves forward.
+            if (cJSON_IsNumber(disk_field) && disk_field->valuedouble > merged_field->valuedouble)
+            {
+                cJSON_SetNumberValue(merged_field, disk_field->valuedouble);
+            }
+            continue;
+        }
+        if (settings_merge_is_unchanged(merged_field, base_field))
+        {
+            cJSON* replacement = cJSON_Duplicate(disk_field, true);
+            if (replacement == NULL || !cJSON_ReplaceItemInObjectCaseSensitive(merged, key, replacement))
+            {
+                cJSON_Delete(replacement);
+                goto out_of_memory;
+            }
+        }
+    }
+    goto cleanup;
+
+out_of_memory:
+    cJSON_Delete(merged);
+    merged = NULL;
+
+cleanup:
+    cJSON_Delete(disk);
+    return merged;
+}
+
 bool settings_store_save(SettingsStore* store, const Settings* settings)
 {
     bool saved = false;
     bool temporary_created = false;
     SDL_IOStream* stream = NULL;
-    char temporary_path[SETTINGS_PATH_CAPACITY + 8];
-    SDL_snprintf(temporary_path, sizeof(temporary_path), "%s.tmp", store->path);
-    char* text = settings_store_to_json(store, settings);
+    cJSON* merged = NULL;
+    char* text = NULL;
+    // Thread IDs are unique across all running processes on Windows and Linux, so instances saving at
+    // the same moment never write the same temporary file.
+    char temporary_path[SETTINGS_PATH_CAPACITY + 32];
+    SDL_snprintf(temporary_path, sizeof(temporary_path), "%s.%" SDL_PRIu64 ".tmp", store->path,
+                 (Uint64)SDL_GetCurrentThreadID());
+    cJSON* ours = settings_store_to_tree(store, settings);
+    // Ceiling: no lock spans the read of the disk file and the rename, so two instances saving within
+    // that window (microseconds, and saves are debounced by SETTINGS_SAVE_DELAY_NS) can still drop the
+    // first one's edits. Upgrade: hold a lock file around the read, merge and rename.
+    merged = ours != NULL ? settings_merge_with_disk(store, ours) : NULL;
+    text = merged != NULL ? cJSON_Print(merged) : NULL;
     if (text == NULL)
     {
         LOG_ERROR(LOG_CHANNEL_DIAGNOSTICS, "Out of memory writing settings");
@@ -1919,6 +2175,10 @@ bool settings_store_save(SettingsStore* store, const Settings* settings)
     }
     saved = true;
     LOG_VERBOSE(LOG_CHANNEL_DIAGNOSTICS, "Settings saved to %s", store->path);
+    // The base is what this instance holds, not the merged file, so items another instance changed keep
+    // counting as untouched here and keep following the disk on later saves.
+    settings_store_remember_saved(store, ours);
+    ours = NULL;
 
 cleanup:
     if (stream != NULL)
@@ -1930,6 +2190,8 @@ cleanup:
         SDL_RemovePath(temporary_path);
     }
     cJSON_free(text);
+    cJSON_Delete(merged);
+    cJSON_Delete(ours);
     // A failed save is not retried until the next change, so a read-only folder logs once per change.
     store->is_dirty = false;
     return saved;
@@ -2347,6 +2609,44 @@ static void overlay_draw_profile_controls(Settings* settings, const CameraEntry*
     igEndDisabled();
 }
 
+// "Help choosing settings" (ADR 0007): the trade-offs behind the mode list and the scaling options.
+static void overlay_draw_settings_help(void)
+{
+    if (igSmallButton("Help choosing settings"))
+    {
+        igOpenPopup_Str("Help choosing settings", 0);
+    }
+    if (!igBeginPopup("Help choosing settings", ImGuiWindowFlags_AlwaysAutoResize))
+    {
+        return;
+    }
+    igPushTextWrapPos(560.0f);
+    igSeparatorText("Uncompressed or compressed");
+    igTextWrapped("Uncompressed modes (NV12, YUY2) show exactly what the device sends and add no decode time. "
+                  "Compressed modes (MJPEG) fit more pixels or frames through USB, but add a few milliseconds of "
+                  "decoding and can show blocks in fine detail. NV12 that Windows decodes from MJPEG counts as "
+                  "compressed. Auto prefers uncompressed when it reaches the same frame rate.");
+    igSeparatorText("Frame rate or resolution");
+    igTextWrapped("For games, frame rate usually matters more: 1080p at 60 fps feels smoother and responds faster than "
+                  "4K at 30 fps. Auto picks the highest frame rate your display can show, then the highest resolution.");
+    igSeparatorText("Detail-heavy sources");
+    igTextWrapped("A desktop, a strategy game or small UI text can look better in a higher-resolution compressed mode "
+                  "than in a lower-resolution uncompressed one, because scaling up blurs text more than light "
+                  "compression does. Try both and keep the one that reads better.");
+    igSeparatorText("Fit and filter");
+    igTextWrapped("Fit keeps the whole picture, Fill crops it to cover the window, Stretch ignores the aspect ratio, "
+                  "Integer scales by whole numbers only, and 1:1 shows source pixels unscaled. Bilinear is smooth, "
+                  "Nearest keeps hard pixel edges for pixel-art and retro sources (exact with Integer), Lanczos is "
+                  "sharper than bilinear at a small GPU cost, and FSR 1 sharpens edges when the window is larger "
+                  "than the video.");
+    igPopTextWrapPos();
+    if (igButton("Close", overlay_zero_size))
+    {
+        igCloseCurrentPopup();
+    }
+    igEndPopup();
+}
+
 static void overlay_draw_video_controls(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
                                         int slow_mode_count)
 {
@@ -2362,7 +2662,11 @@ static void overlay_draw_video_controls(Settings* settings, const DeviceCatalog*
         {
             const CameraEntry* camera = &catalog->cameras[camera_index];
             igPushID_Int(camera_index);
-            if (igSelectable_Bool(camera->name, camera->id == settings->camera_id, 0, overlay_zero_size))
+            char label[DEVICE_NAME_CAPACITY + 32];
+            SDL_snprintf(label, sizeof(label), camera->is_claimed_elsewhere ? "%s (In use by another window)" : "%s",
+                         camera->name);
+            const ImGuiSelectableFlags flags = camera->is_claimed_elsewhere ? ImGuiSelectableFlags_Disabled : 0;
+            if (igSelectable_Bool(label, camera->id == settings->camera_id, flags, overlay_zero_size))
             {
                 if (camera->id != settings->camera_id)
                 {
@@ -2381,6 +2685,7 @@ static void overlay_draw_video_controls(Settings* settings, const DeviceCatalog*
     }
     overlay_draw_profile_controls(settings, selected_camera, store);
     overlay_draw_mode_controls(settings, selected_camera, slow_mode_count);
+    overlay_draw_settings_help();
 }
 
 static void overlay_draw_audio_controls(Settings* settings, const DeviceCatalog* catalog)
@@ -2568,6 +2873,22 @@ static void overlay_draw_status(const OverlayStatus* status)
 
 static void overlay_draw_scaling_controls(Settings* settings)
 {
+    if (igBeginCombo("Fit", render_fit_mode_name(settings->scaling.fit_mode), 0))
+    {
+        for (int fit_index = 0; fit_index < RENDER_FIT_MODE_COUNT; ++fit_index)
+        {
+            const RenderFitMode fit_mode = (RenderFitMode)fit_index;
+            if (igSelectable_Bool(render_fit_mode_name(fit_mode), settings->scaling.fit_mode == fit_mode, 0, overlay_zero_size))
+            {
+                settings->scaling.fit_mode = fit_mode;
+            }
+        }
+        igEndCombo();
+    }
+    if (settings->scaling.fit_mode == RENDER_FIT_MODE_INTEGER && settings->scaling.filter == RENDER_FILTER_NEAREST)
+    {
+        igTextDisabled("Integer with Nearest: every source pixel becomes an exact square block.");
+    }
     if (igBeginCombo("Filter", render_filter_name(settings->scaling.filter), 0))
     {
         for (int filter_index = 0; filter_index < RENDER_FILTER_COUNT; ++filter_index)
