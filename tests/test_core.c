@@ -1,5 +1,5 @@
 // Unit tests for the pure parts of the pipeline: mode policy, frame pool, pixel conversion, color
-// conversion, fit rect, audio queue policy, device name matching and the replay source, including the
+// conversion, fit rect, audio queue policy and drift correction, device name matching and the replay source, including the
 // capture thread playing a replay file. No device, window or GPU needed.
 
 #include "audio.h"
@@ -739,6 +739,141 @@ static void test_audio_queue_policy(void)
     EXPECT_TRUE(audio_decide_queue_action(target, target, tolerance) == AUDIO_QUEUE_APPEND);
     EXPECT_TRUE(audio_decide_queue_action(target + tolerance + 8, target, tolerance) == AUDIO_QUEUE_DROP_CHUNK);
     EXPECT_TRUE(audio_decide_queue_action(target - tolerance - 8, target, tolerance) == AUDIO_QUEUE_PAD_THEN_APPEND);
+}
+
+typedef struct DriftSimulationResult
+{
+    Uint64 late_corrections; // Drops and pads after the settling time.
+    double late_min_error_ms;
+    double late_max_error_ms;
+    double late_min_ratio;
+    double late_max_ratio;
+    double late_mean_ratio;
+} DriftSimulationResult;
+
+// Simulates the audio path for a span of real time. The input delivers 10 ms chunks on a clock running
+// input_drift fast, the output pulls 10 ms periods on a clock running output_drift fast, and the input
+// callback runs the same queue policy and drift controller as audio.c. The ratio is truncated to whole Hz
+// at 48 kHz as SDL does. The target can step once, at step_seconds, to model a delay change.
+static DriftSimulationResult simulate_drift(double input_drift, double output_drift, double seconds, double settle_seconds,
+                                            double step_seconds, int step_delay_ms)
+{
+    const int bytes_per_frame = 8;
+    const int chunk_frames = 480;
+    const double frames_per_ms = AUDIO_SAMPLE_RATE / 1000.0;
+    const double input_period = 0.010 / (1.0 + input_drift);
+    const double output_period = 0.010 / (1.0 + output_drift);
+    const int tolerance_bytes = audio_bytes_for_ms(AUDIO_TOLERANCE_MS, bytes_per_frame);
+    int target_bytes = audio_bytes_for_ms(AUDIO_BASE_BUFFER_MS, bytes_per_frame);
+
+    AudioDriftController controller;
+    SDL_zero(controller);
+    DriftSimulationResult result = {0, 1.0e9, -1.0e9, 1.0e9, -1.0e9, 0.0};
+    Uint64 late_sample_count = 0;
+    double queued_frames = 0.0;
+    double effective_ratio = 1.0;
+    // Offset the two clocks so input and output events do not coincide.
+    double next_input_time = 0.0;
+    double next_output_time = 0.0037;
+    double last_input_time = 0.0;
+    bool has_stepped = false;
+
+    while (next_input_time < seconds)
+    {
+        if (next_output_time < next_input_time)
+        {
+            queued_frames = SDL_max(queued_frames - chunk_frames * effective_ratio, 0.0);
+            next_output_time += output_period;
+            continue;
+        }
+
+        const double now = next_input_time;
+        if (!has_stepped && step_seconds > 0.0 && now >= step_seconds)
+        {
+            target_bytes = audio_bytes_for_ms(AUDIO_BASE_BUFFER_MS + step_delay_ms, bytes_per_frame);
+            has_stepped = true;
+        }
+        const int queued_bytes = (int)queued_frames * bytes_per_frame;
+        const AudioQueueAction action = audio_decide_queue_action(queued_bytes, target_bytes, tolerance_bytes);
+        const double error_ms = (double)(queued_bytes - target_bytes) / bytes_per_frame / frames_per_ms;
+        const double ratio = audio_drift_controller_update(&controller, error_ms, now - last_input_time, action == AUDIO_QUEUE_APPEND);
+        effective_ratio = SDL_floor(AUDIO_SAMPLE_RATE * ratio) / AUDIO_SAMPLE_RATE;
+        last_input_time = now;
+
+        if (action == AUDIO_QUEUE_PAD_THEN_APPEND)
+        {
+            queued_frames = (double)target_bytes / bytes_per_frame + chunk_frames;
+        }
+        else if (action == AUDIO_QUEUE_APPEND)
+        {
+            queued_frames += chunk_frames;
+        }
+
+        // Count from settle_seconds after the start, and again from settle_seconds after the step.
+        const bool is_settled = now >= settle_seconds && (!has_stepped || now >= step_seconds + settle_seconds);
+        if (is_settled)
+        {
+            const bool is_correction = action != AUDIO_QUEUE_APPEND;
+            result.late_corrections += is_correction ? 1 : 0;
+            result.late_min_error_ms = SDL_min(result.late_min_error_ms, error_ms);
+            result.late_max_error_ms = SDL_max(result.late_max_error_ms, error_ms);
+            result.late_min_ratio = SDL_min(result.late_min_ratio, effective_ratio);
+            result.late_max_ratio = SDL_max(result.late_max_ratio, effective_ratio);
+            result.late_mean_ratio += effective_ratio;
+            ++late_sample_count;
+        }
+        next_input_time += input_period;
+    }
+    result.late_mean_ratio /= (double)SDL_max(late_sample_count, (Uint64)1);
+    if (SDL_getenv("DRIFT_DEBUG") != NULL)
+    {
+        printf("drift in %+.0f out %+.0f ppm: corrections %llu, error %+.2f to %+.2f ms, ratio %+.0f to %+.0f mean %+.1f ppm\n",
+               input_drift * 1.0e6, output_drift * 1.0e6, (unsigned long long)result.late_corrections, result.late_min_error_ms,
+               result.late_max_error_ms, (result.late_min_ratio - 1.0) * 1.0e6, (result.late_max_ratio - 1.0) * 1.0e6,
+               (result.late_mean_ratio - 1.0) * 1.0e6);
+    }
+    return result;
+}
+
+static void test_audio_drift_correction(void)
+{
+    const double two_hours = 2.0 * 3600.0;
+    // Typical crystal drift either way, and a large 0.3%: corrected by the ratio alone after settling, with the
+    // queue error inside the sampling jitter of one device period and one input chunk.
+    const double drifts[] = {0.0, 300.0e-6, -300.0e-6, 3000.0e-6};
+    for (size_t index = 0; index < SDL_arraysize(drifts); ++index)
+    {
+        const DriftSimulationResult result = simulate_drift(drifts[index], 0.0, two_hours, 120.0, 0.0, 0);
+        EXPECT_TRUE(result.late_corrections == 0);
+        EXPECT_TRUE(result.late_min_error_ms > -AUDIO_TOLERANCE_MS && result.late_max_error_ms < AUDIO_TOLERANCE_MS);
+        EXPECT_TRUE(result.late_max_error_ms - result.late_min_error_ms < 25.0);
+        // The sampled queue level beats with the phase between the two clocks, which the ratio follows a
+        // little. Under 1000 ppm peak to peak is under 2 cents of slow pitch movement, far below audibility.
+        EXPECT_TRUE(result.late_max_ratio - result.late_min_ratio < 1000.0e-6);
+        // Input running fast fills the queue, so the playback stream must consume faster.
+        EXPECT_NEAR(result.late_mean_ratio, 1.0 + drifts[index], 100.0e-6);
+    }
+    // Output running fast drains the queue the other way.
+    DriftSimulationResult result = simulate_drift(0.0, 500.0e-6, two_hours, 120.0, 0.0, 0);
+    EXPECT_TRUE(result.late_corrections == 0);
+    EXPECT_NEAR(result.late_mean_ratio, 1.0 / 1.0005, 100.0e-6);
+
+    // A delay change is a step the fallback takes in one pad, after which the ratio holds without corrections.
+    result = simulate_drift(300.0e-6, 0.0, 600.0, 120.0, 300.0, 120);
+    EXPECT_TRUE(result.late_corrections == 0);
+    EXPECT_NEAR(result.late_mean_ratio, 1.0003, 100.0e-6);
+
+    // Drift beyond the limit saturates the ratio and the fallback takes the rest.
+    result = simulate_drift(0.02, 0.0, 600.0, 120.0, 0.0, 0);
+    EXPECT_TRUE(result.late_corrections > 0);
+    EXPECT_NEAR(result.late_mean_ratio, 1.0 + AUDIO_DRIFT_MAX_RATIO_OFFSET, 25.0e-6);
+
+    // Out of range resets the filter but holds the learned drift.
+    AudioDriftController controller;
+    SDL_zero(controller);
+    controller.integral_offset = 200.0e-6;
+    EXPECT_NEAR(audio_drift_controller_update(&controller, 500.0, 0.01, false), 1.0002, 1.0e-12);
+    EXPECT_TRUE(!controller.has_filtered_error && controller.integral_offset == 200.0e-6);
 }
 
 static void test_mode_picker(void)
@@ -1897,6 +2032,7 @@ int main(int argc, char* argv[])
     test_fsr_scaling();
     test_cleanup_constants();
     test_audio_queue_policy();
+    test_audio_drift_correction();
     test_mode_picker();
     test_command_line();
     test_ui_scale();
