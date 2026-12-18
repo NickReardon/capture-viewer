@@ -2620,7 +2620,7 @@ static void overlay_draw_settings_help(void)
     {
         return;
     }
-    igPushTextWrapPos(560.0f);
+    igPushTextWrapPos(560.0f * overlay_scale());
     igSeparatorText("Uncompressed or compressed");
     igTextWrapped("Uncompressed modes (NV12, YUY2) show exactly what the device sends and add no decode time. "
                   "Compressed modes (MJPEG) fit more pixels or frames through USB, but add a few milliseconds of "
