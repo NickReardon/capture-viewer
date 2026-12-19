@@ -761,26 +761,6 @@ static void test_audio_queue_policy(void)
     EXPECT_TRUE(audio_decide_queue_action(target, target, tolerance) == AUDIO_QUEUE_APPEND);
     EXPECT_TRUE(audio_decide_queue_action(target + tolerance + 8, target, tolerance) == AUDIO_QUEUE_DROP_CHUNK);
     EXPECT_TRUE(audio_decide_queue_action(target - tolerance - 8, target, tolerance) == AUDIO_QUEUE_PAD_THEN_APPEND);
-
-    // Real-time input in 10 ms chunks for 2 s never mutes.
-    AudioContext context = {.bytes_per_frame = bytes_per_frame};
-    const int chunk = audio_bytes_for_ms(10, bytes_per_frame);
-    Uint64 now_ns = SDL_NS_PER_SECOND;
-    bool was_muted = false;
-    for (int index = 0; index < 200; ++index, now_ns += 10 * SDL_NS_PER_MS)
-    {
-        was_muted |= audio_input_burst_mutes(&context, chunk, now_ns);
-    }
-    EXPECT_TRUE(!was_muted);
-    // Three chunks per 10 ms mutes within 50 ms, holds while the burst lasts and for the hold after it.
-    bool is_muted_early = false;
-    for (int index = 0; index < 5; ++index, now_ns += 10 * SDL_NS_PER_MS)
-    {
-        is_muted_early = audio_input_burst_mutes(&context, chunk * 3, now_ns);
-    }
-    EXPECT_TRUE(is_muted_early);
-    EXPECT_TRUE(audio_input_burst_mutes(&context, chunk, now_ns + (AUDIO_BURST_MUTE_HOLD_MS - 100) * SDL_NS_PER_MS));
-    EXPECT_TRUE(!audio_input_burst_mutes(&context, chunk, now_ns + (AUDIO_BURST_MUTE_HOLD_MS + 10) * SDL_NS_PER_MS));
 }
 
 static void test_mode_picker(void)

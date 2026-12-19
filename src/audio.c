@@ -23,37 +23,6 @@ AudioQueueAction audio_decide_queue_action(int queued_bytes, int target_bytes, i
     return AUDIO_QUEUE_APPEND;
 }
 
-bool audio_input_burst_mutes(AudioContext* context, int received_bytes, Uint64 now_ns)
-{
-    const Uint64 window_ns = (Uint64)AUDIO_BURST_WINDOW_MS * SDL_NS_PER_MS;
-    if (context->burst_window_start_ns == 0 || now_ns - context->burst_window_start_ns >= window_ns)
-    {
-        context->burst_window_start_ns = now_ns;
-        context->burst_window_bytes = 0;
-    }
-    context->burst_window_bytes += received_bytes;
-    const int elapsed_ms = (int)((now_ns - context->burst_window_start_ns) / SDL_NS_PER_MS);
-    const int allowed_ms = elapsed_ms * AUDIO_BURST_RATE_PERCENT / 100 + AUDIO_BURST_SLACK_MS;
-    if (context->burst_window_bytes > audio_bytes_for_ms(allowed_ms, context->bytes_per_frame))
-    {
-        context->mute_until_ns = now_ns + (Uint64)AUDIO_BURST_MUTE_HOLD_MS * SDL_NS_PER_MS;
-    }
-    const bool is_muted = now_ns < context->mute_until_ns;
-    if (is_muted != context->is_input_muted)
-    {
-        context->is_input_muted = is_muted;
-        if (is_muted)
-        {
-            LOG_WARNING(LOG_CHANNEL_AUDIO, "Input arrives faster than real time, playing silence until it settles");
-        }
-        else
-        {
-            LOG_INFO(LOG_CHANNEL_AUDIO, "Input back to real time, unmuted");
-        }
-    }
-    return is_muted;
-}
-
 static bool audio_reserve_scratch(AudioContext* context, int size)
 {
     if (size <= context->scratch_capacity)
@@ -87,11 +56,6 @@ static void SDLCALL audio_recording_callback(void* user_data, SDL_AudioStream* s
     if (received <= 0)
     {
         return;
-    }
-    if (audio_input_burst_mutes(context, received, SDL_GetTicksNS()))
-    {
-        // F32 silence is all zero bits.
-        SDL_memset(context->scratch_buffer, 0, (size_t)received);
     }
 
     // Ceiling: drop and pad in whole chunks, which is audible as a click when the input and output
@@ -250,8 +214,4 @@ void audio_close(AudioContext* context)
     context->scratch_capacity = 0;
     context->dropped_chunk_count = 0;
     context->inserted_silence_count = 0;
-    context->burst_window_start_ns = 0;
-    context->burst_window_bytes = 0;
-    context->mute_until_ns = 0;
-    context->is_input_muted = false;
 }
