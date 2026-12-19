@@ -94,6 +94,8 @@ CaptureFrame* capture_frame_pool_capture_slot(CaptureFramePool* pool);
 void capture_frame_pool_publish(CaptureFramePool* pool);
 // Returns the newest unseen frame, or NULL when nothing new arrived since the last call.
 CaptureFrame* capture_frame_pool_take_latest(CaptureFramePool* pool);
+// Capture thread only: marks the shared frame as seen, so the main thread never takes it. Called on close.
+void capture_frame_pool_discard(CaptureFramePool* pool);
 
 // Mode policy (ADR 0007).
 bool capture_is_format_supported(SDL_PixelFormat format);
@@ -171,6 +173,13 @@ typedef struct CaptureRangeDetector
 void capture_range_detector_reset(CaptureRangeDetector* detector);
 // Returns true only on the call that first sets found_full_range.
 bool capture_range_detector_add_frame(CaptureRangeDetector* detector, const CaptureFrame* frame, Uint64 now_ns);
+
+// Lost device and no-signal recovery (issue #9). After a loss, a failed open or a stall, the main thread
+// retries the open after a backoff that starts here and doubles up to the cap. A frame resets it.
+#define CAPTURE_REOPEN_BACKOFF_FIRST_NS SDL_MS_TO_NS(250)
+#define CAPTURE_REOPEN_BACKOFF_MAX_NS (5 * SDL_NS_PER_SECOND)
+// previous_backoff_ns 0 gives the first delay.
+Uint64 capture_next_reopen_backoff_ns(Uint64 previous_backoff_ns);
 
 typedef enum CaptureCommand
 {
