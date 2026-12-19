@@ -1015,7 +1015,11 @@ static void app_advance_recovery(App* app, Uint64 now_ns)
     }
     ++recovery->attempt_count;
     const CameraEntry* camera = device_catalog_find_camera(&app->catalog, app->settings.camera_id);
-    if (camera == NULL)
+    // The catalog can still list the lost id: it refreshed while the stand-in camera was open, and SDL lists
+    // an open camera. SDL forgets the id once it is closed, which is what marks it gone.
+    const bool is_known_to_sdl = app->settings.camera_id == CAPTURE_REPLAY_SOURCE_ID ||
+                                 SDL_GetCameraName(app->settings.camera_id) != NULL;
+    if (camera == NULL || !is_known_to_sdl)
     {
         app_restart_camera_subsystem(app);
         recovery->backoff_ns = capture_next_reopen_backoff_ns(recovery->backoff_ns);

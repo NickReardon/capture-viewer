@@ -21,6 +21,15 @@
 #define AUDIO_TOLERANCE_MS 20
 #define AUDIO_MAX_DELAY_MS 500
 
+// A USB device that is being unplugged can send noise faster than real time for seconds before Windows
+// reports it gone (ShadowCast, Windows 11, 2026-12-18: about 8 s). Input arriving faster than
+// AUDIO_BURST_RATE_PERCENT of real time, over a window of AUDIO_BURST_WINDOW_MS with AUDIO_BURST_SLACK_MS of
+// jitter allowed, is replaced by silence until AUDIO_BURST_MUTE_HOLD_MS after the last burst.
+#define AUDIO_BURST_RATE_PERCENT 150
+#define AUDIO_BURST_SLACK_MS 50
+#define AUDIO_BURST_WINDOW_MS 200
+#define AUDIO_BURST_MUTE_HOLD_MS 1000
+
 // Recording device id that selects the replay input. Real ids count up from small numbers.
 #define AUDIO_REPLAY_INPUT_ID ((SDL_AudioDeviceID)0xFFFFFFF0u)
 
@@ -39,6 +48,10 @@ typedef struct AudioContext
     Uint64 dropped_chunk_count;
     Uint64 inserted_silence_count;
     Uint64 last_report_ticks_ms;
+    Uint64 burst_window_start_ns;
+    Sint64 burst_window_bytes;
+    Uint64 mute_until_ns;
+    bool is_input_muted;
 } AudioContext;
 
 // recording_device 0 means no input, and nothing is opened. AUDIO_REPLAY_INPUT_ID means the replay input.
@@ -61,3 +74,6 @@ typedef enum AudioQueueAction
 } AudioQueueAction;
 
 AudioQueueAction audio_decide_queue_action(int queued_bytes, int target_bytes, int tolerance_bytes);
+
+// Input thread only. Counts received_bytes arriving at now_ns and returns whether to play silence in their place.
+bool audio_input_burst_mutes(AudioContext* context, int received_bytes, Uint64 now_ns);
