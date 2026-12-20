@@ -507,6 +507,8 @@ const char* const command_line_usage =
     "  --no-overlay                 Start with the overlay hidden\n"
     "  --undo-range-switch          Test: undo an automatic switch to full range 1 s after it happens\n"
     "  --run-seconds <s>            Run for <s> seconds after the mode opens, print a summary line, exit\n"
+    "  --run-recoveries <n>         Test: run until the device was lost and reopened <n> times (with\n"
+    "                               --replay-end lost), print a summary line, exit\n"
     "  --screenshot <file.png>      Save one frame at source resolution, then exit unless --run-seconds is longer\n"
     "  --screenshot-window <file.png> Save what the window shows, video and overlay, at window size, then exit\n"
     "                               unless --run-seconds is longer\n"
@@ -719,7 +721,7 @@ static bool settings_option_takes_value(const char* argument)
 {
     static const char* const options_with_values[] = {
         "--device", "--mode", "--range", "--matrix", "--audio-delay", "--filter", "--fit", "--deblock", "--deblock-strength",
-        "--temporal-denoise", "--sharpen", "--run-seconds",
+        "--temporal-denoise", "--sharpen", "--run-seconds", "--run-recoveries",
         "--screenshot", "--screenshot-window", "--screenshot-after", "--dump-yuv", "--input-frame", "--replay", "--replay-end",
     };
     for (size_t option_index = 0; option_index < SDL_arraysize(options_with_values); ++option_index)
@@ -849,6 +851,13 @@ bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_
         else if (SDL_strcmp(argument, "--run-seconds") == 0)
         {
             is_valid = settings_parse_float(value, 0.1f, 86400.0f, &out_options->run_seconds);
+        }
+        else if (SDL_strcmp(argument, "--run-recoveries") == 0)
+        {
+            float recovery_count = 0.0f;
+            is_valid = settings_parse_float(value, 1.0f, 100000.0f, &recovery_count) &&
+                       recovery_count == SDL_floorf(recovery_count);
+            out_options->run_recovery_count = (int)recovery_count;
         }
         else if (SDL_strcmp(argument, "--screenshot") == 0)
         {
@@ -2955,6 +2964,35 @@ static void overlay_draw_screenshot_controls(Settings* settings)
     igInputTextWithHint("Folder", default_folder, settings->screenshot_folder, sizeof(settings->screenshot_folder), 0, NULL,
                         NULL);
     igTextDisabled("F12 saves what the window shows, this overlay included. Empty uses the default folder.");
+}
+
+void settings_draw_no_signal(const char* detail)
+{
+    const ImGuiIO* io = igGetIO_Nil();
+    const ImVec2_c position = {io->DisplaySize.x * 0.5f, io->DisplaySize.y * 0.5f};
+    const ImVec2_c pivot = {0.5f, 0.5f};
+    igSetNextWindowPos(position, ImGuiCond_Always, pivot);
+    igSetNextWindowBgAlpha(0.0f);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                   ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing |
+                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav |
+                                   ImGuiWindowFlags_NoBringToFrontOnFocus;
+    if (igBegin("No signal", NULL, flags))
+    {
+        // Ceiling: the default font scaled up looks soft. Upgrade: a larger font if the overlay gets a font setup.
+        igPushFont(NULL, igGetFontSize() * 2.5f);
+        const char* title = "No signal";
+        const float window_width = igGetWindowWidth();
+        igSetCursorPosX((window_width - igCalcTextSize(title, NULL, false, -1.0f).x) * 0.5f);
+        igTextUnformatted(title, NULL);
+        igPopFont();
+        if (detail != NULL && detail[0] != '\0')
+        {
+            igSetCursorPosX((window_width - igCalcTextSize(detail, NULL, false, -1.0f).x) * 0.5f);
+            igTextDisabled("%s", detail);
+        }
+    }
+    igEnd();
 }
 
 static void overlay_draw_window_controls(Settings* settings)

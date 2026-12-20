@@ -63,13 +63,20 @@ void capture_frame_pool_publish(CaptureFramePool* pool)
     pool->capture_slot = previous_shared & CAPTURE_FRAME_POOL_INDEX_MASK;
 }
 
+void capture_frame_pool_discard(CaptureFramePool* pool)
+{
+    atomic_fetch_and(&pool->shared_slot, CAPTURE_FRAME_POOL_INDEX_MASK);
+}
+
 CaptureFrame* capture_frame_pool_take_latest(CaptureFramePool* pool)
 {
     if ((atomic_load(&pool->shared_slot) & CAPTURE_FRAME_POOL_FRESH_BIT) == 0)
     {
         return NULL;
     }
-    // Only the capture thread sets the fresh bit, so it is still set here and the swap takes it.
+    // The capture thread may clear the fresh bit between the load and the swap (a discard on close). The
+    // swap still trades whole slots, so the main thread then holds a frame from before the close, which
+    // it takes before the close's status event and so never mistakes for a frame of the next open.
     const int previous_shared = atomic_exchange(&pool->shared_slot, pool->main_slot);
     pool->main_slot = previous_shared & CAPTURE_FRAME_POOL_INDEX_MASK;
     return &pool->slots[pool->main_slot];
@@ -1373,6 +1380,17 @@ void capture_replay_source_free(CaptureReplaySource* source)
     SDL_zerop(source);
 }
 
+// Reopen policy (issue #9)
+
+Uint64 capture_next_reopen_backoff_ns(Uint64 previous_backoff_ns)
+{
+    if (previous_backoff_ns == 0)
+    {
+        return CAPTURE_REOPEN_BACKOFF_FIRST_NS;
+    }
+    return SDL_min(previous_backoff_ns * 2, CAPTURE_REOPEN_BACKOFF_MAX_NS);
+}
+
 // Capture thread
 
 static bool capture_command_compare_exchange(CaptureContext* context, int expected, int desired)
@@ -1425,6 +1443,9 @@ static void capture_color_from_colorspace(SDL_Colorspace colorspace, CaptureFram
 
 static void capture_close_device(CaptureContext* context)
 {
+    // A frame the main thread has not taken yet belongs to the closed device. Showing it after the close
+    // would pass a stale picture off as live (issue #9).
+    capture_frame_pool_discard(&context->pool);
     if (context->camera != NULL)
     {
         SDL_CloseCamera(context->camera);

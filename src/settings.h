@@ -309,6 +309,7 @@ typedef struct CommandLineOptions
     bool hide_overlay;
     bool undo_range_switch; // Test: undo an automatic switch to full range 1 s after it happens.
     float run_seconds;  // 0 = until closed.
+    int run_recovery_count; // Test: run until the device was lost and recovered this many times. 0 = off.
     char screenshot_path[COMMAND_LINE_PATH_CAPACITY];
     char window_screenshot_path[COMMAND_LINE_PATH_CAPACITY]; // --screenshot-window, video plus overlay.
     float screenshot_after_seconds;
@@ -366,6 +367,10 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
 // Shown for a few seconds after range detection switches to full range while the overlay is hidden.
 // Takes no input.
 void settings_draw_range_hint(void);
+
+// Centered "No signal" screen over the cleared video while the device or its signal is lost (issue #9).
+// detail is a second, smaller line, such as what the app is doing about it. Takes no input.
+void settings_draw_no_signal(const char* detail);
 
 // A small window in the top or bottom right corner with one line of text and no inputs: the mode notice at
 // the top, the screenshot result at the bottom. window_id must differ per notice. The caller decides how

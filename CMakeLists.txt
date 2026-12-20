@@ -181,6 +181,17 @@ if(BUILD_TESTING)
         ENVIRONMENT "${replay_run_environment}"
         SKIP_REGULAR_EXPRESSION "No GPU device on this machine"
     )
+    # Unplug and replug (issue #9): each end of a short MJPEG file acts as a lost device, and the app reopens
+    # it after the backoff. 50 cycles, opening and closing the source each time, under the sanitizers. Raw YUY2,
+    # because the Linux CI builds have no FFmpeg for MJPEG.
+    add_test(NAME capture_viewer_recovery_run
+        COMMAND ${CMAKE_COMMAND} -DAPP=$<TARGET_FILE:capture_viewer>
+            -DREPLAY_FILE=${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replay_yuy2_64x36_60fps_short.avi
+            -DRECOVERIES=50 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_replay.cmake)
+    set_tests_properties(capture_viewer_recovery_run PROPERTIES
+        ENVIRONMENT "${replay_run_environment}"
+        SKIP_REGULAR_EXPRESSION "No GPU device on this machine"
+    )
     # Full-window screenshot with the overlay shown (issue #14): second draw, download, save thread.
     add_test(NAME capture_viewer_window_screenshot
         COMMAND ${CMAKE_COMMAND} -DAPP=$<TARGET_FILE:capture_viewer>
