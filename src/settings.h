@@ -42,6 +42,7 @@ typedef struct Settings
     ColorRange range_override;          // UNKNOWN = automatic (ADR 0008).
     ColorMatrix matrix_override;        // UNKNOWN = automatic (ADR 0008).
     bool overlay_visible;
+    bool log_panel_visible;             // Grave key (left of 1) or the overlay's Log button. Not saved.
     bool fullscreen;                    // F11 and Alt+Enter toggle this.
     bool exclusive_fullscreen;          // Kind used when fullscreen: false = borderless, true = exclusive.
     RenderScaling scaling;              // Upscale filter and FSR 1 sharpness (ADR 0007). Global, not per profile.
@@ -364,6 +365,9 @@ typedef struct OverlayStatus
 // store is NULL when persistence is off for this launch.
 void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
                            const OverlayStatus* status);
+// The log panel (issue #79): the newest lines from every channel, with level and text filters. Its close
+// button clears settings->log_panel_visible.
+void settings_draw_log_panel(Settings* settings);
 // Shown for a few seconds after range detection switches to full range while the overlay is hidden.
 // Takes no input.
 void settings_draw_range_hint(void);

@@ -66,6 +66,8 @@ The `ci-*` presets build without the Linux desktop feature, so their SDL has no 
 
 The overlay opens on start. Pick the video device and, if the audio input was not matched automatically, the capture card's audio input. Raise **Audio delay** until sound lines up with the picture. **F1** hides the overlay and the cursor, **F11** or **Alt+Enter** toggles fullscreen. **Window** in the overlay picks windowed, borderless fullscreen or exclusive fullscreen, and the choice is saved. Exclusive fullscreen keeps the desktop resolution and refresh rate and minimizes when another app takes focus.
 
+The key left of **1** (or **Show log** in the overlay) opens the log panel, with a level and text filter. The log is also written to `capture_viewer.log` beside `settings.json`, and the previous run's log is kept as `capture_viewer.previous.log`. Launches with command line options write no log file. Started from a terminal, the app prints its log there too.
+
 Mode, color and audio delay are saved in a **profile**. The first change on a device creates one named after it, and switching to a device applies the profile last used with it. With several profiles, pick one under **Profile**: green marks profiles used with this device, yellow ones from a device with a similar name. Settings are saved to `settings.json` in `%APPDATA%\capture-viewer\` on Windows and `~/.local/share/capture-viewer/` on Linux. A damaged file is kept as `settings.json.bak` and the app starts with defaults. Launches with command line options neither read nor write it.
 
 ## Command line testing
@@ -78,7 +80,7 @@ capture_viewer --device ShadowCast --mode 1280x720@60:MJPEG --run-seconds 10 --n
 capture_viewer --mode 1920x1080@60:NV12 --range limited --screenshot nv12_limited.png --dump-yuv nv12_limited
 ```
 
-`--run-seconds` prints one `summary key=value` line on stdout with delivered and presented fps, latency, skipped frames, and the range and matrix in use. `--screenshot` saves one frame at source resolution with no scaling or overlay. `--dump-yuv` also writes the raw luma and CbCr planes. Exit codes: 0 ok, 2 bad arguments or no matching device or mode, 3 the mode delivered under 80% of its frame rate, 4 no frames or the screenshot failed. Use the debug build on Windows so stdout and the log reach the console.
+`--run-seconds` prints one `summary key=value` line on stdout with delivered and presented fps, latency, skipped frames, and the range and matrix in use. `--screenshot` saves one frame at source resolution with no scaling or overlay. `--dump-yuv` also writes the raw luma and CbCr planes. Exit codes: 0 ok, 2 bad arguments or no matching device or mode, 3 the mode delivered under 80% of its frame rate, 4 no frames or the screenshot failed. On Windows the app is a windowed program, so a terminal returns to its prompt without waiting and the output lands after it. Pipe it (`capture_viewer --list-modes | more`) or use `start /wait capture_viewer ...` in cmd to wait for it and get the exit code.
 
 ### Replaying one captured frame
 
