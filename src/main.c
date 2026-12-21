@@ -9,6 +9,10 @@
 #include "settings.h"
 #include "ui_backend.h"
 
+#if !defined(_WIN32)
+#include "app_icon_pixels.h"
+#endif
+
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
@@ -523,6 +527,30 @@ static void app_load_quirks(App* app)
     char path[SETTINGS_PATH_CAPACITY];
     SDL_snprintf(path, sizeof(path), "%s%s", folder, DEVICE_QUIRKS_FILE_NAME);
     device_quirks_load(&app->quirks, path);
+}
+
+// Windows takes the window icon from the executable's icon resource (src/app_icon.rc), which SDL loads for
+// its window class and which carries every size from 16 to 256 px. Other platforms get the embedded 64x64
+// image, which the window manager scales.
+static void app_set_window_icon(SDL_Window* window)
+{
+#if defined(_WIN32)
+    (void)window;
+#else
+    // SDL_SetWindowIcon copies the pixels, so the surface never writes through the cast.
+    SDL_Surface* icon = SDL_CreateSurfaceFrom(APP_ICON_SIZE, APP_ICON_SIZE, SDL_PIXELFORMAT_RGBA32,
+                                              (void*)app_icon_pixels, APP_ICON_SIZE * 4);
+    if (icon == NULL)
+    {
+        LOG_WARNING(LOG_CHANNEL_RENDER, "No window icon, surface creation failed: %s", SDL_GetError());
+        return;
+    }
+    if (!SDL_SetWindowIcon(window, icon))
+    {
+        LOG_WARNING(LOG_CHANNEL_RENDER, "No window icon: %s", SDL_GetError());
+    }
+    SDL_DestroySurface(icon);
+#endif
 }
 
 static void app_end_recovery(App* app, const char* reason);
@@ -1811,6 +1839,7 @@ static bool app_init(App* app)
         LOG_ERROR(LOG_CHANNEL_RENDER, "SDL_CreateWindow failed: %s", SDL_GetError());
         goto failed;
     }
+    app_set_window_icon(app->window);
     if (!render_init(&app->render, app->window))
     {
         goto failed;

@@ -1,0 +1,4 @@
+// Windows executable icon. SDL uses the executable's first icon for the window class, so this one
+// resource covers Explorer, the title bar, the taskbar and Alt-Tab. Regenerate the .ico with
+// tools/generate_icon.py.
+1 ICON "../data/app_icon.ico"
