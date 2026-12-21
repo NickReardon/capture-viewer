@@ -6,6 +6,7 @@
 #include "capture.h"
 
 #include "log.h"
+#include "profile.h"
 
 #include <SDL3/SDL.h>
 
@@ -1577,6 +1578,7 @@ static bool capture_fill_slot(CaptureContext* context, const Uint8* pixels, int 
         frame->compression = CAPTURE_COMPRESSION_NONE;
         return true;
     case SDL_PIXELFORMAT_MJPG:
+    {
         if (!capture_mjpeg_packet_has_scan(pixels, (size_t)pitch_or_size))
         {
             // Not an error: the device repeats its last frame. Counted so Auto sees the real frame rate.
@@ -1588,7 +1590,11 @@ static bool capture_fill_slot(CaptureContext* context, const Uint8* pixels, int 
             }
             return false;
         }
-        return mjpeg_decoder_decode(context->mjpeg_decoder, pixels, (size_t)pitch_or_size, frame);
+        PROFILE_ZONE_BEGIN(decode_zone, "Decode MJPEG");
+        const bool decoded = mjpeg_decoder_decode(context->mjpeg_decoder, pixels, (size_t)pitch_or_size, frame);
+        PROFILE_ZONE_END(decode_zone);
+        return decoded;
+    }
     default:
         return false;
     }
@@ -1603,6 +1609,8 @@ static void capture_publish(CaptureContext* context, CaptureFrame* frame, Uint64
     frame->empty_packet_total = context->empty_packet_count;
     capture_frame_pool_publish(&context->pool);
     capture_post_event(context, CAPTURE_EVENT_FRAME_READY);
+    // A second frame cadence beside the main thread's presents, so delivery and display line up.
+    PROFILE_FRAME_MARK_NAMED("Capture");
 }
 
 static bool capture_poll_frame(CaptureContext* context)
@@ -1614,10 +1622,12 @@ static bool capture_poll_frame(CaptureContext* context)
         return false;
     }
     const Uint64 acquired_ticks_ns = SDL_GetTicksNS();
+    PROFILE_ZONE_BEGIN(fill_zone, "Fill frame slot");
     CaptureFrame* frame = capture_frame_pool_capture_slot(&context->pool);
     const bool filled = capture_fill_slot(context, (const Uint8*)surface->pixels, surface->pitch, surface->w, surface->h,
                                           context->active_spec.colorspace, frame);
     SDL_ReleaseCameraFrame(context->camera, surface);
+    PROFILE_ZONE_END(fill_zone);
     if (filled)
     {
         capture_publish(context, frame, device_timestamp_ns, acquired_ticks_ns);
@@ -1855,8 +1865,11 @@ static bool capture_poll_replay_frame(CaptureContext* context)
         due_ns = context->replay_loop_start_ns + capture_replay_frame_time_ns(spec, context->replay_frame_index);
     }
 
+    PROFILE_ZONE_BEGIN(fill_zone, "Fill frame slot from replay");
     CaptureFrame* frame = capture_frame_pool_capture_slot(&context->pool);
-    if (capture_replay_fill_frame(context, context->replay_frame_index, frame))
+    const bool filled = capture_replay_fill_frame(context, context->replay_frame_index, frame);
+    PROFILE_ZONE_END(fill_zone);
+    if (filled)
     {
         // The due time stands in for the device timestamp, as if the frame arrived exactly on schedule.
         capture_publish(context, frame, due_ns, now_ns);
@@ -1941,14 +1954,19 @@ static int SDLCALL capture_thread_main(void* user_data)
         {
             const CaptureRequest request = context->pending_request;
             capture_command_compare_exchange(context, CAPTURE_COMMAND_OPEN, CAPTURE_COMMAND_NONE);
+            PROFILE_ZONE_BEGIN(open_zone, "Open device");
             capture_close_device(context);
-            capture_post_event(context, capture_open_device(context, &request) ? CAPTURE_EVENT_OPENED : CAPTURE_EVENT_OPEN_FAILED);
+            const bool opened = capture_open_device(context, &request);
+            PROFILE_ZONE_END(open_zone);
+            capture_post_event(context, opened ? CAPTURE_EVENT_OPENED : CAPTURE_EVENT_OPEN_FAILED);
             continue;
         }
         if (command == CAPTURE_COMMAND_CLOSE)
         {
             capture_command_compare_exchange(context, CAPTURE_COMMAND_CLOSE, CAPTURE_COMMAND_NONE);
+            PROFILE_ZONE_BEGIN(close_zone, "Close device");
             capture_close_device(context);
+            PROFILE_ZONE_END(close_zone);
             capture_post_event(context, CAPTURE_EVENT_CLOSED);
             continue;
         }

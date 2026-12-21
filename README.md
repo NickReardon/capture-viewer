@@ -97,6 +97,19 @@ capture_viewer --input-frame nv12_limited_luma_1920x1080.raw --range full --matr
 
 An MJPEG packet is decoded on every tick, like a device frame. Dumped planes carry no color metadata, so pass `--range` and `--matrix` to match the original run. Without them, Auto falls back to the ADR 0008 defaults. The source shows in the device list as `File: <name>`.
 
+## Profiling
+
+The `windows-profile` and `linux-profile` presets build an optimized app with debug info and the [Tracy](https://github.com/wolfpld/tracy) profiler client (vcpkg feature `tracy`, CMake option `CAPTURE_VIEWER_TRACY`). Other builds compile the hooks in `src/profile.h` to nothing.
+
+```
+cmake --preset windows-profile
+cmake --build --preset windows-profile
+```
+
+Connect the Tracy viewer of the same version as the client (0.15.0, from the Tracy releases page) while the app runs, or record headless with `tracy-capture -o run.tracy` and open the file later. The trace has zones for the main loop, decode, upload, render passes, submit and the audio callback, a frame per present plus a `Capture` frame per delivered frame, plots for latency, frame rates and audio queue depth, and every log line. Data buffers from startup until something connects, so a profile build left running without a viewer keeps growing in memory. Run as administrator on Windows for CPU sampling and context switches.
+
+GPU time is not traced: SDL_GPU exposes no timestamp queries. The acquire and submit zones show when the GPU or the display holds a frame back. Use PIX or RenderDoc for per-pass GPU timings.
+
 ## License
 
 To be decided. FFmpeg is built as LGPL and linked dynamically so the project's own license stays open.

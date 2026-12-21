@@ -2,6 +2,7 @@
 
 #include "log.h"
 #include "present_shaders.h"
+#include "profile.h"
 
 #include <SDL3/SDL.h>
 
@@ -1872,8 +1873,13 @@ RenderResult render_frame(RenderContext* context, const CaptureFrame* new_frame,
     SDL_GPUTexture* swapchain_texture = NULL;
     Uint32 swapchain_width = 0;
     Uint32 swapchain_height = 0;
-    if (!SDL_AcquireGPUSwapchainTexture(command_buffer, context->window, &swapchain_texture, &swapchain_width,
-                                        &swapchain_height))
+    // GPU time is not visible to the profiler (SDL_GPU exposes no timestamp queries). Waits here and in the
+    // submit, where presenting can block, show when the GPU or the display holds a frame back.
+    PROFILE_ZONE_BEGIN(acquire_zone, "Acquire swapchain texture");
+    const bool acquired = SDL_AcquireGPUSwapchainTexture(command_buffer, context->window, &swapchain_texture,
+                                                         &swapchain_width, &swapchain_height);
+    PROFILE_ZONE_END(acquire_zone);
+    if (!acquired)
     {
         LOG_ERROR(LOG_CHANNEL_RENDER, "SDL_AcquireGPUSwapchainTexture failed: %s", SDL_GetError());
         SDL_CancelGPUCommandBuffer(command_buffer);
@@ -1888,10 +1894,14 @@ RenderResult render_frame(RenderContext* context, const CaptureFrame* new_frame,
     // Upload only once a swapchain texture is in hand, so a busy swapchain never wastes a copy.
     if (new_frame != NULL)
     {
+        PROFILE_ZONE_BEGIN(upload_zone, "Upload frame");
         context->has_video = render_upload_frame(context, command_buffer, new_frame);
+        PROFILE_ZONE_END(upload_zone);
         if (context->has_video)
         {
+            PROFILE_ZONE_BEGIN(cleanup_zone, "Record cleanup passes");
             render_run_cleanup(context, command_buffer, new_frame, scaling);
+            PROFILE_ZONE_END(cleanup_zone);
         }
         context->fsr_output_width = 0; // The EASU output shows the previous frame.
         context->fsr_output_height = 0;
@@ -1900,16 +1910,22 @@ RenderResult render_frame(RenderContext* context, const CaptureFrame* new_frame,
     }
     if (overlay != NULL && overlay->prepare != NULL)
     {
+        PROFILE_ZONE_BEGIN(overlay_zone, "Prepare overlay");
         overlay->prepare(command_buffer);
+        PROFILE_ZONE_END(overlay_zone);
     }
+    PROFILE_ZONE_BEGIN(passes_zone, "Record scaling passes");
     // A screenshot this frame has the swapchain's size, so it reuses the same EASU output.
     render_record_fsr_passes(context, command_buffer, swapchain_width, swapchain_height, color, scaling);
     render_record_sharpen_passes(context, command_buffer, swapchain_width, swapchain_height, color, scaling);
     render_record_lanczos_input(context, command_buffer, color, scaling);
+    PROFILE_ZONE_END(passes_zone);
 
+    PROFILE_ZONE_BEGIN(scene_zone, "Record scene");
     SDL_GPURenderPass* render_pass = render_begin_cleared_pass(command_buffer, swapchain_texture);
     render_draw_scene(context, command_buffer, render_pass, swapchain_width, swapchain_height, color, scaling, overlay);
     SDL_EndGPURenderPass(render_pass);
+    PROFILE_ZONE_END(scene_zone);
 
     // A requested screenshot draws the same scene a second time. Only that frame pays for it.
     RenderWindowScreenshot* screenshot = context->window_screenshot;
@@ -1932,7 +1948,10 @@ RenderResult render_frame(RenderContext* context, const CaptureFrame* new_frame,
         screenshot->phase = RENDER_WINDOW_SCREENSHOT_DOWNLOADING;
         return RENDER_RESULT_PRESENTED;
     }
-    if (!SDL_SubmitGPUCommandBuffer(command_buffer))
+    PROFILE_ZONE_BEGIN(submit_zone, "Submit and present");
+    const bool submitted = SDL_SubmitGPUCommandBuffer(command_buffer);
+    PROFILE_ZONE_END(submit_zone);
+    if (!submitted)
     {
         LOG_ERROR(LOG_CHANNEL_RENDER, "SDL_SubmitGPUCommandBuffer failed: %s", SDL_GetError());
         return RENDER_RESULT_FAILED;

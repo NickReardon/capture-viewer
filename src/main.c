@@ -5,6 +5,7 @@
 #include "capture.h"
 #include "diagnostics.h"
 #include "log.h"
+#include "profile.h"
 #include "render.h"
 #include "settings.h"
 #include "ui_backend.h"
@@ -193,6 +194,8 @@ static void SDLCALL log_output(void* user_data, int category, SDL_LogPriority pr
     char prefixed[1024];
     SDL_snprintf(prefixed, sizeof(prefixed), "[%s] %s", log_channel_name(category), message);
     SDL_GetDefaultLogOutputFunction()(NULL, category, priority, prefixed);
+    // Puts the line on the profiler timeline at the moment it was logged.
+    PROFILE_MESSAGE(prefixed, SDL_strlen(prefixed));
 }
 
 void log_init(void)
@@ -825,6 +828,7 @@ static void app_probe_auto_mode(App* app, const CaptureFrame* frame)
     const float delivered_frame_rate =
         is_padded_short ? advertised_frame_rate * real_share
                         : (float)((double)real_frames * 1.0e9 / (double)elapsed_ns);
+    PROFILE_PLOT("Auto probe delivered fps", delivered_frame_rate);
     CameraEntry* camera = app_find_camera(app, app->settings.camera_id);
     if (camera == NULL || !app_is_automatic_mode(app))
     {
@@ -1520,6 +1524,8 @@ static void app_record_presented_frame(App* app, const CaptureFrame* frame)
         statistics->skipped_frame_count += frame->sequence - statistics->last_sequence - 1;
     }
     statistics->last_sequence = frame->sequence;
+    PROFILE_PLOT("Capture to present latency (ms)", latency_ms);
+    PROFILE_PLOT("Skipped frames", statistics->skipped_frame_count);
 
     if (statistics->window_start_ns == 0)
     {
@@ -1556,6 +1562,8 @@ static void app_record_presented_frame(App* app, const CaptureFrame* frame)
         (float)((double)(frame->sequence - statistics->window_start_sequence) * 1.0e9 / (double)elapsed_ns);
     statistics->average_latency_ms = (float)(statistics->latency_sum_ms / statistics->presented_in_window);
     statistics->maximum_latency_ms = (float)statistics->latency_max_ms;
+    PROFILE_PLOT("Presented fps", statistics->frame_rate);
+    PROFILE_PLOT("Delivered fps", statistics->delivered_frame_rate);
 
     // Some devices advertise modes faster than they deliver, for example 1080p60 that arrives at 30 fps.
     const float requested_frame_rate = capture_spec_frame_rate(&app->requested_spec);
@@ -1632,6 +1640,7 @@ static bool app_draw(App* app)
     const bool draw_hover_controls = app->hover_controls_until_ns != 0;
     const bool draw_overlay = app->settings.overlay_visible || draw_range_hint || draw_screenshot_notice || draw_mode_notice ||
                               draw_no_signal || draw_hover_controls;
+    PROFILE_ZONE_BEGIN(overlay_zone, "Build overlay");
     if (draw_overlay)
     {
         ui_backend_new_frame();
@@ -1709,6 +1718,7 @@ static bool app_draw(App* app)
     {
         igRender();
     }
+    PROFILE_ZONE_END(overlay_zone);
 
     RenderColorConversion color;
     render_compute_color_conversion(matrix, range, &color);
@@ -1718,6 +1728,10 @@ static bool app_draw(App* app)
     if (result == RENDER_RESULT_SWAPCHAIN_BUSY)
     {
         return true;
+    }
+    if (result == RENDER_RESULT_PRESENTED)
+    {
+        PROFILE_FRAME_MARK();
     }
     if (app->pending_frame != NULL)
     {
@@ -2200,12 +2214,16 @@ static void app_run(App* app)
         }
 
         SDL_Event event;
+        PROFILE_ZONE_BEGIN(wait_zone, "Wait for events");
         bool has_event = SDL_WaitEventTimeout(&event, timeout_ms);
+        PROFILE_ZONE_END(wait_zone);
+        PROFILE_ZONE_BEGIN(events_zone, "Handle events");
         while (has_event)
         {
             app_handle_event(app, &event);
             has_event = SDL_PollEvent(&event);
         }
+        PROFILE_ZONE_END(events_zone);
 
         app_refresh_dirty_catalogs(app);
         if (SDL_GetTicksNS() - app->claims_checked_ns >= DEVICE_CLAIM_CHECK_INTERVAL_NS)
@@ -2243,8 +2261,10 @@ static void app_run(App* app)
 
         app_watch_signal(app, SDL_GetTicksNS());
         app_advance_recovery(app, SDL_GetTicksNS());
+        PROFILE_ZONE_BEGIN(settings_zone, "Apply settings");
         settings_apply_changes(app);
         settings_store_save_if_due(&app->store, &app->settings, SDL_GetTicksNS());
+        PROFILE_ZONE_END(settings_zone);
         app_poll_window_screenshot(app);
         if (app->mode_notice_until_ns != 0 && SDL_GetTicksNS() >= app->mode_notice_until_ns)
         {
@@ -2279,7 +2299,9 @@ static void app_run(App* app)
             app->hover_controls_until_ns != 0 || retry_soon)
         {
             const CaptureFrame* drawn_frame = app->pending_frame;
+            PROFILE_ZONE_BEGIN(draw_zone, "Draw");
             retry_soon = app_draw(app);
+            PROFILE_ZONE_END(draw_zone);
             if (drawn_frame != NULL && app->pending_frame == NULL)
             {
                 presented_frame = drawn_frame;

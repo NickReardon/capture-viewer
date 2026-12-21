@@ -10,6 +10,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 set(CAPTURE_VIEWER_SANITIZER "" CACHE STRING "Sanitizer for GCC or Clang builds: address (with undefined) or thread")
+# The profile presets turn this on together with the vcpkg manifest feature "tracy", which installs the client.
+option(CAPTURE_VIEWER_TRACY "Build with the Tracy profiler client (src/profile.h)" OFF)
 
 # Dependencies
 
@@ -41,6 +43,12 @@ message(STATUS "Capture Viewer: FFmpeg MJPEG decode ${CAPTURE_VIEWER_HAS_FFMPEG}
 
 # Settings file (ADR 0005).
 find_package(cJSON CONFIG REQUIRED)
+
+# Tracy profiler client, only for profile builds. Without the option the profile.h macros compile to nothing.
+if(CAPTURE_VIEWER_TRACY)
+    find_package(Tracy CONFIG REQUIRED)
+endif()
+message(STATUS "Capture Viewer: Tracy profiler ${CAPTURE_VIEWER_TRACY}")
 
 # cimgui and the Dear ImGui revision it was generated against (its imgui submodule).
 include(FetchContent)
@@ -106,15 +114,20 @@ add_library(capture_viewer_core STATIC
     src/present_shaders.h
     src/present_shaders_dxil.h
     src/present_shaders_spirv.h
+    src/profile.h
     src/render.c
     src/render.h
 )
 target_include_directories(capture_viewer_core PUBLIC src)
-target_compile_definitions(capture_viewer_core PUBLIC CAPTURE_VIEWER_HAS_FFMPEG=$<BOOL:${CAPTURE_VIEWER_HAS_FFMPEG}>)
+target_compile_definitions(capture_viewer_core PUBLIC CAPTURE_VIEWER_HAS_FFMPEG=$<BOOL:${CAPTURE_VIEWER_HAS_FFMPEG}>
+    CAPTURE_VIEWER_HAS_TRACY=$<BOOL:${CAPTURE_VIEWER_TRACY}>)
 target_link_libraries(capture_viewer_core
     PUBLIC SDL3::SDL3
     PRIVATE capture_viewer_options capture_viewer_ffmpeg
 )
+if(CAPTURE_VIEWER_TRACY)
+    target_link_libraries(capture_viewer_core PUBLIC Tracy::TracyClient)
+endif()
 if(WIN32)
     # AvSetMmThreadCharacteristicsW for MMCSS in capture.c. Part of Windows, not a third-party dependency.
     target_link_libraries(capture_viewer_core PRIVATE avrt)

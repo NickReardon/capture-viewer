@@ -1,6 +1,7 @@
 #include "audio.h"
 
 #include "log.h"
+#include "profile.h"
 
 #include <SDL3/SDL.h>
 
@@ -39,14 +40,9 @@ static bool audio_reserve_scratch(AudioContext* context, int size)
     return true;
 }
 
-// Runs each time new input is available: on SDL's recording device thread, or for the replay input on
-// the capture thread inside SDL_PutAudioStreamData, under the stream's lock.
-static void SDLCALL audio_recording_callback(void* user_data, SDL_AudioStream* stream, int additional_amount, int total_amount)
+// Moves the new input into the playback stream, dropping or padding to hold the target queue size.
+static void audio_forward_recorded(AudioContext* context, SDL_AudioStream* stream)
 {
-    (void)additional_amount;
-    (void)total_amount;
-    AudioContext* context = (AudioContext*)user_data;
-
     const int available = SDL_GetAudioStreamAvailable(stream);
     if (available <= 0 || !audio_reserve_scratch(context, available))
     {
@@ -64,10 +60,13 @@ static void SDLCALL audio_recording_callback(void* user_data, SDL_AudioStream* s
     const int tolerance_bytes = audio_bytes_for_ms(AUDIO_TOLERANCE_MS, context->bytes_per_frame);
     const int queued_bytes = SDL_GetAudioStreamQueued(context->playback_stream);
     const AudioQueueAction action = audio_decide_queue_action(queued_bytes, target_bytes, tolerance_bytes);
+    PROFILE_PLOT("Audio queued bytes", queued_bytes);
+    PROFILE_PLOT("Audio target bytes", target_bytes);
 
     if (action == AUDIO_QUEUE_DROP_CHUNK)
     {
         ++context->dropped_chunk_count;
+        PROFILE_MESSAGE_LITERAL("Audio: dropped a chunk");
     }
     else
     {
@@ -81,6 +80,7 @@ static void SDLCALL audio_recording_callback(void* user_data, SDL_AudioStream* s
                 SDL_memset(context->scratch_buffer + received, 0, (size_t)silence_bytes);
                 SDL_PutAudioStreamData(context->playback_stream, context->scratch_buffer + received, silence_bytes);
                 ++context->inserted_silence_count;
+                PROFILE_MESSAGE_LITERAL("Audio: padded silence");
             }
         }
         SDL_PutAudioStreamData(context->playback_stream, context->scratch_buffer, received);
@@ -95,6 +95,17 @@ static void SDLCALL audio_recording_callback(void* user_data, SDL_AudioStream* s
         context->inserted_silence_count = 0;
         context->last_report_ticks_ms = now_ms;
     }
+}
+
+// Runs each time new input is available: on SDL's recording device thread, or for the replay input on
+// the capture thread inside SDL_PutAudioStreamData, under the stream's lock.
+static void SDLCALL audio_recording_callback(void* user_data, SDL_AudioStream* stream, int additional_amount, int total_amount)
+{
+    (void)additional_amount;
+    (void)total_amount;
+    PROFILE_ZONE_BEGIN(callback_zone, "Audio forward");
+    audio_forward_recorded((AudioContext*)user_data, stream);
+    PROFILE_ZONE_END(callback_zone);
 }
 
 bool audio_is_open(const AudioContext* context)
