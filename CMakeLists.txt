@@ -123,6 +123,7 @@ endif()
 add_executable(capture_viewer
     src/diagnostics.c
     src/diagnostics.h
+    src/app_icon_pixels.h
     src/main.c
     src/settings.c
     src/settings.h
@@ -133,6 +134,7 @@ target_link_libraries(capture_viewer PRIVATE capture_viewer_core cimgui cjson ca
 if(WIN32)
     # MiniDumpWriteDump for the crash dump in diagnostics.c. Part of Windows, not a third-party dependency.
     target_link_libraries(capture_viewer PRIVATE dbghelp)
+    target_sources(capture_viewer PRIVATE src/app_icon.rc)
 endif()
 # The quirks file (ADR 0008) is read from the executable's folder. A target built after the app rather
 # than a post-build step, so an edit to the file alone is copied on the next build.
