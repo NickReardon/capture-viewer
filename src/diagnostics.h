@@ -6,5 +6,5 @@
 void diagnostics_install_exit_handlers(void);
 // Call on the normal shutdown path, after which the exit hook stays quiet.
 void diagnostics_mark_clean_exit(void);
-// Unbuffered write to stderr that is safe in a signal handler.
+// Unbuffered write to stderr and the log file that is safe in a signal handler.
 void diagnostics_write_raw(const char* message);

@@ -1,9 +1,10 @@
 // Unit tests for the pure parts of the pipeline: mode policy, frame pool, pixel conversion, color
-// conversion, fit rect, audio queue policy, device name matching and the replay source, including the
-// capture thread playing a replay file. No device, window or GPU needed.
+// conversion, fit rect, audio queue policy, device name matching, the log history and the replay source,
+// including the capture thread playing a replay file. No device, window or GPU needed.
 
 #include "audio.h"
 #include "capture.h"
+#include "log.h"
 #include "render.h"
 #include "settings.h"
 
@@ -1906,10 +1907,45 @@ static void test_device_quirks(void)
     EXPECT_TRUE(!device_quirks_load(&quirks, "does_not_exist_quirks.json"));
 }
 
+// The log panel's history (issue #79): once full, the newest lines replace the oldest, and long lines are cut.
+static void test_log_history(void)
+{
+    log_init();
+    log_history_clear();
+    const int logged_count = LOG_HISTORY_CAPACITY + 5;
+    for (int line_index = 0; line_index < logged_count; ++line_index)
+    {
+        LOG_INFO(LOG_CHANNEL_CAPTURE, "history line %d", line_index);
+    }
+    LOG_WARNING(LOG_CHANNEL_AUDIO, "history last line");
+    log_history_lock();
+    EXPECT_TRUE(log_history_count() == LOG_HISTORY_CAPACITY);
+    const LogEntry* oldest = log_history_entry(0);
+    EXPECT_TRUE(oldest != NULL && SDL_strcmp(oldest->text, "history line 6") == 0);
+    EXPECT_TRUE(oldest != NULL && oldest->category == LOG_CHANNEL_CAPTURE && oldest->priority == SDL_LOG_PRIORITY_INFO);
+    const LogEntry* newest = log_history_entry(LOG_HISTORY_CAPACITY - 1);
+    EXPECT_TRUE(newest != NULL && SDL_strcmp(newest->text, "history last line") == 0);
+    EXPECT_TRUE(newest != NULL && newest->category == LOG_CHANNEL_AUDIO && newest->priority == SDL_LOG_PRIORITY_WARN);
+    EXPECT_TRUE(oldest != NULL && newest != NULL && newest->time_ns >= oldest->time_ns);
+    EXPECT_TRUE(log_history_entry(LOG_HISTORY_CAPACITY) == NULL);
+    log_history_unlock();
+
+    log_history_clear();
+    static char long_line[LOG_ENTRY_TEXT_CAPACITY * 2];
+    SDL_memset(long_line, 'x', sizeof(long_line) - 1);
+    LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "%s", long_line);
+    log_history_lock();
+    EXPECT_TRUE(log_history_count() == 1);
+    EXPECT_TRUE(log_history_count() == 1 && SDL_strlen(log_history_entry(0)->text) == LOG_ENTRY_TEXT_CAPACITY - 1);
+    log_history_unlock();
+    log_history_clear();
+}
+
 int main(int argc, char* argv[])
 {
     (void)argc;
     (void)argv;
+    test_log_history();
     test_mode_policy();
     test_decoded_format_ranking();
     test_auto_demotion_sequence();

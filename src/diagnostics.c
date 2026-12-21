@@ -1,5 +1,7 @@
 #include "diagnostics.h"
 
+#include "log.h"
+
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,18 +19,20 @@
 #endif
 
 // A process that vanishes without the "Shutting down" line died on one of these paths, and each one
-// writes a last line first. Handlers write straight to stderr, because the process may be in no state
-// to run SDL's logging.
+// writes a last line first. Handlers write straight to stderr and the log file, because the process may be
+// in no state to run SDL's logging.
 
 static volatile sig_atomic_t diagnostics_clean_exit = 0;
 
 void diagnostics_write_raw(const char* message)
 {
 #ifdef _WIN32
-    (void)_write(2, message, (unsigned int)strlen(message));
+    // stderr's descriptor, which is not 2 when log_init reopened it on a parent's console.
+    (void)_write(_fileno(stderr), message, (unsigned int)strlen(message));
 #else
     (void)!write(STDERR_FILENO, message, strlen(message));
 #endif
+    log_write_raw_to_file(message); // NOLINT(bugprone-signal-handler): only calls write or WriteFile.
 }
 
 void diagnostics_mark_clean_exit(void)

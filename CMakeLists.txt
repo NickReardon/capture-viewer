@@ -102,6 +102,7 @@ add_library(capture_viewer_core STATIC
     src/audio.h
     src/capture.c
     src/capture.h
+    src/log.c
     src/log.h
     src/present_shaders.h
     src/present_shaders_dxil.h
@@ -141,8 +142,9 @@ add_custom_target(capture_viewer_quirks ALL
     VERBATIM
 )
 add_dependencies(capture_viewer_quirks capture_viewer)
-# A console window in debug builds shows the log. Release builds are a plain windowed app.
-set_target_properties(capture_viewer PROPERTIES WIN32_EXECUTABLE $<CONFIG:Release,MinSizeRel>)
+# A windowed app in every configuration: the log shows in the app's log panel and log file. Started from a
+# terminal, log_init attaches to that terminal's console instead.
+set_target_properties(capture_viewer PROPERTIES WIN32_EXECUTABLE TRUE)
 
 # Tests
 
