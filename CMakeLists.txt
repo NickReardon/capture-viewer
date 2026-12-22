@@ -309,6 +309,10 @@ endif()
 # Portable Windows zip: cpack --preset windows-package (issue #81)
 
 if(WIN32)
+    # Dependency paths are compared with forward slashes (CMake 3.31 and later).
+    if(POLICY CMP0207)
+        cmake_policy(SET CMP0207 NEW)
+    endif()
     # Every DLL the app loads at startup, found by reading the import tables. An unresolved one fails the install.
     install(TARGETS capture_viewer
         RUNTIME_DEPENDENCIES

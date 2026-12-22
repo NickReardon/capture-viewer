@@ -58,10 +58,10 @@ try {
             throw "dumpbin failed on $($binary.Name)"
         }
         foreach ($import in $imports) {
-            $isPackaged = Test-Path (Join-Path $folder $import)
-            $isWindows = $import -match '^(api|ext)-ms-' -or ((Test-Path (Join-Path $system32 $import)) -and
+            $isInPackage = Test-Path (Join-Path $folder $import)
+            $isPartOfWindows = $import -match '^(api|ext)-ms-' -or ((Test-Path (Join-Path $system32 $import)) -and
                 $import -notmatch '^(vcruntime|msvcp|concrt|vccorlib|vcomp)')
-            if (-not ($isPackaged -or $isWindows)) {
+            if (-not ($isInPackage -or $isPartOfWindows)) {
                 throw "$($binary.Name) needs $import, which is neither in the package nor part of Windows"
             }
         }
