@@ -86,13 +86,20 @@ jobs:
         shell: bash
         run: |
           echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT" >> "$GITHUB_ENV"
+          echo "RUNNER_IMAGE_VERSION=$ImageVersion" >> "$GITHUB_ENV"
           mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
 
-      - name: Cache vcpkg binaries
-        uses: actions/cache@v4
+      # vcpkg rebuilds every package when the compiler binary changes, and a cache is never saved over
+      # an existing key, so the key names the runner image. The MSVC toolset version is not enough: two
+      # images have shipped 14.52.37025 with different cl.exe builds.
+      # Ceiling: each new image starts from the previous cache, so packages from old compilers pile up
+      # (about 24 MB per compiler on Windows). Upgrade: add a version prefix to the key to start clean.
+      - name: Restore vcpkg binaries
+        id: vcpkg-cache
+        uses: actions/cache/restore@v4
         with:
           path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
-          key: vcpkg-${{ matrix.preset }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'CMakePresets.json') }}
+          key: vcpkg-${{ matrix.preset }}-${{ env.RUNNER_IMAGE_VERSION }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'CMakePresets.json') }}
           restore-keys: vcpkg-${{ matrix.preset }}-
 
       # SDL3 and FFmpeg ports may need Linux system packages (X11 and Wayland headers, nasm
@@ -106,6 +113,14 @@ jobs:
 
       - name: Configure
         run: cmake --preset ${{ matrix.preset }}
+
+      # Saved here, not at the end of the job, so a failed or cancelled build or test keeps the packages.
+      - name: Save vcpkg binaries
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
 
       - name: Build
         run: cmake --build --preset ${{ matrix.preset }}
