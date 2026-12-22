@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Rasterizes data/app_icon.svg into the files the build uses:
-- data/app_icon.ico: 16 to 256 px, for the Windows executable (src/app_icon.rc).
+- data/app_icon.ico: 16 to 256 px, for the Windows executable (src/app_resources.rc).
 - src/app_icon_pixels.h: 64x64 RGBA, for SDL_SetWindowIcon on other platforms.
 Run after editing the SVG and commit the regenerated files.
 

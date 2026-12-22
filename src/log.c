@@ -200,7 +200,7 @@ void log_init(void)
 
 void log_open_file(void)
 {
-    char* folder = SDL_GetPrefPath(NULL, "capture-viewer");
+    char* folder = SDL_GetPrefPath(NULL, CAPTURE_VIEWER_PREFERENCES_FOLDER);
     if (folder == NULL)
     {
         LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "No log file: preferences folder unavailable (%s)", SDL_GetError());

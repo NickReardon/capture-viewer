@@ -485,7 +485,7 @@ static void app_load_quirks(App* app)
     device_quirks_load(&app->quirks, path);
 }
 
-// Windows takes the window icon from the executable's icon resource (src/app_icon.rc), which SDL loads for
+// Windows takes the window icon from the executable's icon resource (src/app_resources.rc), which SDL loads for
 // its window class and which carries every size from 16 to 256 px. Other platforms get the embedded 64x64
 // image, which the window manager scales.
 static void app_set_window_icon(SDL_Window* window)
@@ -1804,7 +1804,9 @@ static void app_shutdown(App* app)
 
 static bool app_init(App* app)
 {
-    SDL_SetAppMetadata("Capture Viewer", "0.1.0", "com.capture-viewer.app");
+    SDL_SetAppMetadata("Capture Viewer", CAPTURE_VIEWER_VERSION, "com.capture-viewer.app");
+    LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Capture Viewer %s, settings folder '%s'", CAPTURE_VIEWER_VERSION,
+             CAPTURE_VIEWER_PREFERENCES_FOLDER);
     // Ask for 10 ms audio device buffers. SDL treats this as a request, the driver may round it.
     SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "480");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_CAMERA))
@@ -1852,7 +1854,7 @@ static bool app_init(App* app)
     }
     else
     {
-        char* folder = SDL_GetPrefPath(NULL, "capture-viewer");
+        char* folder = SDL_GetPrefPath(NULL, CAPTURE_VIEWER_PREFERENCES_FOLDER);
         if (folder == NULL)
         {
             LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "No settings folder (%s), settings will not be saved", SDL_GetError());

@@ -10,6 +10,9 @@
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
+#ifdef CAPTURE_VIEWER_REQUIRE_LGPL_FFMPEG
+#include <libavcodec/avcodec.h>
+#endif
 
 #include <stdio.h>
 
@@ -1941,11 +1944,24 @@ static void test_log_history(void)
     log_history_clear();
 }
 
+#ifdef CAPTURE_VIEWER_REQUIRE_LGPL_FFMPEG
+// ADR 0002 and 0006: a GPL or nonfree FFmpeg could not ship with the app.
+static void test_ffmpeg_license(void)
+{
+    EXPECT_TRUE(SDL_strstr(avcodec_configuration(), "--enable-gpl") == NULL);
+    EXPECT_TRUE(SDL_strstr(avcodec_configuration(), "--enable-nonfree") == NULL);
+    EXPECT_TRUE(SDL_strncmp(avcodec_license(), "LGPL", 4) == 0);
+}
+#endif
+
 int main(int argc, char* argv[])
 {
     (void)argc;
     (void)argv;
     test_log_history();
+#ifdef CAPTURE_VIEWER_REQUIRE_LGPL_FFMPEG
+    test_ffmpeg_license();
+#endif
     test_mode_policy();
     test_decoded_format_ranking();
     test_auto_demotion_sequence();
