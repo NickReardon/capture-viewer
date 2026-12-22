@@ -87,12 +87,16 @@ $env:VCPKG_ROOT = $resolvedVcpkgRoot
 Write-Host "Using vcpkg at $resolvedVcpkgRoot"
 
 $preset = "windows-$($Config.ToLower())"
-$configureArguments = @('--preset', $preset)
 
-# Pin the Visual Studio Ninja: another ninja.exe earlier on PATH (msys64) can crash under MSVC.
+# Use the Visual Studio Ninja: another ninja.exe (msys64) can crash under MSVC.
+# -DCMAKE_MAKE_PROGRAM replaces a bad ninja already saved in the cache. PATH covers a configure
+# that CMake re-runs after resetting the cache, which drops -D values.
+$configureArguments = @('--preset', $preset)
 if ($visualStudioPath) {
-    $visualStudioNinja = Join-Path $visualStudioPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe'
+    $visualStudioNinjaFolder = Join-Path $visualStudioPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja'
+    $visualStudioNinja = Join-Path $visualStudioNinjaFolder 'ninja.exe'
     if (Test-Path $visualStudioNinja) {
+        $env:PATH = "$visualStudioNinjaFolder;$env:PATH"
         $configureArguments += "-DCMAKE_MAKE_PROGRAM=$visualStudioNinja"
     }
 }

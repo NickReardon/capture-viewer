@@ -110,6 +110,7 @@ add_library(capture_viewer_core STATIC
     src/audio.h
     src/capture.c
     src/capture.h
+    src/log.c
     src/log.h
     src/present_shaders.h
     src/present_shaders_dxil.h
@@ -136,6 +137,7 @@ endif()
 add_executable(capture_viewer
     src/diagnostics.c
     src/diagnostics.h
+    src/app_icon_pixels.h
     src/main.c
     src/settings.c
     src/settings.h
@@ -146,6 +148,7 @@ target_link_libraries(capture_viewer PRIVATE capture_viewer_core cimgui cjson ca
 if(WIN32)
     # MiniDumpWriteDump for the crash dump in diagnostics.c. Part of Windows, not a third-party dependency.
     target_link_libraries(capture_viewer PRIVATE dbghelp)
+    target_sources(capture_viewer PRIVATE src/app_icon.rc)
 endif()
 # The quirks file (ADR 0008) is read from the executable's folder. A target built after the app rather
 # than a post-build step, so an edit to the file alone is copied on the next build.
@@ -154,8 +157,9 @@ add_custom_target(capture_viewer_quirks ALL
     VERBATIM
 )
 add_dependencies(capture_viewer_quirks capture_viewer)
-# A console window in debug builds shows the log. Release builds are a plain windowed app.
-set_target_properties(capture_viewer PROPERTIES WIN32_EXECUTABLE $<CONFIG:Release,MinSizeRel>)
+# A windowed app in every configuration: the log shows in the app's log panel and log file. Started from a
+# terminal, log_init attaches to that terminal's console instead.
+set_target_properties(capture_viewer PROPERTIES WIN32_EXECUTABLE TRUE)
 
 # Tests
 

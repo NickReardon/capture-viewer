@@ -10,6 +10,10 @@
 #include "settings.h"
 #include "ui_backend.h"
 
+#if !defined(_WIN32)
+#include "app_icon_pixels.h"
+#endif
+
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
@@ -164,53 +168,6 @@ typedef struct App
     Uint64 claims_checked_ns;        // When CameraEntry.is_claimed_elsewhere was last refreshed.
     int exit_code;
 } App;
-
-// Logging
-
-static const char* log_channel_name(int category)
-{
-    switch (category)
-    {
-    case LOG_CHANNEL_CAPTURE:
-        return "Capture";
-    case LOG_CHANNEL_DECODE:
-        return "Decode";
-    case LOG_CHANNEL_RENDER:
-        return "Render";
-    case LOG_CHANNEL_AUDIO:
-        return "Audio";
-    case LOG_CHANNEL_DEVICE:
-        return "Device";
-    case LOG_CHANNEL_DIAGNOSTICS:
-        return "Diagnostics";
-    default:
-        return "SDL";
-    }
-}
-
-static void SDLCALL log_output(void* user_data, int category, SDL_LogPriority priority, const char* message)
-{
-    (void)user_data;
-    char prefixed[1024];
-    SDL_snprintf(prefixed, sizeof(prefixed), "[%s] %s", log_channel_name(category), message);
-    SDL_GetDefaultLogOutputFunction()(NULL, category, priority, prefixed);
-    // Puts the line on the profiler timeline at the moment it was logged.
-    PROFILE_MESSAGE(prefixed, SDL_strlen(prefixed));
-}
-
-void log_init(void)
-{
-#ifdef NDEBUG
-    const SDL_LogPriority priority = SDL_LOG_PRIORITY_INFO;
-#else
-    const SDL_LogPriority priority = SDL_LOG_PRIORITY_VERBOSE;
-#endif
-    for (int channel = LOG_CHANNEL_CAPTURE; channel < LOG_CHANNEL_END; ++channel)
-    {
-        SDL_SetLogPriority(channel, priority);
-    }
-    SDL_SetLogOutputFunction(log_output, NULL);
-}
 
 // Helpers
 
@@ -528,6 +485,30 @@ static void app_load_quirks(App* app)
     device_quirks_load(&app->quirks, path);
 }
 
+// Windows takes the window icon from the executable's icon resource (src/app_icon.rc), which SDL loads for
+// its window class and which carries every size from 16 to 256 px. Other platforms get the embedded 64x64
+// image, which the window manager scales.
+static void app_set_window_icon(SDL_Window* window)
+{
+#if defined(_WIN32)
+    (void)window;
+#else
+    // SDL_SetWindowIcon copies the pixels, so the surface never writes through the cast.
+    SDL_Surface* icon = SDL_CreateSurfaceFrom(APP_ICON_SIZE, APP_ICON_SIZE, SDL_PIXELFORMAT_RGBA32,
+                                              (void*)app_icon_pixels, APP_ICON_SIZE * 4);
+    if (icon == NULL)
+    {
+        LOG_WARNING(LOG_CHANNEL_RENDER, "No window icon, surface creation failed: %s", SDL_GetError());
+        return;
+    }
+    if (!SDL_SetWindowIcon(window, icon))
+    {
+        LOG_WARNING(LOG_CHANNEL_RENDER, "No window icon: %s", SDL_GetError());
+    }
+    SDL_DestroySurface(icon);
+#endif
+}
+
 static void app_end_recovery(App* app, const char* reason);
 
 // Windowed, borderless fullscreen or exclusive fullscreen on the window's display (issue #42).
@@ -733,7 +714,7 @@ static void settings_apply_changes(App* app)
         app_apply_ui_scale(app);
     }
 
-    if (settings->overlay_visible != previous->overlay_visible)
+    if (settings->overlay_visible != previous->overlay_visible || settings->log_panel_visible != previous->log_panel_visible)
     {
         app->window_needs_redraw = true; // app_update_cursor follows the change.
     }
@@ -1323,6 +1304,12 @@ static void app_poll_window_screenshot(App* app)
     }
 }
 
+// Whether ImGui windows that take input are showing: the overlay, the log panel or the hover controls.
+static bool app_is_ui_interactive(const App* app)
+{
+    return app->settings.overlay_visible || app->settings.log_panel_visible || app->hover_controls_until_ns != 0;
+}
+
 static void app_handle_key(App* app, const SDL_KeyboardEvent* key)
 {
     if (key->repeat)
@@ -1336,6 +1323,11 @@ static void app_handle_key(App* app, const SDL_KeyboardEvent* key)
     else if (key->key == SDLK_F1)
     {
         app->settings.overlay_visible = !app->settings.overlay_visible;
+    }
+    else if (key->scancode == SDL_SCANCODE_GRAVE && !(app->imgui_ready && igGetIO_Nil()->WantTextInput))
+    {
+        // By position, the key left of 1, as in games, whatever character the layout puts there.
+        app->settings.log_panel_visible = !app->settings.log_panel_visible;
     }
     else if (key->key == SDLK_F11 || (key->key == SDLK_RETURN && (key->mod & SDL_KMOD_ALT) != 0))
     {
@@ -1352,7 +1344,7 @@ static void app_handle_key(App* app, const SDL_KeyboardEvent* key)
 // The cursor shows only with the overlay or the hover controls, so it does not sit over the game.
 static void app_update_cursor(App* app)
 {
-    const bool wants_cursor = app->settings.overlay_visible || app->hover_controls_until_ns != 0;
+    const bool wants_cursor = app_is_ui_interactive(app);
     if (wants_cursor && !SDL_CursorVisible())
     {
         SDL_ShowCursor();
@@ -1386,7 +1378,7 @@ static void app_update_cursor(App* app)
 
 static void app_handle_event(App* app, const SDL_Event* event)
 {
-    if (app->imgui_ready && (app->settings.overlay_visible || app->hover_controls_until_ns != 0))
+    if (app->imgui_ready && app_is_ui_interactive(app))
     {
         ui_backend_process_event(event);
     }
@@ -1418,7 +1410,7 @@ static void app_handle_event(App* app, const SDL_Event* event)
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
         if (app->settings.eyedropper_active && event->button.button == SDL_BUTTON_LEFT)
         {
-            const bool imgui_has_input = app->imgui_ready && (app->settings.overlay_visible || app->hover_controls_until_ns != 0);
+            const bool imgui_has_input = app->imgui_ready && app_is_ui_interactive(app);
             if (!imgui_has_input || !igGetIO_Nil()->WantCaptureMouse)
             {
                 app_pick_white_balance(app, event->button.x, event->button.y);
@@ -1638,8 +1630,8 @@ static bool app_draw(App* app)
     const bool draw_screenshot_notice = app->screenshot_notice_until_ns != 0;
     const bool draw_no_signal = app->is_signal_lost || app->recovery.is_active;
     const bool draw_hover_controls = app->hover_controls_until_ns != 0;
-    const bool draw_overlay = app->settings.overlay_visible || draw_range_hint || draw_screenshot_notice || draw_mode_notice ||
-                              draw_no_signal || draw_hover_controls;
+    const bool draw_overlay = app->settings.overlay_visible || app->settings.log_panel_visible || draw_range_hint ||
+                              draw_screenshot_notice || draw_mode_notice || draw_no_signal || draw_hover_controls;
     PROFILE_ZONE_BEGIN(overlay_zone, "Build overlay");
     if (draw_overlay)
     {
@@ -1687,6 +1679,10 @@ static bool app_draw(App* app)
         status.range_switched_by_detection = app->range_switched_by_detection;
         status.eyedropper_message = app->eyedropper_message;
         settings_draw_overlay(&app->settings, &app->catalog, app->store.path[0] != '\0' ? &app->store : NULL, &status);
+    }
+    if (app->settings.log_panel_visible)
+    {
+        settings_draw_log_panel(&app->settings);
     }
     if (draw_range_hint)
     {
@@ -1825,6 +1821,7 @@ static bool app_init(App* app)
         LOG_ERROR(LOG_CHANNEL_RENDER, "SDL_CreateWindow failed: %s", SDL_GetError());
         goto failed;
     }
+    app_set_window_icon(app->window);
     if (!render_init(&app->render, app->window))
     {
         goto failed;
@@ -2208,7 +2205,7 @@ static void app_run(App* app)
             // Polls the screenshot's download fence and save thread.
             timeout_ms = 5;
         }
-        else if ((app->settings.overlay_visible || app->hover_controls_until_ns != 0) && !is_minimized)
+        else if (app_is_ui_interactive(app) && !is_minimized)
         {
             timeout_ms = 16;
         }
@@ -2295,8 +2292,7 @@ static void app_run(App* app)
             continue;
         }
         const CaptureFrame* presented_frame = NULL;
-        if (app->pending_frame != NULL || app->window_needs_redraw || app->settings.overlay_visible ||
-            app->hover_controls_until_ns != 0 || retry_soon)
+        if (app->pending_frame != NULL || app->window_needs_redraw || app_is_ui_interactive(app) || retry_soon)
         {
             const CaptureFrame* drawn_frame = app->pending_frame;
             PROFILE_ZONE_BEGIN(draw_zone, "Draw");
@@ -2349,6 +2345,11 @@ int main(int argc, char* argv[])
     // Ceiling: any option turns persistence off, including future ones that should not. Upgrade: a list of
     // options that preset Settings, checked here.
     app.persistence_enabled = argc <= 1;
+    if (app.persistence_enabled)
+    {
+        // Command-line runs leave no file: their caller reads stdout and stderr.
+        log_open_file();
+    }
     app.is_test_run =
         options.run_seconds > 0.0f || options.run_recovery_count > 0 || options.screenshot_path[0] != '\0' || options.window_screenshot_path[0] != '\0';
     if (options.replay_path[0] != '\0')

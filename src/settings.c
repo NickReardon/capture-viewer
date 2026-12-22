@@ -3151,9 +3151,126 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
         overlay_draw_screenshot_controls(settings);
         igSeparatorText("Status");
         overlay_draw_status(status);
+        if (igButton(settings->log_panel_visible ? "Hide log" : "Show log", overlay_zero_size))
+        {
+            settings->log_panel_visible = !settings->log_panel_visible;
+        }
         igSeparator();
-        igTextDisabled("F1 hide this overlay   F11 or Alt+Enter fullscreen   F12 screenshot   Move the mouse for quick controls");
+        igTextDisabled("F1 hide this overlay   ` log   F11 or Alt+Enter fullscreen   F12 screenshot   Move the mouse for quick controls");
         igPopItemWidth();
+    }
+    igEnd();
+}
+
+// Log panel filters. UI thread only, kept for the session.
+static int log_panel_level_index = 0;
+static char log_panel_filter[128];
+static bool log_panel_auto_scroll = true;
+
+static const char* const log_panel_level_names[] = {"All", "Info and up", "Warnings and errors", "Errors"};
+static const SDL_LogPriority log_panel_level_minimums[] = {SDL_LOG_PRIORITY_TRACE, SDL_LOG_PRIORITY_INFO,
+                                                           SDL_LOG_PRIORITY_WARN, SDL_LOG_PRIORITY_ERROR};
+
+static bool log_panel_shows(const LogEntry* entry)
+{
+    if (entry->priority < log_panel_level_minimums[log_panel_level_index])
+    {
+        return false;
+    }
+    return log_panel_filter[0] == '\0' || SDL_strcasestr(entry->text, log_panel_filter) != NULL ||
+           SDL_strcasestr(log_channel_name(entry->category), log_panel_filter) != NULL;
+}
+
+static void log_panel_draw_line(const LogEntry* entry)
+{
+    char line[LOG_ENTRY_TEXT_CAPACITY + 32];
+    SDL_snprintf(line, sizeof(line), "%9.3f  %-11s %s", (double)entry->time_ns / (double)SDL_NS_PER_SECOND,
+                 log_channel_name(entry->category), entry->text);
+    if (entry->priority >= SDL_LOG_PRIORITY_ERROR)
+    {
+        const ImVec4_c error_color = {1.0f, 0.4f, 0.35f, 1.0f};
+        igPushStyleColor_Vec4(ImGuiCol_Text, error_color);
+    }
+    else if (entry->priority == SDL_LOG_PRIORITY_WARN)
+    {
+        const ImVec4_c warning_color = {1.0f, 0.75f, 0.2f, 1.0f};
+        igPushStyleColor_Vec4(ImGuiCol_Text, warning_color);
+    }
+    else if (entry->priority < SDL_LOG_PRIORITY_INFO)
+    {
+        igPushStyleColor_Vec4(ImGuiCol_Text, igGetStyle()->Colors[ImGuiCol_TextDisabled]);
+    }
+    else
+    {
+        igPushStyleColor_Vec4(ImGuiCol_Text, igGetStyle()->Colors[ImGuiCol_Text]);
+    }
+    igTextUnformatted(line, NULL);
+    igPopStyleColor(1);
+}
+
+void settings_draw_log_panel(Settings* settings)
+{
+    const float scale = overlay_scale();
+    const float margin = OVERLAY_EDGE_MARGIN * scale;
+    const ImGuiViewport* viewport = igGetMainViewport();
+    const ImVec2_c size = {viewport->WorkSize.x * 0.6f, viewport->WorkSize.y * 0.35f};
+    const ImVec2_c position = {viewport->WorkPos.x + viewport->WorkSize.x - size.x - margin,
+                               viewport->WorkPos.y + viewport->WorkSize.y - size.y - margin};
+    igSetNextWindowPos(position, ImGuiCond_FirstUseEver, overlay_zero_size);
+    igSetNextWindowSize(size, ImGuiCond_FirstUseEver);
+    igSetNextWindowBgAlpha(0.88f);
+    if (igBegin("Log", &settings->log_panel_visible, ImGuiWindowFlags_NoCollapse))
+    {
+        igSetNextItemWidth(170.0f * scale);
+        igCombo_Str_arr("Level", &log_panel_level_index, log_panel_level_names, (int)SDL_arraysize(log_panel_level_names), -1);
+        igSameLine(0.0f, -1.0f);
+        igSetNextItemWidth(220.0f * scale);
+        igInputTextWithHint("##Filter", "Filter text or channel", log_panel_filter, sizeof(log_panel_filter), 0, NULL, NULL);
+        igSameLine(0.0f, -1.0f);
+        igCheckbox("Auto-scroll", &log_panel_auto_scroll);
+        igSameLine(0.0f, -1.0f);
+        if (igButton("Clear", overlay_zero_size))
+        {
+            log_history_clear();
+        }
+        const char* file_path = log_file_path();
+        if (file_path[0] != '\0')
+        {
+            igTextDisabled("Also written to %s", file_path);
+        }
+        igSeparator();
+        if (igBeginChild_Str("Log lines", overlay_zero_size, ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar))
+        {
+            // No logging until the unlock below, see log_history_lock.
+            log_history_lock();
+            static int shown_indices[LOG_HISTORY_CAPACITY];
+            int shown_count = 0;
+            const int count = log_history_count();
+            for (int index = 0; index < count; ++index)
+            {
+                if (log_panel_shows(log_history_entry(index)))
+                {
+                    shown_indices[shown_count++] = index;
+                }
+            }
+            ImGuiListClipper* clipper = ImGuiListClipper_ImGuiListClipper();
+            ImGuiListClipper_Begin(clipper, shown_count, -1.0f);
+            while (ImGuiListClipper_Step(clipper))
+            {
+                for (int row = clipper->DisplayStart; row < clipper->DisplayEnd; ++row)
+                {
+                    log_panel_draw_line(log_history_entry(shown_indices[row]));
+                }
+            }
+            ImGuiListClipper_destroy(clipper);
+            log_history_unlock();
+            // Follows new lines only while scrolled to the bottom, so scrolling up to read holds still.
+            if (log_panel_auto_scroll && igGetScrollY() >= igGetScrollMaxY())
+            {
+                igSetScrollHereY(1.0f);
+            }
+        }
+        igEndChild();
     }
     igEnd();
 }
