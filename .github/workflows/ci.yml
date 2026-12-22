@@ -100,6 +100,7 @@ jobs:
         with:
           path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
           key: vcpkg-${{ matrix.preset }}-${{ env.RUNNER_IMAGE_VERSION }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'CMakePresets.json') }}
+          restore-keys: vcpkg-${{ matrix.preset }}-
 
       # SDL3 and FFmpeg ports may need Linux system packages (X11 and Wayland headers, nasm
       # and similar). Adding them is a governance change, raised from task 1.1 as an issue.
