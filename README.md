@@ -114,4 +114,4 @@ GPU time is not traced: SDL_GPU exposes no timestamp queries. The acquire and su
 
 ## License
 
-To be decided. FFmpeg is built as LGPL and linked dynamically so the project's own license stays open.
+MIT, see [LICENSE](LICENSE). Third-party code keeps its own license: the FSR 1 headers in `shaders/third_party/ffx` are MIT, and FFmpeg is built as LGPL and linked dynamically.

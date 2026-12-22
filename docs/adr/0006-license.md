@@ -1,18 +1,24 @@
 # 0006: Project license
 
-- **Status:** Proposed
-- **Date:** 2026-12-13
+- **Status:** Accepted
+- **Date:** 2026-12-22
 
 ## Context
 
-The project's license is not decided. FFmpeg is linked dynamically under LGPL (see 0002) so the choice stays open. SDL3 (zlib), cimgui (MIT) and cJSON (MIT) are permissive.
-
-> Owner to decide.
+The repository is public but had no license, so it was "all rights reserved" by default and nobody else could reuse or contribute to it. FFmpeg is linked dynamically under LGPL (see 0002), so it does not dictate the project's license. SDL3 (zlib), cimgui (MIT), cJSON (MIT) and the FSR 1 headers (MIT) are permissive.
 
 ## Decision
 
-Open. Candidates: MIT or zlib (permissive, matches the main dependencies), or GPL-3.0 (copyleft).
+License the project's own code under the MIT license, in `LICENSE` at the repository root. Third-party code keeps its own license.
+
+## Alternatives considered
+
+- **Apache 2.0** - also permissive, with an explicit patent grant, but longer and with more notice requirements.
+- **GPL 3.0** - would require anyone distributing a modified version to share their source.
+- **No license** - keeps all rights reserved, so outside contributions and reuse stay blocked.
 
 ## Consequences
 
-Until this is decided the repository has no LICENSE file and is "all rights reserved" by default, so outside contributions cannot be accepted.
+- Anyone may use, modify and sell the code, including in closed-source products, as long as the copyright and license notice stays with it.
+- FFmpeg must stay an LGPL build, linked dynamically (0002). A GPL build of FFmpeg would put distributed binaries under the GPL.
+- Release packages must carry the notices of the third-party libraries they ship (#81).
