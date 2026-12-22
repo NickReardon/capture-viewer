@@ -23,6 +23,15 @@
     }
   ],
   "features": {
+    "tracy": {
+      "description": "Tracy profiler client for the profile presets. Without its crash handler, which would replace the app's own in diagnostics.c.",
+      "dependencies": [
+        {
+          "name": "tracy",
+          "default-features": false
+        }
+      ]
+    },
     "linux-desktop": {
       "description": "X11 window and ALSA and PulseAudio audio for SDL3 on Linux, plus FFmpeg for MJPEG. Needs system packages (see README).",
       "dependencies": [

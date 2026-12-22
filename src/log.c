@@ -5,6 +5,7 @@
 #endif
 
 #include "log.h"
+#include "profile.h"
 
 #include <SDL3/SDL.h>
 
@@ -148,6 +149,8 @@ static void SDLCALL log_output(void* user_data, int category, SDL_LogPriority pr
         log_write_to_file(stamped, SDL_min((size_t)stamped_length, sizeof(stamped) - 1));
     }
     log_history_append(time_ns, category, priority, message);
+    // Puts the line on the profiler timeline at the moment it was logged. The length leaves out the newline.
+    PROFILE_MESSAGE(line, SDL_strlen(line) - 1);
 }
 
 #ifdef _WIN32
