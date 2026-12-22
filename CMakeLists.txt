@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
+# The only place the version is set. Release tags are this version with a leading v.
 project(capture_viewer VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 17)
@@ -12,6 +13,14 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CAPTURE_VIEWER_SANITIZER "" CACHE STRING "Sanitizer for GCC or Clang builds: address (with undefined) or thread")
 # The profile presets turn this on together with the vcpkg manifest feature "tracy", which installs the client.
 option(CAPTURE_VIEWER_TRACY "Build with the Tracy profiler client (src/profile.h)" OFF)
+# Official releases and everything else keep their settings and logs in separate folders, so trying out a
+# local build never touches the settings of the installed one. Only the windows-package preset turns this on.
+option(CAPTURE_VIEWER_OFFICIAL_RELEASE "Use the official release's settings folder" OFF)
+if(CAPTURE_VIEWER_OFFICIAL_RELEASE)
+    set(preferences_folder capture-viewer)
+else()
+    set(preferences_folder capture-viewer-dev)
+endif()
 
 # Dependencies
 
@@ -121,7 +130,8 @@ add_library(capture_viewer_core STATIC
 )
 target_include_directories(capture_viewer_core PUBLIC src)
 target_compile_definitions(capture_viewer_core PUBLIC CAPTURE_VIEWER_HAS_FFMPEG=$<BOOL:${CAPTURE_VIEWER_HAS_FFMPEG}>
-    CAPTURE_VIEWER_HAS_TRACY=$<BOOL:${CAPTURE_VIEWER_TRACY}>)
+    CAPTURE_VIEWER_HAS_TRACY=$<BOOL:${CAPTURE_VIEWER_TRACY}>
+    CAPTURE_VIEWER_PREFERENCES_FOLDER="${preferences_folder}")
 target_link_libraries(capture_viewer_core
     PUBLIC SDL3::SDL3
     PRIVATE capture_viewer_options capture_viewer_ffmpeg
@@ -145,10 +155,12 @@ add_executable(capture_viewer
     src/ui_backend.h
 )
 target_link_libraries(capture_viewer PRIVATE capture_viewer_core cimgui cjson capture_viewer_options)
+target_compile_definitions(capture_viewer PRIVATE CAPTURE_VIEWER_VERSION="${PROJECT_VERSION}"
+    CAPTURE_VIEWER_VERSION_NUMBERS=${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},0)
 if(WIN32)
     # MiniDumpWriteDump for the crash dump in diagnostics.c. Part of Windows, not a third-party dependency.
     target_link_libraries(capture_viewer PRIVATE dbghelp)
-    target_sources(capture_viewer PRIVATE src/app_icon.rc)
+    target_sources(capture_viewer PRIVATE src/app_resources.rc)
 endif()
 # The quirks file (ADR 0008) is read from the executable's folder. A target built after the app rather
 # than a post-build step, so an edit to the file alone is copied on the next build.
@@ -169,6 +181,12 @@ if(BUILD_TESTING)
     target_link_libraries(capture_viewer_tests PRIVATE capture_viewer_core cimgui cjson capture_viewer_options)
     target_compile_definitions(capture_viewer_tests PRIVATE CAPTURE_VIEWER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data"
         CAPTURE_VIEWER_QUIRKS_FILE="${CMAKE_CURRENT_SOURCE_DIR}/data/quirks.json")
+    if(FFMPEG_FOUND)
+        # vcpkg's FFmpeg is the one releases ship, so it must stay an LGPL build (ADR 0002). A system FFmpeg
+        # is often GPL, which is fine for a local build.
+        target_link_libraries(capture_viewer_tests PRIVATE capture_viewer_ffmpeg)
+        target_compile_definitions(capture_viewer_tests PRIVATE CAPTURE_VIEWER_REQUIRE_LGPL_FFMPEG=1)
+    endif()
     add_test(NAME capture_viewer_tests COMMAND capture_viewer_tests)
 
     # The whole app on a replay file: capture thread, upload, render, present and replay audio through
@@ -193,7 +211,8 @@ if(BUILD_TESTING)
     add_test(NAME capture_viewer_replay_run
         COMMAND ${CMAKE_COMMAND} -DAPP=$<TARGET_FILE:capture_viewer>
             -DREPLAY_FILE=${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replay_nv12_64x36_30fps_tone.avi
-            -DFRAME_RATE=30 -DSECONDS=${replay_run_seconds} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_replay.cmake)
+            -DFRAME_RATE=30 -DSECONDS=${replay_run_seconds}
+            "-DEXPECT_LOG=Capture Viewer ${PROJECT_VERSION}, settings folder '${preferences_folder}'" -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_replay.cmake)
     set_tests_properties(capture_viewer_replay_run PROPERTIES
         ENVIRONMENT "${replay_run_environment}"
         SKIP_REGULAR_EXPRESSION "No GPU device on this machine"
@@ -285,4 +304,34 @@ if(BUILD_TESTING)
             SKIP_REGULAR_EXPRESSION "No GPU device on this machine"
         )
     endif()
+endif()
+
+# Portable Windows zip: cpack --preset windows-package (issue #81)
+
+if(WIN32)
+    # Every DLL the app loads at startup, found by reading the import tables. An unresolved one fails the install.
+    install(TARGETS capture_viewer
+        RUNTIME_DEPENDENCIES
+            DIRECTORIES $<TARGET_FILE_DIR:capture_viewer>
+            PRE_EXCLUDE_REGEXES "^api-ms-" "^ext-ms-"
+            POST_EXCLUDE_REGEXES "[/\\\\][Ss][Yy][Ss][Tt][Ee][Mm]32[/\\\\]"
+        RUNTIME DESTINATION .
+    )
+    # The Visual C++ runtime goes beside the executable, so the zip runs without the redistributable installed.
+    set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION .)
+    include(InstallRequiredSystemLibraries)
+
+    install(FILES data/quirks.json LICENSE data/THIRD_PARTY_NOTICES.txt DESTINATION .)
+    install(FILES ${cimgui_SOURCE_DIR}/LICENSE DESTINATION licenses RENAME cimgui.txt)
+    install(FILES ${cimgui_SOURCE_DIR}/imgui/LICENSE.txt DESTINATION licenses RENAME imgui.txt)
+    install(FILES shaders/third_party/ffx/LICENSE.txt DESTINATION licenses RENAME fsr1.txt)
+    foreach(port IN ITEMS cjson ffmpeg sdl3)
+        install(FILES ${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share/${port}/copyright
+            DESTINATION licenses RENAME ${port}.txt)
+    endforeach()
+
+    set(CPACK_GENERATOR ZIP)
+    # Also the name of the zip's one top-level folder.
+    set(CPACK_PACKAGE_FILE_NAME capture-viewer-${PROJECT_VERSION}-windows-x64)
+    include(CPack)
 endif()

@@ -2134,13 +2134,15 @@ bool capture_is_device_claimed(Uint64 key)
 
 #else
 
-// Opens the lock file for key in the settings folder, creating both when missing. Returns -1 on failure.
+// Opens the lock file for key, creating it and its folder when missing. Returns -1 on failure.
+// Always in the release's folder, not CAPTURE_VIEWER_PREFERENCES_FOLDER: a release and a local build must see
+// each other's claims.
 static int capture_open_claim_file(Uint64 key)
 {
     char* folder = SDL_GetPrefPath(NULL, "capture-viewer");
     if (folder == NULL)
     {
-        LOG_WARNING(LOG_CHANNEL_DEVICE, "No settings folder for device claims: %s", SDL_GetError());
+        LOG_WARNING(LOG_CHANNEL_DEVICE, "No folder for device claims: %s", SDL_GetError());
         return -1;
     }
     char path[1024];

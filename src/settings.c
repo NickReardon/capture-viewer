@@ -46,7 +46,7 @@ bool settings_default_screenshot_folder(char* out_folder, size_t out_folder_size
     {
         is_resolved = true;
         const char* pictures = SDL_GetUserFolder(SDL_FOLDER_PICTURES);
-        char* preferences = pictures == NULL ? SDL_GetPrefPath(NULL, "capture-viewer") : NULL;
+        char* preferences = pictures == NULL ? SDL_GetPrefPath(NULL, CAPTURE_VIEWER_PREFERENCES_FOLDER) : NULL;
         // SDL ends both folders with a separator.
         const int length = pictures != NULL      ? SDL_snprintf(default_folder, sizeof(default_folder), "%sCapture Viewer", pictures)
                            : preferences != NULL ? SDL_snprintf(default_folder, sizeof(default_folder), "%sscreenshots", preferences)

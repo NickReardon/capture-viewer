@@ -25,6 +25,10 @@ Pre-code. Live status is in [milestones](https://github.com/NickReardon/capture-
 
 Humans and coding agents follow [AGENTS.md](AGENTS.md).
 
+## Download
+
+Windows 10 or later, 64-bit: get `capture-viewer-<version>-windows-x64.zip` from [Releases](https://github.com/NickReardon/capture-viewer/releases), extract it anywhere and run `capture_viewer.exe`. Nothing else needs installing. The app is not code signed yet ([#15](https://github.com/NickReardon/capture-viewer/issues/15)), so Windows may warn on the first start. To update, extract the new version, your settings carry over.
+
 ## Building
 
 Needs CMake 3.25 or later, Ninja and [vcpkg](https://github.com/microsoft/vcpkg) with `VCPKG_ROOT` set. vcpkg builds SDL3, FFmpeg and cJSON from `vcpkg.json` on the first configure, which takes a while. Dear ImGui and cimgui are fetched by CMake.
@@ -50,6 +54,8 @@ build\windows-release\capture_viewer.exe
 
 Use `windows-debug` for a build with a console window that shows the log.
 
+**Release package:** the `windows-package` preset builds the zip that releases ship. `cmake --preset windows-package`, `cmake --build --preset windows-package`, then `cpack --preset windows-package` writes it to `build\windows-package`, and `tools\check_release_package.ps1` checks it. The version is set only in `CMakeLists.txt`. This is the only preset that uses the release's settings folder.
+
 **Linux** (desktop build with X11, ALSA, PulseAudio and MJPEG):
 
 ```
@@ -68,7 +74,7 @@ The overlay opens on start. Pick the video device and, if the audio input was no
 
 The key left of **1** (or **Show log** in the overlay) opens the log panel, with a level and text filter. The log is also written to `capture_viewer.log` beside `settings.json`, and the previous run's log is kept as `capture_viewer.previous.log`. Launches with command line options write no log file. Started from a terminal, the app prints its log there too.
 
-Mode, color and audio delay are saved in a **profile**. The first change on a device creates one named after it, and switching to a device applies the profile last used with it. With several profiles, pick one under **Profile**: green marks profiles used with this device, yellow ones from a device with a similar name. Settings are saved to `settings.json` in `%APPDATA%\capture-viewer\` on Windows and `~/.local/share/capture-viewer/` on Linux. A damaged file is kept as `settings.json.bak` and the app starts with defaults. Launches with command line options neither read nor write it.
+Mode, color and audio delay are saved in a **profile**. The first change on a device creates one named after it, and switching to a device applies the profile last used with it. With several profiles, pick one under **Profile**: green marks profiles used with this device, yellow ones from a device with a similar name. Settings are saved to `settings.json` in `%APPDATA%\capture-viewer\` for a downloaded release and `%APPDATA%\capture-viewer-dev\` for a build of your own, so the two never change each other's settings. Copy the file across to start a local build with the release's settings. On Linux the folder is under `~/.local/share/`. A damaged file is kept as `settings.json.bak` and the app starts with defaults. Launches with command line options neither read nor write it.
 
 ## Command line testing
 
