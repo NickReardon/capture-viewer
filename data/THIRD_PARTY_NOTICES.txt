@@ -1,9 +1,9 @@
 Capture Viewer third-party notices
 
-Capture Viewer itself is under the MIT license, see the end of this text. It also contains the software below, whose full license texts follow.
+Capture Viewer itself is under the MIT license. It also contains the software below. Each full license text has its own section.
 
 FFmpeg (libavcodec and libavutil, and libswresample when present)
-    License: GNU Lesser General Public License 2.1 or later, see below
+    License: GNU Lesser General Public License 2.1 or later
     This software uses libraries from the FFmpeg project under the LGPLv2.1. They are built into the Windows
     executable, and Capture Viewer does not own FFmpeg. You may change FFmpeg and build Capture Viewer with
     your version: its full source and build instructions are at https://github.com/NickReardon/capture-viewer,
@@ -13,15 +13,15 @@ FFmpeg (libavcodec and libavutil, and libswresample when present)
     Project: https://ffmpeg.org
 
 SDL 3
-    License: zlib, with parts under MIT, BSD and Apache 2.0, see below
+    License: zlib, with parts under MIT, BSD and Apache 2.0
     Project: https://www.libsdl.org
 
 cJSON
-    License: MIT, see below
+    License: MIT
     Project: https://github.com/DaveGamble/cJSON
 
 Dear ImGui and cimgui
-    License: MIT, see below
+    License: MIT
     Projects: https://github.com/ocornut/imgui and https://github.com/cimgui/cimgui
     Dear ImGui includes stb_truetype, stb_rect_pack and stb_textedit by Sean Barrett (public domain), and
     the fonts ProggyClean (Copyright (c) 2004, 2005 Tristan Grimmer) and ProggyForever (Copyright (c) 2026
@@ -29,7 +29,7 @@ Dear ImGui and cimgui
     MIT license with the same terms as Dear ImGui's.
 
 AMD FidelityFX Super Resolution 1 (compiled into the app's shaders)
-    License: MIT, see below
+    License: MIT
     Project: https://github.com/GPUOpen-Effects/FidelityFX-FSR
 
 Microsoft Visual C++ runtime

@@ -3196,7 +3196,13 @@ static void overlay_draw_licenses(void)
     igSetNextWindowSize(size, ImGuiCond_FirstUseEver);
     if (igBegin("Licenses", &licenses_are_visible, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_HorizontalScrollbar))
     {
-        igTextUnformatted(embedded_licenses, NULL);
+        for (int index = 0; index < embedded_license_count; ++index)
+        {
+            if (igCollapsingHeader_TreeNodeFlags(embedded_licenses[index].name, ImGuiTreeNodeFlags_None))
+            {
+                igTextUnformatted(embedded_licenses[index].text, NULL);
+            }
+        }
     }
     igEnd();
 }

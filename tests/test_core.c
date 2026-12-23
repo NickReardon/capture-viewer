@@ -1916,11 +1916,42 @@ static void test_device_quirks(void)
     EXPECT_TRUE(!device_quirks_load(&quirks, "does_not_exist_quirks.json"));
     EXPECT_TRUE(device_quirks_parse(&quirks, embedded_quirks, SDL_strlen(embedded_quirks)) && quirks.count >= 1);
     device_quirks_free(&quirks);
-    // What the licenses ask to ship with the software.
-    EXPECT_TRUE(SDL_strstr(embedded_licenses, "Permission is hereby granted") != NULL);
-    EXPECT_TRUE(SDL_strstr(embedded_licenses, "releases/tag/ffmpeg-") != NULL);
+}
+
+static bool embedded_licenses_contain(const char* text)
+{
+    for (int index = 0; index < embedded_license_count; ++index)
+    {
+        if (SDL_strstr(embedded_licenses[index].text, text) != NULL)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// What the licenses ask to ship with the software, without the source code vcpkg adds to SDL's (issue #101).
+static void test_embedded_licenses(void)
+{
+    EXPECT_TRUE(embedded_license_count >= 2);
+    EXPECT_TRUE(SDL_strcmp(embedded_licenses[0].name, "Capture Viewer") == 0);
+    EXPECT_TRUE(embedded_licenses_contain("Permission is hereby granted"));
+    EXPECT_TRUE(embedded_licenses_contain("releases/tag/ffmpeg-"));
+    EXPECT_TRUE(!embedded_licenses_contain("#ifndef"));
+    EXPECT_TRUE(!embedded_licenses_contain("#define"));
+    for (int index = 0; index < embedded_license_count; ++index)
+    {
+        const char* text = embedded_licenses[index].text;
+        // Only vcpkg's text for SDL names its files. A system SDL has no license section.
+        if (SDL_strcmp(embedded_licenses[index].name, "SDL 3") == 0 && SDL_strstr(text, "stb_image.h:") != NULL)
+        {
+            EXPECT_TRUE(SDL_strstr(text, "Copyright (c) 2017 Sean Barrett") != NULL);
+            EXPECT_TRUE(SDL_strstr(text, "SPDX-License-Identifier: MIT") != NULL);
+            EXPECT_TRUE(SDL_strstr(text, "SPDX-License-Identifier: Apache-2.0") != NULL);
+        }
+    }
 #ifdef CAPTURE_VIEWER_REQUIRE_LGPL_FFMPEG
-    EXPECT_TRUE(SDL_strstr(embedded_licenses, "GNU LESSER GENERAL PUBLIC LICENSE") != NULL);
+    EXPECT_TRUE(embedded_licenses_contain("GNU LESSER GENERAL PUBLIC LICENSE"));
 #endif
 }
 
@@ -2063,6 +2094,7 @@ int main(int argc, char* argv[])
     test_settings_two_instances();
     test_settings_profiles();
     test_device_quirks();
+    test_embedded_licenses();
     test_replay_still();
     test_jpeg_quantization();
     test_replay_timing_helpers();
