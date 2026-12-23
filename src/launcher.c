@@ -9,6 +9,7 @@
 
 #include <shellapi.h>
 
+#include <stdlib.h> // _countof
 #include <wchar.h>
 
 #define LAUNCHER_COMMAND_LINE_CAPACITY 32768 // The most CreateProcess takes.
