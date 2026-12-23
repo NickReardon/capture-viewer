@@ -38,10 +38,6 @@ typedef struct UpdateCheckResult
 // Turns GitHub's answer into a result. Exposed for tests.
 void update_read_release_response(int http_status, const char* body, size_t body_length, UpdateCheckResult* out_result);
 
-// Seconds since the Unix epoch. last_check_seconds 0 = never. A last check in the future, from a clock that was
-// set back, counts as due.
-bool update_check_is_due(Sint64 now_seconds, Sint64 last_check_seconds);
-
 #if defined(_WIN32)
 // One blocking HTTPS GET, following redirects to other HTTPS addresses. Fails unless the whole answer arrived and is
 // smaller than capacity. The caller frees *out_body with SDL_free. Logs nothing, any thread.
