@@ -69,9 +69,12 @@ jobs:
           if (-not $match) { throw 'data/THIRD_PARTY_NOTICES.txt does not link to a release with the FFmpeg source' }
           $tag = $match.Matches[0].Groups[1].Value
           "FFMPEG_TAG=$tag" >> $env:GITHUB_ENV
-          $published = gh release view $tag --json isDraft,isPrerelease,assets `
-            --jq "(.isDraft | not) and .isPrerelease and any(.assets[]; .name == \"$tag-source.zip\")"
-          if ($published -ne 'true') {
+          $release = gh release view $tag --json isDraft,isPrerelease,assets | ConvertFrom-Json
+          if ($release -and -not $release.isDraft -and $release.isPrerelease -and
+              $release.assets.name -ccontains "$tag-source.zip") {
+            "Found $tag with $tag-source.zip"
+          }
+          else {
             $message = "The prerelease $tag with $tag-source.zip is not published"
             if ($env:REF_TYPE -eq 'tag') { throw $message }
             "::warning::$message. A release needs it."

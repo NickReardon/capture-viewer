@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 # The only place the version is set. Release tags are this version with a leading v.
-project(capture_viewer VERSION 0.2.1 LANGUAGES C CXX)
+project(capture_viewer VERSION 0.2.2 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
