@@ -2884,11 +2884,39 @@ static void overlay_draw_range_switch_notice(Settings* settings)
 static void overlay_draw_update_notice(Settings* settings, const OverlayStatus* status)
 {
     const ImVec4_c notice_color = {0.45f, 0.8f, 1.0f, 1.0f};
+    if (status->update_state == UPDATE_STATE_INSTALLING)
+    {
+        igTextColored(notice_color, "Installing version %s. You can keep playing.", status->available_version);
+        return;
+    }
+    if (status->update_state == UPDATE_STATE_INSTALLED)
+    {
+        igTextColored(notice_color, "Version %s is installed and runs from the next start.", status->available_version);
+        igSameLine(0.0f, -1.0f);
+        if (igSmallButton("Restart now"))
+        {
+            settings->restart_to_update = true;
+        }
+        return;
+    }
     igTextColored(notice_color, "Version %s is available.", status->available_version);
     igSameLine(0.0f, -1.0f);
+    if (status->update_state == UPDATE_STATE_INSTALLABLE)
+    {
+        if (igSmallButton(status->update_error[0] != '\0' ? "Try again" : "Install"))
+        {
+            settings->install_update = true;
+        }
+        igSameLine(0.0f, -1.0f);
+    }
     if (igSmallButton("Open release page"))
     {
         settings->open_release_page = true;
+    }
+    if (status->update_error[0] != '\0')
+    {
+        const ImVec4_c warning_color = {1.0f, 0.75f, 0.2f, 1.0f};
+        igTextColored(warning_color, "%s", status->update_error);
     }
 }
 
@@ -3191,7 +3219,7 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
         overlay_draw_screenshot_controls(settings);
         igSeparatorText("Updates");
         igCheckbox("Check for updates once a day", &settings->check_for_updates);
-        igTextDisabled("This is version %s. The check asks GitHub for the newest release and installs nothing.",
+        igTextDisabled("This is version %s. The check asks GitHub for the newest release. Installing needs a click.",
                        status->app_version);
         igSeparatorText("Status");
         overlay_draw_status(status);

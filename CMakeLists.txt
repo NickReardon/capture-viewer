@@ -161,13 +161,15 @@ target_link_libraries(capture_viewer PRIVATE capture_viewer_core cimgui cjson ca
 target_compile_definitions(capture_viewer PRIVATE CAPTURE_VIEWER_VERSION="${PROJECT_VERSION}"
     CAPTURE_VIEWER_VERSION_NUMBERS=${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},0)
 if(WIN32)
-    # MiniDumpWriteDump for the crash dump in diagnostics.c. Part of Windows, not a third-party dependency.
-    target_link_libraries(capture_viewer PRIVATE dbghelp)
-    target_sources(capture_viewer PRIVATE src/app_resources.rc src/install.c src/install.h)
+    # MiniDumpWriteDump for the crash dump in diagnostics.c, and hashes and signatures in install.c. Part of Windows,
+    # not third-party dependencies.
+    target_link_libraries(capture_viewer PRIVATE dbghelp bcrypt)
+    target_sources(capture_viewer PRIVATE src/app_resources.rc src/install.c src/install.h src/install_layout.c
+        src/install_layout.h src/update_keys.h)
 
     # The launcher at the root of an install (issue #89). It carries the app's name and icon, so it is built in a
     # folder of its own. Its C runtime is static, so it runs even when the app's DLLs are damaged.
-    add_executable(capture_viewer_launcher WIN32 src/launcher.c src/app_resources.rc)
+    add_executable(capture_viewer_launcher WIN32 src/launcher.c src/install_layout.c src/install_layout.h src/app_resources.rc)
     target_link_libraries(capture_viewer_launcher PRIVATE capture_viewer_options)
     target_compile_definitions(capture_viewer_launcher PRIVATE CAPTURE_VIEWER_VERSION="${PROJECT_VERSION}"
         CAPTURE_VIEWER_VERSION_NUMBERS=${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},0)
@@ -213,6 +215,11 @@ if(BUILD_TESTING)
         endforeach()
         add_test(NAME capture_viewer_launcher_tests
             COMMAND launcher_tests $<TARGET_FILE:capture_viewer_launcher> $<TARGET_FILE:launcher_test_app>)
+        # Updates from a made-up release signed with keys made for the run, interrupted at every step. No network.
+        add_executable(install_tests tests/test_install.c src/install.c src/install_layout.c)
+        target_link_libraries(install_tests PRIVATE capture_viewer_core capture_viewer_options bcrypt)
+        add_test(NAME capture_viewer_install_tests
+            COMMAND install_tests $<TARGET_FILE:capture_viewer_launcher> $<TARGET_FILE:launcher_test_app>)
     endif()
 
     # The whole app on a replay file: capture thread, upload, render, present and replay audio through

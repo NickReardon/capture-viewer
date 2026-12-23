@@ -150,15 +150,18 @@ typedef struct App
     bool audio_catalog_dirty;
     bool imgui_ready;
     bool running;
+    bool is_newest_release_bad; // The launcher rolled it back, so it is not offered.
     // Corner notice for screenshot results (issue #14).
     char screenshot_notice[COMMAND_LINE_PATH_CAPACITY + 64];
     Uint64 screenshot_notice_until_ns; // 0 = not shown.
     // Update notice (issue #87).
+    char update_error[256];
     Uint64 next_update_attempt_ns; // Earliest next check after a failed one.
     Uint64 update_notice_until_ns; // Corner notice for a hidden overlay. 0 = not shown.
     // Hover controls (issue #49): shown while the mouse moves, until then.
     Uint64 hover_controls_until_ns; // 0 = hidden.
     HoverControlsAction hover_controls_action;
+    UpdateState update_state;
     // UI scale (issue #63). The style before scaling, since ScaleAllSizes multiplies what is there.
     float ui_scale;      // Applied scale, 0 before the first apply.
     ImGuiStyle base_style;
@@ -173,6 +176,7 @@ typedef struct App
     bool window_screenshot_requested;
     bool window_screenshot_done;
     bool started_ok; // The main loop ran for INSTALL_TRIAL_NS. Windows only.
+    bool restart_requested; // Start the launcher once everything is shut down.
     Uint64 started_ns;
     Uint64 capture_opened_ns;
     CaptureDeviceClaim device_claim; // The video device this instance has open, so others leave it alone.
@@ -627,6 +631,24 @@ static void app_open_release_page(const App* app)
     }
 }
 
+static void app_install_update(App* app)
+{
+#if defined(_WIN32)
+    app->update_error[0] = '\0';
+    if (!install_start(&app->version, &app->store.newest_release))
+    {
+        SDL_snprintf(app->update_error, sizeof(app->update_error), "The install did not start: %s", SDL_GetError());
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "%s", app->update_error);
+        return;
+    }
+    LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Installing version %d.%d.%d", app->store.newest_release.major, app->store.newest_release.minor,
+             app->store.newest_release.patch);
+    app->update_state = UPDATE_STATE_INSTALLING;
+#else
+    (void)app;
+#endif
+}
+
 // Settings diff (ADR 0005). Every side effect of a settings change happens here.
 
 static void settings_apply_changes(App* app)
@@ -681,6 +703,18 @@ static void settings_apply_changes(App* app)
     {
         settings->open_release_page = false;
         app_open_release_page(app);
+    }
+    if (settings->install_update)
+    {
+        settings->install_update = false;
+        app_install_update(app);
+    }
+    if (settings->restart_to_update)
+    {
+        settings->restart_to_update = false;
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Restarting to run the update");
+        app->restart_requested = true;
+        app->running = false;
     }
 
     if (settings->camera_id != previous->camera_id ||
@@ -1644,7 +1678,25 @@ static void app_overlay_draw(SDL_GPUCommandBuffer* command_buffer, SDL_GPURender
 
 static bool app_is_update_available(const App* app)
 {
-    return app->settings.check_for_updates && update_compare_versions(&app->store.newest_release, &app->version) > 0;
+    return app->settings.check_for_updates && !app->is_newest_release_bad && update_compare_versions(&app->store.newest_release, &app->version) > 0;
+}
+
+// Call when store.newest_release changes.
+static void app_check_newest_release(App* app)
+{
+#if defined(_WIN32)
+    app->is_newest_release_bad = install_is_bad_version(&app->store.newest_release);
+    if (app->is_newest_release_bad)
+    {
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "The newest release failed to start here before, so it is not offered");
+    }
+    if (app->update_state == UPDATE_STATE_LINK_ONLY && install_is_available())
+    {
+        app->update_state = UPDATE_STATE_INSTALLABLE;
+    }
+#else
+    (void)app;
+#endif
 }
 
 // Takes the result of a check that ended and shows the notice when it found a newer version.
@@ -1659,7 +1711,12 @@ static void app_finish_update_check(App* app, const UpdateCheckResult* result)
     SDL_Time now = 0;
     SDL_GetCurrentTime(&now);
     app->store.last_update_check_seconds = SDL_NS_TO_SECONDS(now);
+    if (app->update_state == UPDATE_STATE_INSTALLING || app->update_state == UPDATE_STATE_INSTALLED)
+    {
+        return; // The notice is about the version being installed. The next start asks again.
+    }
     app->store.newest_release = result->newest;
+    app_check_newest_release(app);
     settings_store_mark_dirty(&app->store, SDL_GetTicksNS());
     if (!app_is_update_available(app))
     {
@@ -1683,6 +1740,22 @@ static void app_advance_update_check(App* app)
     {
         app_finish_update_check(app, &result);
     }
+#if defined(_WIN32)
+    bool is_installed = false;
+    if (install_take_result(&is_installed, app->update_error, sizeof(app->update_error)))
+    {
+        app->update_state = is_installed ? UPDATE_STATE_INSTALLED : UPDATE_STATE_INSTALLABLE;
+        app->window_needs_redraw = true;
+        if (is_installed)
+        {
+            LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Update installed, it runs from the next start");
+        }
+        else
+        {
+            LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Update not installed: %s", app->update_error);
+        }
+    }
+#endif
     // Without a settings file, such as in scripted launches, there is no check: nothing would limit it to one a day.
     if (app->store.path[0] == '\0' || !app->settings.check_for_updates || update_check_is_running() ||
         SDL_GetTicksNS() < app->next_update_attempt_ns)
@@ -1777,6 +1850,8 @@ static bool app_draw(App* app)
         status.eyedropper_message = app->eyedropper_message;
         status.app_version = CAPTURE_VIEWER_VERSION;
         status.available_version = available_version;
+        status.update_state = app->update_state;
+        status.update_error = app->update_error;
         settings_draw_overlay(&app->settings, &app->catalog, app->store.path[0] != '\0' ? &app->store : NULL, &status);
     }
     if (app->settings.log_panel_visible)
@@ -1905,6 +1980,9 @@ static void app_shutdown(App* app)
         app->window = NULL;
     }
     update_check_abandon();
+#if defined(_WIN32)
+    install_abandon();
+#endif
     SDL_Quit();
 }
 
@@ -1979,6 +2057,7 @@ static bool app_init(App* app)
             settings_store_load(&app->store, &app->settings);
         }
     }
+    app_check_newest_release(app);
     if (app->settings.fullscreen)
     {
         app_apply_window_mode(app); // Restores a saved fullscreen state.
@@ -2507,6 +2586,13 @@ int main(int argc, char* argv[])
     }
     const int exit_code = app.exit_code;
     app_shutdown(&app);
+#if defined(_WIN32)
+    // Last, because the new window reads the settings this one saved and opens the device it had.
+    if (app.restart_requested && !install_start_launcher())
+    {
+        diagnostics_write_raw("[Diagnostics] The launcher did not start, open the app by hand to run the update\n");
+    }
+#endif
     diagnostics_mark_clean_exit();
     diagnostics_write_raw("[Diagnostics] Exited normally\n");
     return exit_code;

@@ -27,7 +27,7 @@ Humans and coding agents follow [AGENTS.md](AGENTS.md).
 
 ## Download
 
-Windows 10 or later, 64-bit: get `capture-viewer-<version>-windows-x64.zip` from [Releases](https://github.com/NickReardon/capture-viewer/releases), extract it anywhere and run `capture_viewer.exe`. That is a small launcher, the app itself is in the `current` folder beside it. Nothing else needs installing. The app is not code signed yet ([#15](https://github.com/NickReardon/capture-viewer/issues/15)), so Windows may warn on the first start. When a newer release is out, the overlay says so and links to it (see [Using it](#using-it)). To update, extract the new version, your settings carry over.
+Windows 10 or later, 64-bit: get `capture-viewer-<version>-windows-x64.zip` from [Releases](https://github.com/NickReardon/capture-viewer/releases), extract it anywhere and run `capture_viewer.exe`. That is a small launcher, the app itself is in the `current` folder beside it. Nothing else needs installing. The app is not code signed yet ([#15](https://github.com/NickReardon/capture-viewer/issues/15)), so Windows may warn on the first start. When a newer release is out, the overlay offers to install it (see [Using it](#using-it)). Your settings carry over.
 
 ## Building
 
@@ -74,7 +74,9 @@ The overlay opens on start. Pick the video device and, if the audio input was no
 
 The key left of **1** (or **Show log** in the overlay) opens the log panel, with a level and text filter. The log is also written to `capture_viewer.log` beside `settings.json`, and the previous run's log is kept as `capture_viewer.previous.log`. Launches with command line options write no log file. Started from a terminal, the app prints its log there too.
 
-Once a day the app asks GitHub for the newest release and shows a notice in the overlay when there is one. The request carries no settings or device details, and nothing is installed. **Check for updates once a day** in the overlay turns it off. On Linux it needs the `curl` command. Launches with command line options never check.
+Once a day the app asks GitHub for the newest release and shows a notice in the overlay when there is one. The request carries no settings or device details. **Check for updates once a day** in the overlay turns it off. On Linux it needs the `curl` command, and the notice only links to the release. Launches with command line options never check.
+
+On Windows, **Install** in the notice downloads the changed files, checks them against a signed list and swaps the new version in while you keep playing. It runs from the next start, or right away with **Restart now**. Nothing installs without a click, and an update that is not signed with a key this app trusts is refused. If a new version fails to start twice in a row, the launcher goes back to the one before. That one stays in a `previous-<n>` folder. An edited `quirks.json` is kept as `quirks_previous.json`.
 
 Mode, color and audio delay are saved in a **profile**. The first change on a device creates one named after it, and switching to a device applies the profile last used with it. With several profiles, pick one under **Profile**: green marks profiles used with this device, yellow ones from a device with a similar name. Settings are saved to `settings.json` in `%APPDATA%\capture-viewer\` for a downloaded release and `%APPDATA%\capture-viewer-dev\` for a build of your own, so the two never change each other's settings. Copy the file across to start a local build with the release's settings. On Linux the folder is under `~/.local/share/`. A damaged file is kept as `settings.json.bak` and the app starts with defaults. Launches with command line options neither read nor write it.
 
