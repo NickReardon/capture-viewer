@@ -1,8 +1,9 @@
 name: Release
 
-# Pushing a version tag such as v0.2.0 builds the Windows package and attaches it to a draft release. The
-# owner checks the draft and publishes it by hand. Published releases and v* tags cannot be changed, so
-# everything is attached while the release is a draft.
+# Pushing a version tag such as v0.2.0 builds the Windows package and attaches it to a draft release. sign.yml
+# then waits for the owner's approval and adds the signature that lets the app install it as an update. The owner
+# checks the draft and publishes it by hand. Published releases and v* tags cannot be changed, so everything is
+# attached while the release is a draft. Its title says so until it is signed.
 # Pull requests that touch the packaging build and check the same files, without any release.
 
 on:
@@ -14,6 +15,7 @@ on:
       - CMakePresets.json
       - data/THIRD_PARTY_NOTICES.txt
       - tools/check_release_package.ps1
+      - tools/update_signing.py
       - vcpkg.json
 
 permissions:
@@ -96,6 +98,11 @@ jobs:
           Copy-Item vcpkg.json $source
           Compress-Archive $source "$assets/capture-viewer-$env:VERSION-ffmpeg-source.zip"
 
+          # The app's files one by one with a list of their hashes, for updates from inside the app.
+          Expand-Archive "$assets/capture-viewer-$env:VERSION-windows-x64.zip" package
+          python tools/update_signing.py manifest $assets "package/capture-viewer-$env:VERSION-windows-x64/current" $env:VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'The update file list could not be made' }
+
           $sums = Get-ChildItem $assets -File | ForEach-Object {
             "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
           }
@@ -144,4 +151,6 @@ jobs:
             echo "::error::A release for $TAG already exists. Delete it if it is a leftover draft, then re-run."
             exit 1
           fi
-          gh release create "$TAG" release-files/* --draft --verify-tag --generate-notes --title "Capture Viewer ${TAG#v}"
+          gh release create "$TAG" release-files/* --draft --verify-tag --generate-notes \
+            --title "Capture Viewer ${TAG#v} (not signed yet, do not publish)" \
+            --notes "Download **capture-viewer-${TAG#v}-windows-x64.zip**. The single files are for updates from inside the app."

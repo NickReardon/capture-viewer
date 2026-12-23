@@ -1,0 +1,145 @@
+name: Sign release
+
+# Signs the update file list of a draft release, so the app installs it (issue #82).
+#
+# This is a second workflow because a tag push runs the workflow file of the tagged commit, and a changed file
+# there must not reach the signing key. "workflow_run" always runs this file from main, and the release-signing
+# environment admits only main. The build's files are data here: nothing from the tag or the package is run.
+#
+# 1. "check" has no key. It verifies where the files came from and shows what would be signed.
+# 2. "sign" waits for the owner's approval of the release-signing environment. Only the owner approves.
+# 3. "attach" adds the signature to the draft.
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+run-name: Sign ${{ github.event.workflow_run.head_branch }}
+
+permissions: {}
+
+jobs:
+  check:
+    # The other runs of the release workflow are for pull requests, which are never signed.
+    if: >-
+      github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      attestations: read
+      contents: read
+    outputs:
+      manifest-sha256: ${{ steps.check.outputs.manifest-sha256 }}
+    env:
+      TAG: ${{ github.event.workflow_run.head_branch }}
+      COMMIT: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check that a version tag on main started the build
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::The build was not started by a version tag"
+            exit 1
+          fi
+          if [ "$(git rev-parse --verify "refs/tags/$TAG^{commit}")" != "$COMMIT" ]; then
+            echo "::error::The tag does not point at the commit that was built"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$COMMIT" origin/main; then
+            echo "::error::The tagged commit is not on main"
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: release-files
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      # The file list holds the hash of every file an update downloads, so its attestation covers them all.
+      - name: Verify the build attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh attestation verify release-files/update_manifest.json --repo "$GITHUB_REPOSITORY"
+          --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
+          --source-ref "refs/tags/$TAG" --source-digest "$COMMIT" --deny-self-hosted-runners
+
+      - name: Check the files and show what would be signed
+        id: check
+        run: |
+          python3 -I tools/update_signing.py check release-files "${TAG#v}" > files.md
+          {
+            echo "## Capture Viewer ${TAG#v}"
+            echo
+            echo "Approving **release-signing** signs this version, and installed apps will then accept it as an update."
+            echo
+            echo "Commit: [\`$COMMIT\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$COMMIT)"
+            echo
+            cat files.md
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "manifest-sha256=$(sha256sum release-files/update_manifest.json | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: update-manifest
+          path: release-files/update_manifest.json
+          if-no-files-found: error
+
+  sign:
+    needs: check
+    runs-on: ubuntu-latest
+    environment: release-signing
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: update-manifest
+          path: signing
+
+      - name: Check that this is the approved file list
+        env:
+          MANIFEST_SHA256: ${{ needs.check.outputs.manifest-sha256 }}
+        run: echo "$MANIFEST_SHA256  signing/update_manifest.json" | sha256sum -c -
+
+      - name: Sign
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: python3 -I tools/update_signing.py sign signing/update_manifest.json signing/update_manifest.sig
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: update-signature
+          path: signing/update_manifest.sig
+          if-no-files-found: error
+
+  attach:
+    needs: sign
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: update-signature
+
+      - name: Attach the signature to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          gh release upload "$TAG" update_manifest.sig --clobber
+          gh release edit "$TAG" --title "Capture Viewer ${TAG#v}"
