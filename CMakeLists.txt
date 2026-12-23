@@ -114,42 +114,91 @@ endif()
 
 # Files built into the executable: the quirks file (ADR 0008) and the license texts, because a release is only the exe.
 
+# In the order the Licenses window shows them.
 set(license_files
+    "Capture Viewer|${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
+    "Third-party notices|${CMAKE_CURRENT_SOURCE_DIR}/data/THIRD_PARTY_NOTICES.txt"
     "FFmpeg|${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share/ffmpeg/copyright"
     "SDL 3|${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share/sdl3/copyright"
     "cJSON|${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share/cjson/copyright"
-    "cimgui|${cimgui_SOURCE_DIR}/LICENSE"
     "Dear ImGui|${cimgui_SOURCE_DIR}/imgui/LICENSE.txt"
+    "cimgui|${cimgui_SOURCE_DIR}/LICENSE"
     "FSR 1|${CMAKE_CURRENT_SOURCE_DIR}/shaders/third_party/ffx/LICENSE.txt"
-    "Capture Viewer|${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
 )
-set(licenses_path ${CMAKE_CURRENT_BINARY_DIR}/licenses.txt)
-file(READ data/THIRD_PARTY_NOTICES.txt licenses)
-file(WRITE ${licenses_path} "${licenses}")
+
+# vcpkg's copyright file for SDL 3 holds whole headers whose license is a comment inside them, each after a
+# "<file name>:" line. Reduces one of them to that comment, which starts with comment_start. next_heading is the
+# line after the header, empty for the last one. Text that does not look like this stays as it is, so no license
+# gets lost, and test_core.c fails on the code left in it.
+function(keep_only_license_comment text_variable header comment_start next_heading)
+    set(text "${${text_variable}}")
+    string(FIND "${text}" "\n${header}:\n\n" header_start)
+    if(header_start EQUAL -1)
+        return()
+    endif()
+    string(LENGTH "\n${header}:\n\n" heading_length)
+    math(EXPR header_start "${header_start} + ${heading_length}")
+    string(SUBSTRING "${text}" 0 ${header_start} before)
+    string(SUBSTRING "${text}" ${header_start} -1 header_text)
+    set(after "")
+    if(NOT next_heading STREQUAL "")
+        string(FIND "${header_text}" "\n${next_heading}:\n\n" header_end)
+        if(header_end EQUAL -1)
+            return()
+        endif()
+        string(SUBSTRING "${header_text}" ${header_end} -1 after)
+        string(SUBSTRING "${header_text}" 0 ${header_end} header_text)
+    endif()
+    string(FIND "${header_text}" "${comment_start}" comment_begin)
+    if(comment_begin EQUAL -1)
+        return()
+    endif()
+    string(SUBSTRING "${header_text}" ${comment_begin} -1 comment)
+    string(FIND "${comment}" "*/" comment_length)
+    if(comment_length EQUAL -1)
+        return()
+    endif()
+    math(EXPR comment_length "${comment_length} + 2")
+    string(SUBSTRING "${comment}" 0 ${comment_length} comment)
+    set(${text_variable} "${before}${comment}\n\n${after}" PARENT_SCOPE)
+endfunction()
+
+# storage is "static " or empty.
+function(append_embedded_file out_source storage variable path)
+    file(READ ${path} bytes HEX)
+    # Characters rather than a string literal, whose length MSVC limits. 32 on a line.
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "'\\\\x\\1'," bytes "${bytes}")
+    string(REPEAT "[^,]*," 32 one_line)
+    string(REGEX REPLACE "(${one_line})" "\\1\n" bytes "${bytes}")
+    set(${out_source} "${${out_source}}\n${storage}const char ${variable}[] = {\n${bytes}'\\0'};\n" PARENT_SCOPE)
+endfunction()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS data/quirks.json data/THIRD_PARTY_NOTICES.txt LICENSE)
+set(embedded_source "// Written by CMakeLists.txt.\n#include \"embedded_files.h\"\n")
+append_embedded_file(embedded_source "" embedded_quirks ${CMAKE_CURRENT_SOURCE_DIR}/data/quirks.json)
+set(license_entries "")
+set(license_index 0)
 foreach(entry IN LISTS license_files)
     string(REPLACE "|" ";" entry "${entry}")
     list(GET entry 0 license_name)
     list(GET entry 1 license_path)
     if(EXISTS ${license_path})
         file(READ ${license_path} license_text)
-        file(APPEND ${licenses_path} "\n==== ${license_name} ====\n\n${license_text}\n")
+        keep_only_license_comment(license_text stb_image.h
+            "/*\n------------------------------------------------------------------------------\nThis software is available under 2 licenses"
+            LICENSE)
+        keep_only_license_comment(license_text SDL_opengles2_gl2.h "/*\n** Copyright" SDL_opengles2_gl2platform.h)
+        keep_only_license_comment(license_text SDL_opengles2_gl2platform.h "/*\n** Copyright" "")
+        set(shown_path ${CMAKE_CURRENT_BINARY_DIR}/licenses/${license_index}.txt)
+        file(WRITE ${shown_path} "${license_text}")
+        append_embedded_file(embedded_source "static " license_${license_index} ${shown_path})
+        string(APPEND license_entries "    {\"${license_name}\", license_${license_index}},\n")
+        math(EXPR license_index "${license_index} + 1")
     elseif(CAPTURE_VIEWER_OFFICIAL_RELEASE)
         message(FATAL_ERROR "The license of ${license_name} is missing: ${license_path}")
     endif()
 endforeach()
-
-function(append_embedded_file out_source variable path)
-    file(READ ${path} bytes HEX)
-    # Characters rather than a string literal, whose length MSVC limits. 32 on a line.
-    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "'\\\\x\\1'," bytes "${bytes}")
-    string(REPEAT "[^,]*," 32 one_line)
-    string(REGEX REPLACE "(${one_line})" "\\1\n" bytes "${bytes}")
-    set(${out_source} "${${out_source}}\nconst char ${variable}[] = {\n${bytes}'\\0'};\n" PARENT_SCOPE)
-endfunction()
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS data/quirks.json data/THIRD_PARTY_NOTICES.txt LICENSE)
-set(embedded_source "// Written by CMakeLists.txt.\n#include \"embedded_files.h\"\n")
-append_embedded_file(embedded_source embedded_quirks ${CMAKE_CURRENT_SOURCE_DIR}/data/quirks.json)
-append_embedded_file(embedded_source embedded_licenses ${licenses_path})
+string(APPEND embedded_source "\nconst EmbeddedLicense embedded_licenses[] = {\n${license_entries}};\n"
+    "const int embedded_license_count = ${license_index};\n")
 file(CONFIGURE OUTPUT embedded_files.c CONTENT "${embedded_source}" @ONLY)
 
 # Core: everything except the entry point and UI, so tests link the same code the app runs.
