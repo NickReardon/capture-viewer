@@ -63,8 +63,9 @@
         "CMAKE_MSVC_DEBUG_INFORMATION_FORMAT": "ProgramDatabase",
         "CMAKE_EXE_LINKER_FLAGS_RELEASE": "/DEBUG /OPT:REF /OPT:ICF /INCREMENTAL:NO",
         "CAPTURE_VIEWER_OFFICIAL_RELEASE": "ON",
-        "VCPKG_TARGET_TRIPLET": "x64-windows-release",
-        "VCPKG_HOST_TRIPLET": "x64-windows-release"
+        "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreaded",
+        "VCPKG_TARGET_TRIPLET": "x64-windows-static-release",
+        "VCPKG_HOST_TRIPLET": "x64-windows-static-release"
       }
     },
     {

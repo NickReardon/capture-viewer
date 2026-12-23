@@ -38,7 +38,7 @@ try {
     if ($rootNames -ne 'capture_viewer.exe, current, symbols') {
         throw "Expected capture_viewer.exe, current and symbols at the root, found: $rootNames"
     }
-    foreach ($name in 'capture_viewer.exe', 'SDL3.dll', 'vcruntime140.dll', 'quirks.json', 'LICENSE',
+    foreach ($name in 'capture_viewer.exe', 'quirks.json', 'LICENSE',
         'THIRD_PARTY_NOTICES.txt', 'license_cimgui.txt', 'license_cjson.txt', 'license_ffmpeg.txt',
         'license_fsr1.txt', 'license_imgui.txt', 'license_sdl3.txt') {
         if (-not (Test-Path (Join-Path $appFolder $name))) {
@@ -66,6 +66,11 @@ try {
     if ($symbolNames -ne 'capture_viewer.pdb') {
         throw "Expected only capture_viewer.pdb in symbols, found: $symbolNames"
     }
+
+    if (Get-ChildItem $folder -Recurse -Filter *.dll) {
+        throw 'The package contains a DLL, but the app is built as one executable'
+    }
+    Get-ChildItem $folder -File -Recurse | Format-Table Name, Length | Out-String | Write-Host
 
     $executable = Join-Path $folder 'capture_viewer.exe'
     foreach ($path in $executable, (Join-Path $appFolder 'capture_viewer.exe')) {

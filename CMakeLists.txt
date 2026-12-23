@@ -354,24 +354,11 @@ endif()
 # Portable Windows zip: cpack --preset windows-package (issue #81)
 
 if(WIN32)
-    # Dependency paths are compared with forward slashes (CMake 3.31 and later).
-    if(POLICY CMP0207)
-        cmake_policy(SET CMP0207 NEW)
-    endif()
     # The launcher is at the root, the app and everything it needs are in "current" (issue #89). That folder
     # is flat, because an update unpacks it without folders (install_unpack in install.c).
     install(TARGETS capture_viewer_launcher RUNTIME DESTINATION .)
-    # Every DLL the app loads at startup, found by reading the import tables. An unresolved one fails the install.
-    install(TARGETS capture_viewer
-        RUNTIME_DEPENDENCIES
-            DIRECTORIES $<TARGET_FILE_DIR:capture_viewer>
-            PRE_EXCLUDE_REGEXES "^api-ms-" "^ext-ms-"
-            POST_EXCLUDE_REGEXES "[/\\\\][Ss][Yy][Ss][Tt][Ee][Mm]32[/\\\\]"
-        RUNTIME DESTINATION current
-    )
-    # The Visual C++ runtime goes beside the executable, so the zip runs without the redistributable installed.
-    set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION current)
-    include(InstallRequiredSystemLibraries)
+    # One file: SDL, FFmpeg, cJSON and the C runtime are linked in statically.
+    install(TARGETS capture_viewer RUNTIME DESTINATION current)
 
     # Reads this build's crash dumps. Outside "current", so an update leaves it out.
     install(FILES $<TARGET_PDB_FILE:capture_viewer> DESTINATION symbols OPTIONAL)
