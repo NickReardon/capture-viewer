@@ -1,6 +1,6 @@
 name: Sign release
 
-# Puts a signature into a draft release's Windows zip, so the app installs it (issue #82).
+# Adds a signature to a draft release's Windows executable, so the app installs it (issue #82).
 #
 # This is a second workflow because a tag push runs the workflow file of the tagged commit, and a changed file
 # there must not reach the signing key. "workflow_run" always runs this file from main, and the release-signing
@@ -8,7 +8,7 @@ name: Sign release
 #
 # 1. "check" has no key. It verifies where the files came from and shows what would be signed.
 # 2. "sign" waits for the owner's approval of the release-signing environment. Only the owner approves.
-# 3. "attach" replaces the draft's zip with the signed one, which has the signature as its comment.
+# 3. "attach" replaces the draft's executable with the signed one.
 
 on:
   workflow_run:
@@ -67,14 +67,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-
-          gh attestation verify "release-files/capture-viewer-${TAG#v}-windows-x64.zip" --repo "$GITHUB_REPOSITORY"
+          gh attestation verify release-files/capture_viewer.exe --repo "$GITHUB_REPOSITORY"
           --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
           --source-ref "refs/tags/$TAG" --source-digest "$COMMIT" --deny-self-hosted-runners
 
-      - name: Check the zip and show what would be signed
+      - name: Show what would be signed
         id: check
         run: |
-          line=$(python3 -I tools/update_signing.py describe release-files "${TAG#v}")
+          line=$(python3 -I tools/update_signing.py describe release-files/capture_viewer.exe "${TAG#v}")
           {
             echo "## Capture Viewer ${TAG#v}"
             echo
@@ -82,7 +82,7 @@ jobs:
             echo
             echo "Commit: [\`$COMMIT\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$COMMIT)"
             echo
-            echo "What gets signed is the SHA-256 and name of the zip, as the draft has it now:"
+            echo "What gets signed is the SHA-256, name and version of the executable, as the draft has it now:"
             echo
             echo '```'
             echo "$line"
@@ -92,8 +92,8 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: unsigned-package
-          path: release-files
+          name: unsigned-executable
+          path: release-files/capture_viewer.exe
           if-no-files-found: error
 
   sign:
@@ -107,7 +107,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The line the approval showed. This job never gets the zip.
+      # The line the approval showed. This job never gets the executable.
       - name: Sign
         env:
           CHECKSUM_LINE: ${{ needs.check.outputs.checksum-line }}
@@ -138,25 +138,24 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: unsigned-package
-          path: release-files
+          name: unsigned-executable
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: update-signature
 
-      - name: Check the signature and put it into the zip
-        run: python3 -I tools/update_signing.py attach release-files "${TAG#v}" update.sig
+      - name: Check the signature and add it to the executable
+        run: python3 -I tools/update_signing.py attach capture_viewer.exe "${TAG#v}" update.sig
 
-      # The signature changed the zip, so the build's attestation no longer fits it.
+      # The signature changed the executable, so the build's attestation no longer fits it.
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: release-files/*
+          subject-path: capture_viewer.exe
 
-      - name: Replace the zip in the draft release
+      - name: Replace the executable in the draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release upload "$TAG" "release-files/capture-viewer-${TAG#v}-windows-x64.zip" --clobber
+          gh release upload "$TAG" capture_viewer.exe --clobber
           gh release edit "$TAG" --title "Capture Viewer ${TAG#v}"

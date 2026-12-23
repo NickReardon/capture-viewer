@@ -112,6 +112,46 @@ if(sanitizer_flags)
     target_link_options(capture_viewer_options INTERFACE ${sanitizer_flags})
 endif()
 
+# Files built into the executable: the quirks file (ADR 0008) and the license texts, because a release is only the exe.
+
+set(license_files
+    "FFmpeg|${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share/ffmpeg/copyright"
+    "SDL 3|${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share/sdl3/copyright"
+    "cJSON|${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share/cjson/copyright"
+    "cimgui|${cimgui_SOURCE_DIR}/LICENSE"
+    "Dear ImGui|${cimgui_SOURCE_DIR}/imgui/LICENSE.txt"
+    "FSR 1|${CMAKE_CURRENT_SOURCE_DIR}/shaders/third_party/ffx/LICENSE.txt"
+    "Capture Viewer|${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
+)
+set(licenses_path ${CMAKE_CURRENT_BINARY_DIR}/licenses.txt)
+file(READ data/THIRD_PARTY_NOTICES.txt licenses)
+file(WRITE ${licenses_path} "${licenses}")
+foreach(entry IN LISTS license_files)
+    string(REPLACE "|" ";" entry "${entry}")
+    list(GET entry 0 license_name)
+    list(GET entry 1 license_path)
+    if(EXISTS ${license_path})
+        file(READ ${license_path} license_text)
+        file(APPEND ${licenses_path} "\n==== ${license_name} ====\n\n${license_text}\n")
+    elseif(CAPTURE_VIEWER_OFFICIAL_RELEASE)
+        message(FATAL_ERROR "The license of ${license_name} is missing: ${license_path}")
+    endif()
+endforeach()
+
+function(append_embedded_file out_source variable path)
+    file(READ ${path} bytes HEX)
+    # Characters rather than a string literal, whose length MSVC limits. 32 on a line.
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "'\\\\x\\1'," bytes "${bytes}")
+    string(REPEAT "[^,]*," 32 one_line)
+    string(REGEX REPLACE "(${one_line})" "\\1\n" bytes "${bytes}")
+    set(${out_source} "${${out_source}}\nconst char ${variable}[] = {\n${bytes}'\\0'};\n" PARENT_SCOPE)
+endfunction()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS data/quirks.json data/THIRD_PARTY_NOTICES.txt LICENSE)
+set(embedded_source "// Written by CMakeLists.txt.\n#include \"embedded_files.h\"\n")
+append_embedded_file(embedded_source embedded_quirks ${CMAKE_CURRENT_SOURCE_DIR}/data/quirks.json)
+append_embedded_file(embedded_source embedded_licenses ${licenses_path})
+file(CONFIGURE OUTPUT embedded_files.c CONTENT "${embedded_source}" @ONLY)
+
 # Core: everything except the entry point and UI, so tests link the same code the app runs.
 
 add_library(capture_viewer_core STATIC
@@ -119,6 +159,8 @@ add_library(capture_viewer_core STATIC
     src/audio.h
     src/capture.c
     src/capture.h
+    ${CMAKE_CURRENT_BINARY_DIR}/embedded_files.c
+    src/embedded_files.h
     src/log.c
     src/log.h
     src/present_shaders.h
@@ -164,27 +206,12 @@ if(WIN32)
     # MiniDumpWriteDump for the crash dump in diagnostics.c, and hashes and signatures in install.c. Part of Windows,
     # not third-party dependencies.
     target_link_libraries(capture_viewer PRIVATE dbghelp bcrypt)
-    target_sources(capture_viewer PRIVATE src/app_resources.rc src/install.c src/install.h src/install_layout.c
-        src/install_layout.h src/update_keys.h)
+    if(CAPTURE_VIEWER_OFFICIAL_RELEASE)
+        target_compile_definitions(capture_viewer PRIVATE CAPTURE_VIEWER_CAN_UPDATE=1)
+    endif()
+    target_sources(capture_viewer PRIVATE src/app_resources.rc src/install.c src/install.h src/update_keys.h)
 
-    # The launcher at the root of an install (issue #89). It carries the app's name and icon, so it is built in a
-    # folder of its own. Its C runtime is static, so it runs even when the app's DLLs are damaged.
-    add_executable(capture_viewer_launcher WIN32 src/launcher.c src/install_layout.c src/install_layout.h src/app_resources.rc)
-    target_link_libraries(capture_viewer_launcher PRIVATE capture_viewer_options)
-    target_compile_definitions(capture_viewer_launcher PRIVATE CAPTURE_VIEWER_VERSION="${PROJECT_VERSION}"
-        CAPTURE_VIEWER_VERSION_NUMBERS=${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},0)
-    set_target_properties(capture_viewer_launcher PROPERTIES
-        OUTPUT_NAME capture_viewer
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/launcher
-        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
-# The quirks file (ADR 0008) is read from the executable's folder. A target built after the app rather
-# than a post-build step, so an edit to the file alone is copied on the next build.
-add_custom_target(capture_viewer_quirks ALL
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/quirks.json $<TARGET_FILE_DIR:capture_viewer>
-    VERBATIM
-)
-add_dependencies(capture_viewer_quirks capture_viewer)
 # A windowed app in every configuration: the log shows in the app's log panel and log file. Started from a
 # terminal, log_init attaches to that terminal's console instead.
 set_target_properties(capture_viewer PROPERTIES WIN32_EXECUTABLE TRUE)
@@ -206,20 +233,14 @@ if(BUILD_TESTING)
     add_test(NAME capture_viewer_tests COMMAND capture_viewer_tests)
 
     if(WIN32)
-        # The real launcher on installs broken on purpose, with a stand-in for the app.
-        add_executable(launcher_test_app WIN32 tests/launcher_test_app.c)
-        add_executable(launcher_tests tests/test_launcher.c)
-        foreach(target IN ITEMS launcher_test_app launcher_tests)
-            target_link_libraries(${target} PRIVATE capture_viewer_options)
-            target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
+        # Updates of a stand-in app from a made-up release signed with keys made for the run, interrupted at every step,
+        # and versions that fail to start. No network.
+        add_executable(install_test_app tests/install_test_app.c src/install.c)
+        add_executable(install_tests tests/test_install.c src/install.c)
+        foreach(target IN ITEMS install_test_app install_tests)
+            target_link_libraries(${target} PRIVATE capture_viewer_core capture_viewer_options bcrypt)
         endforeach()
-        add_test(NAME capture_viewer_launcher_tests
-            COMMAND launcher_tests $<TARGET_FILE:capture_viewer_launcher> $<TARGET_FILE:launcher_test_app>)
-        # Updates from a made-up release signed with keys made for the run, interrupted at every step. No network.
-        add_executable(install_tests tests/test_install.c src/install.c src/install_layout.c)
-        target_link_libraries(install_tests PRIVATE capture_viewer_core capture_viewer_options bcrypt)
-        add_test(NAME capture_viewer_install_tests
-            COMMAND install_tests $<TARGET_FILE:capture_viewer_launcher> $<TARGET_FILE:launcher_test_app>)
+        add_test(NAME capture_viewer_install_tests COMMAND install_tests $<TARGET_FILE:install_test_app>)
     endif()
 
     # The whole app on a replay file: capture thread, upload, render, present and replay audio through
@@ -349,43 +370,4 @@ if(BUILD_TESTING)
             SKIP_REGULAR_EXPRESSION "No GPU device on this machine"
         )
     endif()
-endif()
-
-# Portable Windows zip: cpack --preset windows-package (issue #81)
-
-if(WIN32)
-    # Dependency paths are compared with forward slashes (CMake 3.31 and later).
-    if(POLICY CMP0207)
-        cmake_policy(SET CMP0207 NEW)
-    endif()
-    # The launcher is at the root, the app and everything it needs are in "current" (issue #89). That folder
-    # is flat, because an update unpacks it without folders (install_unpack in install.c).
-    install(TARGETS capture_viewer_launcher RUNTIME DESTINATION .)
-    # Every DLL the app loads at startup, found by reading the import tables. An unresolved one fails the install.
-    install(TARGETS capture_viewer
-        RUNTIME_DEPENDENCIES
-            DIRECTORIES $<TARGET_FILE_DIR:capture_viewer>
-            PRE_EXCLUDE_REGEXES "^api-ms-" "^ext-ms-"
-            POST_EXCLUDE_REGEXES "[/\\\\][Ss][Yy][Ss][Tt][Ee][Mm]32[/\\\\]"
-        RUNTIME DESTINATION current
-    )
-    # The Visual C++ runtime goes beside the executable, so the zip runs without the redistributable installed.
-    set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION current)
-    include(InstallRequiredSystemLibraries)
-
-    # Reads this build's crash dumps. Outside "current", so an update leaves it out.
-    install(FILES $<TARGET_PDB_FILE:capture_viewer> DESTINATION symbols OPTIONAL)
-    install(FILES data/quirks.json LICENSE data/THIRD_PARTY_NOTICES.txt DESTINATION current)
-    install(FILES ${cimgui_SOURCE_DIR}/LICENSE DESTINATION current RENAME license_cimgui.txt)
-    install(FILES ${cimgui_SOURCE_DIR}/imgui/LICENSE.txt DESTINATION current RENAME license_imgui.txt)
-    install(FILES shaders/third_party/ffx/LICENSE.txt DESTINATION current RENAME license_fsr1.txt)
-    foreach(port IN ITEMS cjson ffmpeg sdl3)
-        install(FILES ${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share/${port}/copyright
-            DESTINATION current RENAME license_${port}.txt)
-    endforeach()
-
-    set(CPACK_GENERATOR ZIP)
-    # Also the name of the zip's one top-level folder.
-    set(CPACK_PACKAGE_FILE_NAME capture-viewer-${PROJECT_VERSION}-windows-x64)
-    include(CPack)
 endif()

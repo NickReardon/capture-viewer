@@ -250,7 +250,7 @@ void settings_store_apply_changes(SettingsStore* store, Settings* settings, cons
 
 // Device quirks (ADR 0007, ADR 0008)
 //
-// A read-only JSON file shipped beside the executable, for devices that misreport their output. Its
+// data/quirks.json is built in, for devices that misreport their output. A quirks.json beside the executable replaces it. Its
 // values sit between the user's override and what the device reports. Each entry matches a video
 // device name and optionally one capture format, and sets any of its values. Range and matrix are
 // resolved separately: the first matching entry that sets a value wins.

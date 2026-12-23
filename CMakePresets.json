@@ -56,15 +56,16 @@
     },
     {
       "name": "windows-package",
-      "displayName": "Windows official release package (MSVC, optimized with a PDB, release settings folder)",
+      "displayName": "Windows official release (MSVC, one executable, optimized with a PDB, release settings folder)",
       "inherits": "windows-base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_MSVC_DEBUG_INFORMATION_FORMAT": "ProgramDatabase",
         "CMAKE_EXE_LINKER_FLAGS_RELEASE": "/DEBUG /OPT:REF /OPT:ICF /INCREMENTAL:NO",
         "CAPTURE_VIEWER_OFFICIAL_RELEASE": "ON",
-        "VCPKG_TARGET_TRIPLET": "x64-windows-release",
-        "VCPKG_HOST_TRIPLET": "x64-windows-release"
+        "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreaded",
+        "VCPKG_TARGET_TRIPLET": "x64-windows-static-release",
+        "VCPKG_HOST_TRIPLET": "x64-windows-static-release"
       }
     },
     {
@@ -150,8 +151,5 @@
         "PATH": "${sourceDir}/build/ci-windows/vcpkg_installed/x64-windows-release/bin;$penv{PATH}"
       }
     }
-  ],
-  "packagePresets": [
-    { "name": "windows-package", "configurePreset": "windows-package" }
   ]
 }

@@ -1,35 +1,36 @@
 Capture Viewer third-party notices
 
-Capture Viewer itself is under the MIT license, see LICENSE. This package also contains the software below. The full license texts are in the license_*.txt files beside this one.
+Capture Viewer itself is under the MIT license, see the end of this text. It also contains the software below, whose full license texts follow.
 
-FFmpeg (avcodec and avutil DLLs, and swresample when present)
-    License: GNU Lesser General Public License 2.1 or later, see license_ffmpeg.txt
-    This software uses libraries from the FFmpeg project under the LGPLv2.1. Capture Viewer links to them
-    dynamically and does not own FFmpeg. You may replace the DLLs with your own compatible build, and
-    reverse engineer Capture Viewer as far as needed to debug such a change.
-    Source code: the exact source, patches and build script of these DLLs are at
+FFmpeg (libavcodec and libavutil, and libswresample when present)
+    License: GNU Lesser General Public License 2.1 or later, see below
+    This software uses libraries from the FFmpeg project under the LGPLv2.1. They are built into the Windows
+    executable, and Capture Viewer does not own FFmpeg. You may change FFmpeg and build Capture Viewer with
+    your version: its full source and build instructions are at https://github.com/NickReardon/capture-viewer,
+    under the tag of each release. You may reverse engineer it as far as needed to debug such a change.
+    Source code: the exact source, patches and build script of the FFmpeg in this build are at
     https://github.com/NickReardon/capture-viewer/releases/tag/ffmpeg-9.1-2
     Project: https://ffmpeg.org
 
-SDL 3 (SDL3.dll)
-    License: zlib, with parts under MIT, BSD and Apache 2.0, see license_sdl3.txt
+SDL 3
+    License: zlib, with parts under MIT, BSD and Apache 2.0, see below
     Project: https://www.libsdl.org
 
 cJSON
-    License: MIT, see license_cjson.txt
+    License: MIT, see below
     Project: https://github.com/DaveGamble/cJSON
 
 Dear ImGui and cimgui
-    License: MIT, see license_imgui.txt and license_cimgui.txt
+    License: MIT, see below
     Projects: https://github.com/ocornut/imgui and https://github.com/cimgui/cimgui
     Dear ImGui includes stb_truetype, stb_rect_pack and stb_textedit by Sean Barrett (public domain), and
     the fonts ProggyClean (Copyright (c) 2004, 2005 Tristan Grimmer) and ProggyForever (Copyright (c) 2026
     Disco Hello, Copyright (c) 2019, 2023 Tristan Grimmer), both under the
-    MIT license with the same terms as license_imgui.txt.
+    MIT license with the same terms as Dear ImGui's.
 
 AMD FidelityFX Super Resolution 1 (compiled into the app's shaders)
-    License: MIT, see license_fsr1.txt
+    License: MIT, see below
     Project: https://github.com/GPUOpen-Effects/FidelityFX-FSR
 
-Microsoft Visual C++ runtime (vcruntime140, msvcp140 and related DLLs)
-    Redistributed unmodified under the Microsoft Visual Studio license terms.
+Microsoft Visual C++ runtime
+    Built in under the Microsoft Visual Studio license terms.
