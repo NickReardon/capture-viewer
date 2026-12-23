@@ -152,7 +152,6 @@ typedef struct App
     bool imgui_ready;
     bool running;
     bool is_newest_release_bad; // It was rolled back, so it is not offered.
-    bool checked_for_updates_by_hand; // With the "Check now" button, since the launch.
     // Corner notice for screenshot results (issue #14).
     char screenshot_notice[COMMAND_LINE_PATH_CAPACITY + 64];
     Uint64 screenshot_notice_until_ns; // 0 = not shown.
@@ -177,6 +176,7 @@ typedef struct App
     bool screenshot_done;
     bool window_screenshot_requested;
     bool window_screenshot_done;
+    bool checked_for_updates_by_hand; // With the "Check now" button, since the launch.
     bool started_ok; // The main loop ran for INSTALL_TRIAL_NS. Windows only.
     bool restart_requested; // Start the installed update once everything is shut down.
     Uint64 started_ns;
