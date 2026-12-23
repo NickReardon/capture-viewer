@@ -1916,6 +1916,14 @@ static void test_device_quirks(void)
 }
 
 // The log panel's history (issue #79): once full, the newest lines replace the oldest, and long lines are cut.
+// The file must be where the app says it is. Uses the folder of development builds.
+static void test_log_file(void)
+{
+    log_open_file();
+    SDL_PathInfo info;
+    EXPECT_TRUE(log_file_path()[0] != '\0' && SDL_GetPathInfo(log_file_path(), &info) && info.type == SDL_PATHTYPE_FILE && info.size > 0);
+}
+
 static void test_log_history(void)
 {
     log_init();
@@ -2090,6 +2098,7 @@ int main(int argc, char* argv[])
     (void)argc;
     (void)argv;
     test_log_history();
+    test_log_file();
 #ifdef CAPTURE_VIEWER_REQUIRE_LGPL_FFMPEG
     test_ffmpeg_license();
 #endif
