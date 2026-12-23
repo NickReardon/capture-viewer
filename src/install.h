@@ -1,36 +1,46 @@
-// The app's side of a Windows install, whose folders install_layout.h describes: installing an update (issue #82) and
-// reporting that a new version started. Windows only.
+// In-app updates of the Windows release, which is one exe (issue #82). Windows only.
+//
+// Files beside capture_viewer.exe, named after it:
+//   capture_viewer.previous.exe  the version before the last update
+//   capture_viewer.update        one line about the last update, see install_read_state. Gone once it started OK
+//   capture_viewer.new           a download on its way in
+//   capture_viewer.failed.exe    a version that was taken out again, deleted at the next start
+//
+// A new version is on trial until its main loop has run for INSTALL_TRIAL_NS. When it crashes or fails before that
+// twice in a row, its next start puts the previous version back.
+// Ceiling: a version that crashes before main cannot do that. Then people start capture_viewer.previous.exe. Upgrade: a
+// launcher that watches the app.
 #pragma once
 
 #include "update.h"
 
-#include <SDL3/SDL_video.h>
-
-// A new version is on trial until its main loop has run this long.
 #define INSTALL_TRIAL_NS (5 * SDL_NS_PER_SECOND)
 #define INSTALL_ERROR_CAPACITY 256
+#define INSTALL_ASSET_NAME "capture_viewer.exe"
 #define INSTALL_PUBLIC_KEY_SIZE 64 // ECDSA P-256, x then y.
 #define INSTALL_SIGNATURE_SIZE 64  // r then s.
 #define INSTALL_SHA256_SIZE 32
-// Ceiling: the download gets a buffer of this size, whatever the zip's size. Upgrade: size it from Content-Length.
-#define INSTALL_PACKAGE_CAPACITY ((size_t)64 * 1024 * 1024)
+// Ceiling: the download gets a buffer of this size, whatever the exe's size. Upgrade: size it from Content-Length.
+#define INSTALL_DOWNLOAD_CAPACITY ((size_t)64 * 1024 * 1024)
 
 typedef struct InstallPublicKey
 {
     Uint8 point[INSTALL_PUBLIC_KEY_SIZE];
 } InstallPublicKey;
 
-// Finds the install this process runs from. Returns false outside one, such as in a build folder, and then the
-// other calls do nothing.
+// Finds the exe this process runs from. The other calls do nothing when it returns false.
 bool install_init(void);
-// Makes a taskbar pin of this window start the launcher rather than the exe in "current".
-void install_set_window_relaunch(SDL_Window* window);
-// Ends the trial, so the launcher no longer rolls this version back. Without a trial it deletes older versions.
-void install_record_started_ok(const ReleaseVersion* version);
-// True for a version the launcher rolled back, and for older ones.
+// Call before anything that can fail. Returns false when it put the previous version back and started it, and then this
+// process must end.
+bool install_begin_start(const ReleaseVersion* own_version);
+// Ends the trial.
+void install_record_started_ok(const ReleaseVersion* own_version);
+// Call when the app was closed normally, so closing it within the trial does not count as a failed start.
+void install_record_closed(void);
+// True for a version that was taken out again, and for older ones.
 bool install_is_bad_version(const ReleaseVersion* version);
 
-// True when this build can install updates: it runs from an install and has a public key.
+// True when this build can install updates: an official release, not started from the kept previous version.
 bool install_is_available(void);
 // Downloads a release and swaps it in on a worker thread, one at a time. Main thread only.
 bool install_start(const ReleaseVersion* own_version, const ReleaseVersion* wanted);
@@ -39,7 +49,7 @@ bool install_take_result(bool* out_succeeded, char* out_error, size_t error_size
 // Call before SDL_Quit. Does not wait for an install in flight.
 void install_abandon(void);
 // Starts the installed version. Call when this window's settings are saved and its device is free.
-bool install_start_launcher(void);
+bool install_restart(void);
 
 // Where an update comes from. Tests replace it.
 typedef struct InstallSource
@@ -56,11 +66,11 @@ typedef struct InstallSource
 
 // Blocking. What install_start runs on its thread.
 bool install_update(const InstallSource* source, const ReleaseVersion* own_version, const ReleaseVersion* wanted, char* error, size_t error_size);
-// Exposed for tests.
-//
-// A release's zip ends with its signature, as the zip's comment. The signature is for a checksum line of the zip as it
-// was built, without the comment: "<SHA-256 in hex>  capture-viewer-<version>-windows-x64.zip" and a line feed. The name
-// keeps an old signed zip from passing as a newer version. tools/update_signing.py signs.
-//
-// Takes the signature off again when it is valid, which changes the length. Otherwise returns false.
-bool install_verify_package(char* package, size_t* length, const ReleaseVersion* version, const InstallPublicKey* keys, int key_count);
+// A release's exe ends with its signature, which Windows ignores. It is for this line about the exe as it was built,
+// without the signature: "<SHA-256 in hex>  capture_viewer.exe <version>" and a line feed. The version keeps an old
+// signed exe from passing as a newer one. tools/update_signing.py signs. Exposed for tests.
+// Ceiling: Windows code signing (issue #15) also wants the end of the file. Upgrade: put these bytes inside the
+// certificate table then, or check that signature instead.
+bool install_verify_exe(const char* exe, size_t length, const ReleaseVersion* version, const InstallPublicKey* keys, int key_count);
+// Acts as if this process was started from another exe.
+void install_set_exe_for_tests(const char* path);

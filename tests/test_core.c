@@ -4,6 +4,7 @@
 
 #include "audio.h"
 #include "capture.h"
+#include "embedded_files.h"
 #include "log.h"
 #include "render.h"
 #include "settings.h"
@@ -1913,6 +1914,14 @@ static void test_device_quirks(void)
     EXPECT_TRUE(range == COLOR_RANGE_FULL);
     device_quirks_free(&quirks);
     EXPECT_TRUE(!device_quirks_load(&quirks, "does_not_exist_quirks.json"));
+    EXPECT_TRUE(device_quirks_parse(&quirks, embedded_quirks, SDL_strlen(embedded_quirks)) && quirks.count >= 1);
+    device_quirks_free(&quirks);
+    // What the licenses ask to ship with the software.
+    EXPECT_TRUE(SDL_strstr(embedded_licenses, "Permission is hereby granted") != NULL);
+    EXPECT_TRUE(SDL_strstr(embedded_licenses, "releases/tag/ffmpeg-") != NULL);
+#ifdef CAPTURE_VIEWER_REQUIRE_LGPL_FFMPEG
+    EXPECT_TRUE(SDL_strstr(embedded_licenses, "GNU LESSER GENERAL PUBLIC LICENSE") != NULL);
+#endif
 }
 
 // The log panel's history (issue #79): once full, the newest lines replace the oldest, and long lines are cut.

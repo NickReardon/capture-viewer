@@ -56,7 +56,7 @@
     },
     {
       "name": "windows-package",
-      "displayName": "Windows official release package (MSVC, optimized with a PDB, release settings folder)",
+      "displayName": "Windows official release (MSVC, one executable, optimized with a PDB, release settings folder)",
       "inherits": "windows-base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
@@ -151,8 +151,5 @@
         "PATH": "${sourceDir}/build/ci-windows/vcpkg_installed/x64-windows-release/bin;$penv{PATH}"
       }
     }
-  ],
-  "packagePresets": [
-    { "name": "windows-package", "configurePreset": "windows-package" }
   ]
 }

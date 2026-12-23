@@ -1,23 +1,26 @@
-// Installs updates into throwaway installs, with a release made up in memory and keys made for the run (issue #82).
-// Usage: install_tests <launcher.exe> <launcher_test_app.exe>
-// With a further "stop <step> <count>" and a root folder it installs there and ends itself at that step.
+// Updates a stand-in app from releases made up in memory, with keys made for the run (issue #82).
+// Usage: install_tests <install_test_app.exe>
+// With a further "stop <step>" it updates the app it is a copy of, and ends itself at that step.
 #include "install.h"
-#include "install_layout.h"
+
+#include "install_test_record.h"
 
 #include <SDL3/SDL.h>
+
+#include <windows.h>
 
 #include <bcrypt.h>
 
 #include <stdio.h>
 #include <stdlib.h>
 
-#define PACKAGE_NAME "capture-viewer-0.2.0-windows-x64.zip"
+#define PATH_CAPACITY 512
 #define STOPPED_EXIT_CODE 99
 #define RUN_TIMEOUT_MS 60000
 
-static const char* launcher_source;
-static const char* app_source;
-static char root[INSTALL_PATH_CAPACITY];
+static char* app_exe; // The stand-in app without a record.
+static size_t app_length;
+static char folder[PATH_CAPACITY]; // Of the install under test.
 static int failure_count = 0;
 
 #define EXPECT_TRUE(condition)                                                          \
@@ -30,60 +33,6 @@ static int failure_count = 0;
         }                                                                               \
     } while (0)
 
-// Helpers
-
-static DWORD run_program(char* command_line, const char* folder)
-{
-    STARTUPINFOA startup;
-    PROCESS_INFORMATION process;
-    DWORD exit_code = 0;
-    SDL_zero(startup);
-    SDL_zero(process);
-    startup.cb = sizeof(startup);
-    startup.dwFlags = STARTF_USESTDHANDLES; // With an error stream, a launcher that fails shows no message box.
-    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
-    startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-    EXPECT_TRUE(CreateProcessA(NULL, command_line, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, folder, &startup, &process));
-    EXPECT_TRUE(WaitForSingleObject(process.hProcess, RUN_TIMEOUT_MS) == WAIT_OBJECT_0);
-    (void)GetExitCodeProcess(process.hProcess, &exit_code);
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-    return exit_code;
-}
-
-static void delete_folder(const char* path)
-{
-    int count = 0;
-    char** names = SDL_GlobDirectory(path, NULL, 0, &count);
-    // Longest first, so a folder comes after what is in it.
-    for (int length = INSTALL_PATH_CAPACITY; length > 0; --length)
-    {
-        for (int name_index = 0; name_index < count; ++name_index)
-        {
-            if ((int)SDL_strlen(names[name_index]) == length)
-            {
-                char child[INSTALL_PATH_CAPACITY * 2];
-                (void)SDL_snprintf(child, sizeof(child), "%s\\%s", path, names[name_index]);
-                (void)SDL_RemovePath(child);
-            }
-        }
-    }
-    SDL_free(names);
-    (void)SDL_RemovePath(path);
-}
-
-// A new folder under the temporary folder. The space tests quoting.
-static void make_temporary_folder(const char* purpose, char* out_path, size_t capacity)
-{
-    static int folder_index = 0;
-    char temporary[MAX_PATH];
-    (void)GetTempPathA(sizeof(temporary), temporary);
-    (void)SDL_snprintf(out_path, capacity, "%scapture viewer %s %lu-%llu-%d", temporary, purpose, GetCurrentProcessId(), GetTickCount64(),
-                       folder_index++);
-    EXPECT_TRUE(CreateDirectoryA(out_path, NULL));
-}
-
 // The made-up release
 
 typedef struct TestKey
@@ -94,13 +43,12 @@ typedef struct TestKey
 
 typedef struct TestRelease
 {
-    char* package;
-    size_t package_length;
-    bool is_missing;                // The download fails, as with a lost connection.
+    char* exe;
+    size_t length;
+    bool is_missing;               // The download fails, as with a lost connection.
     size_t corrupted_from_the_end; // This byte arrives with one bit changed, 1 = the last. 0 = none.
     int fetch_count;
     const char* stop_step; // NULL = run to the end.
-    int stop_count;
 } TestRelease;
 
 static TestKey main_key;
@@ -131,87 +79,48 @@ static void hash_data(const void* data, size_t length, Uint8* out_hash)
 }
 
 // Appends the signature like tools/update_signing.py. The zip must be unsigned.
+// An app of this version, unsigned.
+static char* make_app(const char* version, const char* behavior, size_t* out_length)
+{
+    char record[TEST_RECORD_SIZE + 1];
+    char* exe = (char*)SDL_malloc(app_length + TEST_RECORD_SIZE + INSTALL_SIGNATURE_SIZE);
+    char text[TEST_RECORD_SIZE + 1];
+    (void)SDL_snprintf(text, sizeof(text), "TESTAPP %s %s", version, behavior);
+    (void)SDL_snprintf(record, sizeof(record), "%-64s", text);
+    SDL_memcpy(exe, app_exe, app_length);
+    SDL_memcpy(exe + app_length, record, TEST_RECORD_SIZE);
+    *out_length = app_length + TEST_RECORD_SIZE;
+    return exe;
+}
+
+// Adds the signature like tools/update_signing.py.
 static void sign_release(TestRelease* release, const char* version, const TestKey* key)
 {
     Uint8 hash[INSTALL_SHA256_SIZE];
     char line[256];
     ULONG length = 0;
-    hash_data(release->package, release->package_length, hash);
+    hash_data(release->exe, release->length, hash);
     for (int byte_index = 0; byte_index < INSTALL_SHA256_SIZE; ++byte_index)
     {
         (void)SDL_snprintf(line + (size_t)byte_index * 2, 3, "%02x", hash[byte_index]);
     }
-    SDL_strlcat(line, "  capture-viewer-", sizeof(line));
+    SDL_strlcat(line, "  capture_viewer.exe ", sizeof(line));
     SDL_strlcat(line, version, sizeof(line));
-    SDL_strlcat(line, "-windows-x64.zip\n", sizeof(line));
+    SDL_strlcat(line, "\n", sizeof(line));
     hash_data(line, SDL_strlen(line), hash);
-    release->package = (char*)SDL_realloc(release->package, release->package_length + INSTALL_SIGNATURE_SIZE);
-    char* end = release->package + release->package_length;
-    EXPECT_TRUE(end[-1] == 0 && end[-2] == 0); // No comment yet.
-    end[-2] = INSTALL_SIGNATURE_SIZE;
-    EXPECT_TRUE(BCryptSignHash(key->handle, NULL, hash, sizeof(hash), (PUCHAR)end, INSTALL_SIGNATURE_SIZE, &length, 0) >= 0);
-    release->package_length += length;
+    EXPECT_TRUE(BCryptSignHash(key->handle, NULL, hash, sizeof(hash), (PUCHAR)release->exe + release->length, INSTALL_SIGNATURE_SIZE, &length,
+                               0) >= 0);
+    release->length += length;
 }
 
-static void remove_signature(TestRelease* release)
+static void make_release(TestRelease* release, const char* version, const char* behavior, const TestKey* key)
 {
-    release->package_length -= INSTALL_SIGNATURE_SIZE;
-    release->package[release->package_length - 2] = 0;
-}
-
-// Version 0.2.0 in a zip like the real one, made by the same tar.exe. With escapes, one path in it leads out of
-// the folder it is unpacked into.
-static void make_release_with(TestRelease* release, const char* app_name, const char* behavior, bool escapes)
-{
-    char folder[INSTALL_PATH_CAPACITY];
-    char path[INSTALL_PATH_CAPACITY + 64];
-    const char* const texts[][2] = {{"id", "2"}, {"behavior", behavior}, {"same.dll", "same"}, {"quirks.json", "{\"new\": 1}"}};
     SDL_zerop(release);
-    make_temporary_folder("package", folder, sizeof(folder));
-    (void)SDL_snprintf(path, sizeof(path), "%s\\release\\current", folder);
-    EXPECT_TRUE(SDL_CreateDirectory(path));
-    (void)SDL_snprintf(path, sizeof(path), "%s\\release\\current\\%s", folder, app_name);
-    EXPECT_TRUE(CopyFileA(app_source, path, TRUE));
-    // The launcher is in the zip too, and an update leaves it out.
-    (void)SDL_snprintf(path, sizeof(path), "%s\\release\\capture_viewer.exe", folder);
-    EXPECT_TRUE(CopyFileA(launcher_source, path, TRUE));
-    for (int file_index = 0; file_index < (int)SDL_arraysize(texts); ++file_index)
+    release->exe = make_app(version, behavior, &release->length);
+    if (key != NULL)
     {
-        (void)SDL_snprintf(path, sizeof(path), "%s\\release\\current\\%s", folder, texts[file_index][0]);
-        EXPECT_TRUE(SDL_SaveFile(path, texts[file_index][1], SDL_strlen(texts[file_index][1])));
+        sign_release(release, version, key);
     }
-    if (escapes)
-    {
-        (void)SDL_snprintf(path, sizeof(path), "%s\\release\\current\\aa\\bb", folder);
-        EXPECT_TRUE(SDL_CreateDirectory(path));
-        SDL_strlcat(path, "\\escaped", sizeof(path));
-        EXPECT_TRUE(SDL_SaveFile(path, "x", 1));
-    }
-    char command_line[] = "tar.exe -a -cf release.zip release";
-    EXPECT_TRUE(run_program(command_line, folder) == 0);
-    (void)SDL_snprintf(path, sizeof(path), "%s\\release.zip", folder);
-    release->package = (char*)SDL_LoadFile(path, &release->package_length);
-    EXPECT_TRUE(release->package != NULL);
-    // The zip has each name twice, uncompressed, with a checksum of the content only. "aa/bb" stands in for "../..".
-    for (size_t offset = 0; escapes && offset + 5 <= release->package_length; ++offset)
-    {
-        if (SDL_memcmp(release->package + offset, "aa/bb", 5) == 0)
-        {
-            SDL_memcpy(release->package + offset, "../..", 5);
-        }
-    }
-    delete_folder(folder);
-    sign_release(release, "0.2.0", &main_key);
-}
-
-static void make_release(TestRelease* release, const char* behavior)
-{
-    make_release_with(release, "capture_viewer.exe", behavior, false);
-}
-
-static void free_release(TestRelease* release)
-{
-    SDL_free(release->package);
 }
 
 static bool fetch_test_file(void* user_data, const ReleaseVersion* version, const char* name, size_t capacity, char** out_body,
@@ -220,94 +129,190 @@ static bool fetch_test_file(void* user_data, const ReleaseVersion* version, cons
     TestRelease* release = (TestRelease*)user_data;
     (void)version;
     ++release->fetch_count;
-    if (SDL_strcmp(name, PACKAGE_NAME) != 0 || release->package_length >= capacity || release->is_missing)
+    if (SDL_strcmp(name, "capture_viewer.exe") != 0 || release->length >= capacity || release->is_missing)
     {
         SDL_strlcpy(error, "not available", error_size);
         return false;
     }
-    *out_body = (char*)SDL_malloc(release->package_length);
-    SDL_memcpy(*out_body, release->package, release->package_length);
+    *out_body = (char*)SDL_malloc(release->length);
+    SDL_memcpy(*out_body, release->exe, release->length);
     if (release->corrupted_from_the_end > 0)
     {
-        (*out_body)[release->package_length - release->corrupted_from_the_end] ^= 1;
+        (*out_body)[release->length - release->corrupted_from_the_end] ^= 1;
     }
-    *out_length = release->package_length;
+    *out_length = release->length;
     return true;
 }
 
 static void stop_at_step(void* user_data, const char* step)
 {
-    TestRelease* release = (TestRelease*)user_data;
-    if (release->stop_step != NULL && SDL_strcmp(step, release->stop_step) == 0 && --release->stop_count == 0)
+    const TestRelease* release = (const TestRelease*)user_data;
+    if (release->stop_step != NULL && SDL_strcmp(step, release->stop_step) == 0)
     {
         (void)TerminateProcess(GetCurrentProcess(), STOPPED_EXIT_CODE);
     }
 }
 
-static bool install_release(TestRelease* release, char* error, size_t error_size)
+static bool update_to(TestRelease* release, ReleaseVersion wanted, char* error, size_t error_size)
 {
     const InstallPublicKey keys[] = {main_key.public_key, spare_key.public_key};
     const InstallSource source = {fetch_test_file, keys, 2, stop_at_step, release};
     const ReleaseVersion own_version = {0, 1, 0};
-    const ReleaseVersion wanted = {0, 2, 0};
     return install_update(&source, &own_version, &wanted, error, error_size);
 }
 
-// The install
+// The install. This test program updates it the way the app does: as a process that was started from its exe.
 
-static void write_text(const wchar_t* folder, const wchar_t* name, const char* text)
+static char* install_file(const char* name)
 {
-    EXPECT_TRUE(install_write_text(folder, name, text, false));
+    static char paths[4][PATH_CAPACITY + 64];
+    static int path_index = 0;
+    path_index = (path_index + 1) % 4;
+    (void)SDL_snprintf(paths[path_index], sizeof(paths[0]), "%s\\%s", folder, name);
+    return paths[path_index];
 }
 
-static bool text_is(const wchar_t* folder, const wchar_t* name, const char* expected)
+static bool exists(const char* name)
 {
-    char text[64];
-    install_read_text(folder, name, text, sizeof(text));
-    if (SDL_strcmp(text, expected) != 0)
+    return GetFileAttributesA(install_file(name)) != INVALID_FILE_ATTRIBUTES;
+}
+
+static void save_app(const char* name, const char* version, const char* behavior)
+{
+    size_t length = 0;
+    char* exe = make_app(version, behavior, &length);
+    EXPECT_TRUE(SDL_SaveFile(install_file(name), exe, length));
+    SDL_free(exe);
+}
+
+static void save_text(const char* name, const char* text)
+{
+    EXPECT_TRUE(SDL_SaveFile(install_file(name), text, SDL_strlen(text)));
+}
+
+static bool text_is(const char* name, const char* expected)
+{
+    size_t length = 0;
+    char* text = (char*)SDL_LoadFile(install_file(name), &length);
+    const bool is_same = text != NULL ? SDL_strcmp(text, expected) == 0 : expected[0] == '\0';
+    if (!is_same)
     {
-        fprintf(stderr, "%ls is '%s', expected '%s'\n", name, text, expected);
+        fprintf(stderr, "%s is '%s', expected '%s'\n", name, text != NULL ? text : "missing", expected);
+    }
+    SDL_free(text);
+    return is_same;
+}
+
+// The version in the record, "" for a missing file.
+static bool version_is(const char* name, const char* expected)
+{
+    size_t length = 0;
+    char* exe = (char*)SDL_LoadFile(install_file(name), &length);
+    char version[RELEASE_VERSION_TEXT_CAPACITY] = "";
+    if (exe != NULL)
+    {
+        const size_t offset = app_length;
+        EXPECT_TRUE(length == app_length + TEST_RECORD_SIZE || length == app_length + TEST_RECORD_SIZE + INSTALL_SIGNATURE_SIZE);
+        (void)SDL_sscanf(exe + offset, "TESTAPP %19s", version);
+        SDL_free(exe);
+    }
+    if (SDL_strcmp(version, expected) != 0)
+    {
+        fprintf(stderr, "%s is version '%s', expected '%s'\n", name, version, expected);
         return false;
     }
     return true;
 }
 
-static void set_root(const char* path)
+static HANDLE start_program(const char* name, const char* arguments, DWORD* out_process_id)
 {
-    SDL_strlcpy(root, path, sizeof(root));
-    (void)MultiByteToWideChar(CP_ACP, 0, root, -1, install_root, INSTALL_PATH_CAPACITY);
+    char command_line[PATH_CAPACITY * 2];
+    STARTUPINFOA startup;
+    PROCESS_INFORMATION process;
+    SDL_zero(startup);
+    SDL_zero(process);
+    startup.cb = sizeof(startup);
+    (void)SDL_snprintf(command_line, sizeof(command_line), "\"%s\"%s%s", install_file(name), arguments[0] != '\0' ? " " : "", arguments);
+    if (!CreateProcessA(NULL, command_line, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &process))
+    {
+        fprintf(stderr, "%s did not start (error %lu)\n", name, GetLastError());
+        ++failure_count;
+        return NULL;
+    }
+    CloseHandle(process.hThread);
+    if (out_process_id != NULL)
+    {
+        *out_process_id = process.dwProcessId;
+    }
+    return process.hProcess;
 }
 
-// Version 0.1.0 as the zip leaves it, with an edited quirks file.
+static DWORD finish_program(HANDLE process)
+{
+    DWORD exit_code = 0;
+    EXPECT_TRUE(WaitForSingleObject(process, RUN_TIMEOUT_MS) == WAIT_OBJECT_0);
+    (void)GetExitCodeProcess(process, &exit_code);
+    CloseHandle(process);
+    return exit_code;
+}
+
+static DWORD run_program(const char* name, const char* arguments)
+{
+    return finish_program(start_program(name, arguments, NULL));
+}
+
+// After a roll back the version that ended has started another process, so this waits for what that one writes.
+static bool runs_become(const char* expected)
+{
+    for (int attempt = 0; attempt < 200; ++attempt)
+    {
+        size_t length = 0;
+        char* text = (char*)SDL_LoadFile(install_file("runs"), &length);
+        const bool is_same = text != NULL && SDL_strcmp(text, expected) == 0;
+        SDL_free(text);
+        if (is_same)
+        {
+            return true;
+        }
+        Sleep(50);
+    }
+    return text_is("runs", expected);
+}
+
+// Version 0.1.0, as downloaded. The space tests quoting.
 static void new_install(void)
 {
-    char path[INSTALL_PATH_CAPACITY];
-    char target[INSTALL_PATH_CAPACITY + 32];
-    make_temporary_folder("update", path, sizeof(path));
-    set_root(path);
-    (void)SDL_snprintf(target, sizeof(target), "%s\\capture_viewer.exe", root);
-    EXPECT_TRUE(CopyFileA(launcher_source, target, TRUE));
-    (void)SDL_snprintf(target, sizeof(target), "%s\\current", root);
-    EXPECT_TRUE(CreateDirectoryA(target, NULL));
-    (void)SDL_snprintf(target, sizeof(target), "%s\\current\\capture_viewer.exe", root);
-    EXPECT_TRUE(CopyFileA(app_source, target, TRUE));
-    write_text(L"current", L"id", "1");
-    write_text(L"current", L"behavior", "exit 0");
-    write_text(L"current", L"same.dll", "same");
-    write_text(L"current", L"quirks.json", "{\"edited\": 1}");
+    static int folder_index = 0;
+    char temporary[MAX_PATH];
+    (void)GetTempPathA(sizeof(temporary), temporary);
+    (void)SDL_snprintf(folder, sizeof(folder), "%scapture viewer update %lu-%llu-%d", temporary, GetCurrentProcessId(), GetTickCount64(),
+                       folder_index++);
+    EXPECT_TRUE(CreateDirectoryA(folder, NULL));
+    save_app("capture_viewer.exe", "0.1.0", "ok");
+    (void)SetEnvironmentVariableA("INSTALL_TEST_RUNS", install_file("runs"));
+    install_set_exe_for_tests(install_file("capture_viewer.exe"));
+}
+
+static void delete_install(void)
+{
+    int count = 0;
+    char** names = SDL_GlobDirectory(folder, NULL, 0, &count);
+    for (int name_index = 0; name_index < count; ++name_index)
+    {
+        // Windows frees the exe of a process that has just ended a moment later.
+        for (int attempt = 0; attempt < 40 && !DeleteFileA(install_file(names[name_index])); ++attempt)
+        {
+            Sleep(50);
+        }
+    }
+    SDL_free(names);
+    EXPECT_TRUE(RemoveDirectoryA(folder));
 }
 
 static bool is_unchanged(void)
 {
-    return text_is(L"current", L"id", "1") && text_is(L"current", L"quirks.json", "{\"edited\": 1}") && !install_exists(L"staged", NULL) &&
-           install_highest_number(L"previous-", false) == 0;
-}
-
-static DWORD run_launcher(void)
-{
-    char command_line[INSTALL_PATH_CAPACITY + 32];
-    (void)SDL_snprintf(command_line, sizeof(command_line), "\"%s\\capture_viewer.exe\"", root);
-    return run_program(command_line, NULL);
+    return version_is("capture_viewer.exe", "0.1.0") && !exists("capture_viewer.previous.exe") && !exists("capture_viewer.new") &&
+           !exists("capture_viewer.update");
 }
 
 // Tests
@@ -316,203 +321,281 @@ static void test_signature(void)
 {
     const InstallPublicKey keys[] = {main_key.public_key, spare_key.public_key};
     const ReleaseVersion version = {0, 2, 0};
+    const ReleaseVersion other_version = {0, 2, 1};
     static TestRelease release;
-    make_release(&release, "exit 0");
-    const size_t signed_length = release.package_length;
-    char* copy = (char*)SDL_malloc(signed_length);
-
-    // Taking the signature off leaves the zip as it was built.
-    size_t length = signed_length;
-    SDL_memcpy(copy, release.package, signed_length);
-    EXPECT_TRUE(install_verify_package(copy, &length, &version, keys, 2) && length == signed_length - INSTALL_SIGNATURE_SIZE);
-    EXPECT_TRUE(copy[length - 2] == 0 && SDL_memcmp(copy, release.package, length - 2) == 0);
-    // Without its signature it is refused, and so is every short length.
-    EXPECT_TRUE(!install_verify_package(copy, &length, &version, keys, 2));
-    for (length = 0; length < 200;)
+    make_release(&release, "0.2.0", "ok", &main_key);
+    EXPECT_TRUE(install_verify_exe(release.exe, release.length, &version, keys, 2));
+    EXPECT_TRUE(!install_verify_exe(release.exe, release.length, &other_version, keys, 2));
+    EXPECT_TRUE(!install_verify_exe(release.exe, release.length, &version, keys, 0));
+    EXPECT_TRUE(!install_verify_exe(release.exe, release.length, &version, &keys[1], 1));
+    EXPECT_TRUE(!install_verify_exe(release.exe, release.length - 1, &version, keys, 2));
+    EXPECT_TRUE(!install_verify_exe(release.exe, release.length - INSTALL_SIGNATURE_SIZE, &version, keys, 2));
+    for (size_t length = 0; length < 200; ++length)
     {
-        const size_t short_length = length;
-        SDL_memcpy(copy, release.package, signed_length);
-        EXPECT_TRUE(!install_verify_package(copy, &length, &version, keys, 2) && length == short_length);
-        ++length;
+        EXPECT_TRUE(!install_verify_exe(release.exe, length, &version, keys, 2));
     }
-    // No keys, or only one that did not sign.
-    length = signed_length;
-    SDL_memcpy(copy, release.package, signed_length);
-    EXPECT_TRUE(!install_verify_package(copy, &length, &version, keys, 0));
-    SDL_memcpy(copy, release.package, signed_length);
-    EXPECT_TRUE(!install_verify_package(copy, &length, &version, &keys[1], 1));
-    SDL_memcpy(copy, release.package, signed_length);
-    SDL_memset(copy + signed_length - INSTALL_SIGNATURE_SIZE, 0, INSTALL_SIGNATURE_SIZE);
-    EXPECT_TRUE(!install_verify_package(copy, &length, &version, keys, 2));
-    SDL_free(copy);
-    free_release(&release);
+    SDL_memset(release.exe + release.length - INSTALL_SIGNATURE_SIZE, 0, INSTALL_SIGNATURE_SIZE);
+    EXPECT_TRUE(!install_verify_exe(release.exe, release.length, &version, keys, 2));
+    SDL_free(release.exe);
 }
 
-static void test_install(void)
+static void test_update(void)
 {
     static TestRelease release;
     char error[INSTALL_ERROR_CAPACITY];
+    const ReleaseVersion version = {0, 2, 0};
     for (int key_index = 0; key_index < 2; ++key_index)
     {
         new_install();
-        make_release(&release, "exit 0");
-        remove_signature(&release);
-        sign_release(&release, "0.2.0", key_index == 0 ? &main_key : &spare_key);
-        EXPECT_TRUE(install_release(&release, error, sizeof(error)));
-        EXPECT_TRUE(release.fetch_count == 1 && !install_exists(L"current", L"package.zip"));
-        EXPECT_TRUE(text_is(L"current", L"id", "2") && text_is(L"current", L"same.dll", "same"));
-        EXPECT_TRUE(text_is(L"current", L"quirks.json", "{\"new\": 1}") && text_is(L"current", L"quirks_previous.json", "{\"edited\": 1}"));
-        EXPECT_TRUE(text_is(L"current", L"trial", "0.2.0") && text_is(L"previous-1", L"id", "1") && !install_exists(L"staged", NULL));
-        EXPECT_TRUE(run_launcher() == 0 && text_is(NULL, L"runs", "2"));
-        // Another window of the old version asks for the same update.
-        EXPECT_TRUE(install_release(&release, error, sizeof(error)) && install_highest_number(L"previous-", false) == 1);
-        free_release(&release);
-        delete_folder(root);
+        make_release(&release, "0.2.0", "ok", key_index == 0 ? &main_key : &spare_key);
+        EXPECT_TRUE(update_to(&release, version, error, sizeof(error)));
+        EXPECT_TRUE(version_is("capture_viewer.exe", "0.2.0") && version_is("capture_viewer.previous.exe", "0.1.0"));
+        EXPECT_TRUE(text_is("capture_viewer.update", "trial 0.2.0 0 0\n") && !exists("capture_viewer.new"));
+        // The window that installed it, or another one of the old version, asks again. Nothing is downloaded.
+        EXPECT_TRUE(update_to(&release, version, error, sizeof(error)) && release.fetch_count == 1);
+        EXPECT_TRUE(run_program("capture_viewer.exe", "") == 0 && text_is("runs", "0.2.0;"));
+        EXPECT_TRUE(!exists("capture_viewer.update") && version_is("capture_viewer.previous.exe", "0.1.0"));
+        // The kept version still runs by hand and leaves everything as it is.
+        EXPECT_TRUE(run_program("capture_viewer.previous.exe", "") == 0 && text_is("runs", "0.2.0;0.1.0;"));
+        EXPECT_TRUE(version_is("capture_viewer.exe", "0.2.0") && version_is("capture_viewer.previous.exe", "0.1.0"));
+        SDL_free(release.exe);
+        delete_install();
     }
 
-    // Broken on purpose: the new version crashes at start, so the launcher goes back.
+    // While the old version runs, as in every real update. The next update replaces the kept version.
+    DWORD process_id = 0;
+    char name[64];
     new_install();
-    make_release(&release, "exit 1");
-    EXPECT_TRUE(install_release(&release, error, sizeof(error)));
-    EXPECT_TRUE(run_launcher() == 1 && run_launcher() == 0);
-    EXPECT_TRUE(text_is(NULL, L"runs", "221") && text_is(NULL, L"bad_version", "0.2.0"));
-    free_release(&release);
-    delete_folder(root);
+    save_app("capture_viewer.exe", "0.1.0", "wait");
+    install_set_exe_for_tests(install_file("capture_viewer.exe"));
+    const HANDLE process = start_program("capture_viewer.exe", "", &process_id);
+    EXPECT_TRUE(runs_become("0.1.0;"));
+    make_release(&release, "0.2.0", "ok", &main_key);
+    EXPECT_TRUE(update_to(&release, version, error, sizeof(error)) && run_program("capture_viewer.exe", "") == 0);
+    SDL_free(release.exe);
+    install_set_exe_for_tests(install_file("capture_viewer.exe"));
+    make_release(&release, "0.3.0", "ok", &main_key);
+    const ReleaseVersion next_version = {0, 3, 0};
+    EXPECT_TRUE(!update_to(&release, next_version, error, sizeof(error)) && SDL_strstr(error, "in use") != NULL);
+    EXPECT_TRUE(version_is("capture_viewer.exe", "0.2.0") && !exists("capture_viewer.new") && !exists("capture_viewer.update"));
+    (void)SDL_snprintf(name, sizeof(name), "Local\\InstallTest-%lu", process_id);
+    const HANDLE event = CreateEventA(NULL, TRUE, FALSE, name);
+    (void)SetEvent(event);
+    EXPECT_TRUE(finish_program(process) == 0);
+    CloseHandle(event);
+    EXPECT_TRUE(update_to(&release, next_version, error, sizeof(error)));
+    EXPECT_TRUE(version_is("capture_viewer.exe", "0.3.0") && version_is("capture_viewer.previous.exe", "0.2.0"));
+    SDL_free(release.exe);
+    delete_install();
+}
+
+static void test_trial(void)
+{
+    static TestRelease release;
+    char error[INSTALL_ERROR_CAPACITY];
+    const ReleaseVersion version = {0, 2, 0};
+    const ReleaseVersion newer_version = {0, 2, 1};
+
+    // Fails twice. The third start puts the old version back and runs it with the same arguments.
+    new_install();
+    make_release(&release, "0.2.0", "fail", &main_key);
+    EXPECT_TRUE(update_to(&release, version, error, sizeof(error)));
+    EXPECT_TRUE(run_program("capture_viewer.exe", "") == 1 && run_program("capture_viewer.exe", "") == 1);
+    EXPECT_TRUE(version_is("capture_viewer.exe", "0.2.0") && run_program("capture_viewer.exe", "--one") == 0);
+    EXPECT_TRUE(runs_become("0.2.0;0.2.0;0.1.0 --one;"));
+    EXPECT_TRUE(version_is("capture_viewer.exe", "0.1.0") && !exists("capture_viewer.previous.exe"));
+    EXPECT_TRUE(install_is_bad_version(&version) && !install_is_bad_version(&newer_version));
+    EXPECT_TRUE(run_program("capture_viewer.exe", "") == 0 && !exists("capture_viewer.failed.exe") && install_is_bad_version(&version));
+    // A newer version can still be installed, and works.
+    SDL_free(release.exe);
+    install_set_exe_for_tests(install_file("capture_viewer.exe"));
+    make_release(&release, "0.2.1", "ok", &main_key);
+    EXPECT_TRUE(update_to(&release, newer_version, error, sizeof(error)) && !install_is_bad_version(&version));
+    EXPECT_TRUE(run_program("capture_viewer.exe", "") == 0 && version_is("capture_viewer.exe", "0.2.1") && !exists("capture_viewer.update"));
+    SDL_free(release.exe);
+    delete_install();
+
+    // Closed within the trial, many times. That is no failure.
+    new_install();
+    make_release(&release, "0.2.0", "close", &main_key);
+    EXPECT_TRUE(update_to(&release, version, error, sizeof(error)));
+    for (int run_index = 0; run_index < 4; ++run_index)
+    {
+        EXPECT_TRUE(run_program("capture_viewer.exe", "") == 0);
+    }
+    EXPECT_TRUE(version_is("capture_viewer.exe", "0.2.0") && text_is("capture_viewer.update", "trial 0.2.0 0 0\n"));
+    SDL_free(release.exe);
+    delete_install();
+
+    // Several windows opened at once. The ones that wait are not taken for crashed.
+    new_install();
+    make_release(&release, "0.2.0", "wait", &main_key);
+    EXPECT_TRUE(update_to(&release, version, error, sizeof(error)));
+    HANDLE processes[4];
+    DWORD process_ids[4];
+    static const char* const runs[] = {"0.2.0;", "0.2.0;0.2.0;", "0.2.0;0.2.0;0.2.0;", "0.2.0;0.2.0;0.2.0;0.2.0;"};
+    for (int window_index = 0; window_index < 4; ++window_index)
+    {
+        processes[window_index] = start_program("capture_viewer.exe", "", &process_ids[window_index]);
+        EXPECT_TRUE(runs_become(runs[window_index]));
+    }
+    for (int window_index = 0; window_index < 4; ++window_index)
+    {
+        char name[64];
+        (void)SDL_snprintf(name, sizeof(name), "Local\\InstallTest-%lu", process_ids[window_index]);
+        const HANDLE event = CreateEventA(NULL, TRUE, FALSE, name);
+        (void)SetEvent(event);
+        EXPECT_TRUE(finish_program(processes[window_index]) == 0);
+        CloseHandle(event);
+    }
+    EXPECT_TRUE(version_is("capture_viewer.exe", "0.2.0") && text_is("capture_viewer.update", "trial 0.2.0 0 0\n"));
+    SDL_free(release.exe);
+    delete_install();
+
+    // Fails, but someone deleted the old version. It is started anyway, every time.
+    new_install();
+    save_app("capture_viewer.exe", "0.2.0", "fail");
+    save_text("capture_viewer.update", "trial 0.2.0 0 0\n");
+    for (int run_index = 0; run_index < 4; ++run_index)
+    {
+        EXPECT_TRUE(run_program("capture_viewer.exe", "") == 1);
+    }
+    EXPECT_TRUE(runs_become("0.2.0;0.2.0;0.2.0;0.2.0;") && version_is("capture_viewer.exe", "0.2.0"));
+    delete_install();
+
+    // Files cut short or edited are no state.
+    static const char* const damaged[] = {"", "trial", "trial 0.2.0", "trial 0.2.0 9", "other 0.1.0 9 9", "trial x 9 9", "\xff\xff\xff\xff"};
+    for (int text_index = 0; text_index < (int)SDL_arraysize(damaged); ++text_index)
+    {
+        new_install();
+        save_app("capture_viewer.previous.exe", "0.0.9", "ok");
+        save_text("capture_viewer.update", damaged[text_index]);
+        EXPECT_TRUE(run_program("capture_viewer.exe", "") == 0 && text_is("runs", "0.1.0;") && !install_is_bad_version(&version));
+        delete_install();
+    }
 }
 
 static void expect_refused(TestRelease* release, const char* part_of_error)
 {
     char error[INSTALL_ERROR_CAPACITY];
+    const ReleaseVersion version = {0, 2, 0};
     new_install();
-    EXPECT_TRUE(!install_release(release, error, sizeof(error)));
+    EXPECT_TRUE(!update_to(release, version, error, sizeof(error)));
     if (SDL_strstr(error, part_of_error) == NULL)
     {
         fprintf(stderr, "The error is '%s', expected '%s' in it\n", error, part_of_error);
         ++failure_count;
     }
-    EXPECT_TRUE(is_unchanged() && !install_exists(L"..", L"escaped"));
-    free_release(release);
-    delete_folder(root);
+    EXPECT_TRUE(is_unchanged());
+    SDL_free(release->exe);
+    delete_install();
 }
 
 static void test_refusals(void)
 {
     static TestRelease release;
-    make_release(&release, "exit 0");
-    remove_signature(&release);
+    make_release(&release, "0.2.0", "ok", NULL);
     expect_refused(&release, "signature");
-
-    make_release(&release, "exit 0");
-    remove_signature(&release);
-    sign_release(&release, "0.2.0", &unknown_key);
+    make_release(&release, "0.2.0", "ok", &unknown_key);
     expect_refused(&release, "signature");
-
-    make_release(&release, "exit 0");
+    make_release(&release, "0.2.0", "ok", &main_key);
     release.is_missing = true;
     expect_refused(&release, "not available");
-
-    // Signed, but changed afterwards: in the signature, the comment's length, the zip's directory and its first file.
-    make_release(&release, "exit 0");
-    const size_t corrupted[] = {1, INSTALL_SIGNATURE_SIZE + 1, INSTALL_SIGNATURE_SIZE + 2, INSTALL_SIGNATURE_SIZE + 100, release.package_length - 100};
-    free_release(&release);
+    // Changed after signing: in the signature, the record, the middle and the first byte.
+    const size_t whole_length = app_length + TEST_RECORD_SIZE + INSTALL_SIGNATURE_SIZE;
+    const size_t corrupted[] = {1, INSTALL_SIGNATURE_SIZE, INSTALL_SIGNATURE_SIZE + 1, whole_length / 2, whole_length};
     for (int corrupted_index = 0; corrupted_index < (int)SDL_arraysize(corrupted); ++corrupted_index)
     {
-        make_release(&release, "exit 0");
+        make_release(&release, "0.2.0", "ok", &main_key);
         release.corrupted_from_the_end = corrupted[corrupted_index];
         expect_refused(&release, "signature");
     }
-
-    // Other versions' zips, properly signed.
+    // Other versions, properly signed.
     static const char* const versions[] = {"0.1.0", "0.0.9", "0.3.0"};
-    for (int version_index = 0; version_index < 3; ++version_index)
+    for (int version_index = 0; version_index < (int)SDL_arraysize(versions); ++version_index)
     {
-        make_release(&release, "exit 0");
-        remove_signature(&release);
-        sign_release(&release, versions[version_index], &main_key);
+        make_release(&release, versions[version_index], "ok", &main_key);
         expect_refused(&release, "signature");
     }
 
-    // Properly signed, but the zip is not usable: no app in it, a path that leads out of the folder, not a zip.
-    make_release_with(&release, "other.exe", "exit 0", false);
-    expect_refused(&release, "unpacked");
-
-    make_release_with(&release, "capture_viewer.exe", "exit 0", true);
-    expect_refused(&release, "unpacked");
-
-    make_release(&release, "exit 0");
-    remove_signature(&release);
-    SDL_memset(release.package, 'x', release.package_length - 2);
-    sign_release(&release, "0.2.0", &main_key);
-    expect_refused(&release, "unpacked");
-
-    // Another program holds an app file open without sharing it. Closing it lets the same update through.
+    // The same or an older version is not even downloaded.
     char error[INSTALL_ERROR_CAPACITY];
-    wchar_t path[INSTALL_PATH_CAPACITY];
+    const ReleaseVersion same_version = {0, 1, 0};
     new_install();
-    make_release(&release, "exit 0");
-    install_path(path, L"current", L"id");
-    const HANDLE held = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    EXPECT_TRUE(!install_release(&release, error, sizeof(error)));
-    EXPECT_TRUE(is_unchanged());
-    CloseHandle(held);
-    EXPECT_TRUE(install_release(&release, error, sizeof(error)) && text_is(L"current", L"id", "2"));
-    free_release(&release);
-    delete_folder(root);
+    make_release(&release, "0.1.0", "ok", &main_key);
+    EXPECT_TRUE(!update_to(&release, same_version, error, sizeof(error)) && release.fetch_count == 0 && is_unchanged());
+    SDL_free(release.exe);
+    delete_install();
 }
 
-// Ends the updater at every step. The next start runs a complete old or new version, and the update can be repeated.
+// Ends the updater at every step. The next start runs a complete version, and the update can be repeated.
 static void test_interruptions(const char* own_path)
 {
     static const struct
     {
         const char* step;
-        int count;
-        const char* expected_id;
-    } stops[] = {{"created", 1, "1"}, {"verified", 1, "1"}, {"downloaded", 1, "1"}, {"unpacked", 1, "1"},
-                 {"complete", 1, "1"}, {"swapping", 1, "2"}, {"swapped", 1, "2"}};
+        const char* start; // What a person can start afterwards.
+        const char* version;
+    } stops[] = {{"verified", "capture_viewer.exe", "0.1.0"}, {"written", "capture_viewer.exe", "0.1.0"},
+                 {"recorded", "capture_viewer.exe", "0.1.0"}, {"swapping", "capture_viewer.previous.exe", "0.1.0"},
+                 {"swapped", "capture_viewer.exe", "0.2.0"}};
     static TestRelease release;
     for (int stop_index = 0; stop_index < (int)SDL_arraysize(stops); ++stop_index)
     {
-        char command_line[INSTALL_PATH_CAPACITY * 4];
+        char command_line[PATH_CAPACITY * 3];
+        char expected_runs[32];
         char error[INSTALL_ERROR_CAPACITY];
+        const ReleaseVersion version = {0, 2, 0};
+        STARTUPINFOA startup;
+        PROCESS_INFORMATION process;
+        SDL_zero(startup);
+        startup.cb = sizeof(startup);
         new_install();
-        (void)SDL_snprintf(command_line, sizeof(command_line), "\"%s\" \"%s\" \"%s\" stop %s %d \"%s\"", own_path, launcher_source, app_source,
-                           stops[stop_index].step, stops[stop_index].count, root);
-        EXPECT_TRUE(run_program(command_line, NULL) == STOPPED_EXIT_CODE);
-        EXPECT_TRUE(run_launcher() == 0 && text_is(NULL, L"runs", stops[stop_index].expected_id));
-        make_release(&release, "exit 0");
-        EXPECT_TRUE(install_release(&release, error, sizeof(error)) && text_is(L"current", L"id", "2"));
-        free_release(&release);
-        delete_folder(root);
+        (void)SDL_snprintf(command_line, sizeof(command_line), "\"%s\" \"%s\" stop %s \"%s\"", own_path, install_file("capture_viewer.exe"),
+                           stops[stop_index].step, folder);
+        EXPECT_TRUE(CreateProcessA(NULL, command_line, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &process));
+        CloseHandle(process.hThread);
+        EXPECT_TRUE(finish_program(process.hProcess) == STOPPED_EXIT_CODE);
+        EXPECT_TRUE(run_program(stops[stop_index].start, "") == 0 && version_is("capture_viewer.exe", stops[stop_index].version));
+        (void)SDL_snprintf(expected_runs, sizeof(expected_runs), "%s;", stops[stop_index].version);
+        EXPECT_TRUE(text_is("runs", expected_runs) && !exists("capture_viewer.new"));
+        install_set_exe_for_tests(install_file("capture_viewer.exe"));
+        make_release(&release, "0.2.0", "ok", &main_key);
+        EXPECT_TRUE(update_to(&release, version, error, sizeof(error)) && version_is("capture_viewer.exe", "0.2.0"));
+        SDL_free(release.exe);
+        delete_install();
     }
 }
 
 int main(int argc, char* argv[])
 {
-    if (argc != 3 && argc != 7)
+    if (argc != 2 && argc != 5)
     {
-        fprintf(stderr, "Usage: install_tests <launcher.exe> <launcher_test_app.exe>\n");
+        fprintf(stderr, "Usage: install_tests <install_test_app.exe>\n");
         return 2;
     }
-    launcher_source = argv[1];
-    app_source = argv[2];
+    app_exe = (char*)SDL_LoadFile(argv[1], &app_length);
     make_key(&main_key);
     make_key(&spare_key);
     make_key(&unknown_key);
-    if (argc == 7)
+    if (argc == 5)
     {
         static TestRelease release;
         char error[INSTALL_ERROR_CAPACITY];
-        make_release(&release, "exit 0");
-        release.stop_step = argv[4];
-        release.stop_count = SDL_atoi(argv[5]);
-        set_root(argv[6]);
-        return install_release(&release, error, sizeof(error)) ? 0 : 1;
+        const ReleaseVersion version = {0, 2, 0};
+        app_length -= TEST_RECORD_SIZE; // The app of the install has one.
+        SDL_strlcpy(folder, argv[4], sizeof(folder));
+        install_set_exe_for_tests(install_file("capture_viewer.exe"));
+        make_release(&release, "0.2.0", "ok", &main_key);
+        release.stop_step = argv[3];
+        return update_to(&release, version, error, sizeof(error)) ? 0 : 1;
     }
     test_signature();
-    test_install();
+    test_update();
+    test_trial();
     test_refusals();
     test_interruptions(argv[0]);
+    SDL_free(app_exe);
     if (failure_count > 0)
     {
         fprintf(stderr, "%d expectation(s) failed\n", failure_count);

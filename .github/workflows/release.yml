@@ -1,15 +1,16 @@
 name: Release
 
-# Pushing a version tag such as v0.2.0 builds the Windows package and attaches it to a draft release. sign.yml
-# then waits for the owner's approval and puts the signature into the zip that lets the app install it as an update. The
+# Pushing a version tag such as v0.2.0 builds the Windows executable and attaches it to a draft release. sign.yml
+# then waits for the owner's approval and adds the signature to the executable that lets the app install it as an update. The
 # owner checks the draft and publishes it by hand. Published releases and v* tags cannot be changed, so everything is
 # attached while the release is a draft. Its title says so until it is signed.
 #
-# The LGPL asks to offer FFmpeg's exact source with its DLLs. It has a release of its own per FFmpeg version, tagged
+# The LGPL asks to offer the exact source of the FFmpeg that is built in. It has a release of its own per FFmpeg version, tagged
 # ffmpeg-<version>-<port version>, and data/THIRD_PARTY_NOTICES.txt links to it. After a change of FFmpeg's version, the
 # pull request's run makes the new source zip as the artifact "ffmpeg-source". The owner publishes it as a prerelease,
 # because the app's update check asks for the latest release and never gets a prerelease. Without it, a tag fails here.
-# Pull requests that touch the packaging build and check the same files, without any release.
+#
+# Pull requests that touch the release build and check the same files, without any release.
 
 on:
   push:
@@ -20,7 +21,7 @@ on:
       - CMakeLists.txt
       - CMakePresets.json
       - data/THIRD_PARTY_NOTICES.txt
-      - tools/check_release_package.ps1
+      - tools/check_release.ps1
       - vcpkg.json
 
 permissions:
@@ -95,17 +96,16 @@ jobs:
       - name: Test
         run: ctest --preset windows-package
 
-      - name: Package
-        run: cpack --preset windows-package
+      - name: Check the executable
+        run: ./tools/check_release.ps1 -Executable build/windows-package/capture_viewer.exe -Version $env:VERSION
 
-      - name: Check the package
-        run: ./tools/check_release_package.ps1 -Package "build/windows-package/capture-viewer-$env:VERSION-windows-x64.zip" -Version $env:VERSION
-
-      - name: Collect the release's zip
+      # The PDB reads crash dumps from this build.
+      - name: Collect the release files
         run: |
           $ErrorActionPreference = 'Stop'
           $assets = New-Item -ItemType Directory release-files
-          Copy-Item "build/windows-package/capture-viewer-$env:VERSION-windows-x64.zip" $assets
+          Copy-Item build/windows-package/capture_viewer.exe $assets
+          Compress-Archive build/windows-package/capture_viewer.pdb "$assets/capture-viewer-$env:VERSION-symbols.zip"
           Get-ChildItem $assets | Format-Table Name, Length
 
       # The archive vcpkg built from plus its port with the patches and build options.
@@ -125,7 +125,7 @@ jobs:
           $source = New-Item -ItemType Directory "$tag-source"
           Copy-Item $archives[0].FullName $source
           Copy-Item $ports[0].FullName "$source/vcpkg-port" -Recurse
-          Copy-Item vcpkg.json $source
+          Copy-Item vcpkg.json, CMakePresets.json $source
           $folder = New-Item -ItemType Directory ffmpeg-source
           Compress-Archive $source "$folder/$tag-source.zip"
 
@@ -174,4 +174,4 @@ jobs:
           fi
           gh release create "$TAG" release-files/* --draft --verify-tag --generate-notes \
             --title "Capture Viewer ${TAG#v} (not signed yet, do not publish)" \
-            --notes "Download **capture-viewer-${TAG#v}-windows-x64.zip**."
+            --notes "Download **capture_viewer.exe** and run it."

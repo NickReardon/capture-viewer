@@ -1,12 +1,11 @@
-"""Signs the Windows zip that the in-app updater downloads (issue #82).
+"""Signs the Windows executable that the in-app updater downloads (issue #82).
 
-  describe <release-files> <version>            Prints the checksum line that is signed for the version's zip.
-  sign <checksum-line-file> <signature>         Signs it with the PEM private key in UPDATE_SIGNING_KEY.
-  attach <release-files> <version> <signature>  Checks the signature and puts it into the zip.
+  describe <executable> <version>            Prints the line that is signed for it.
+  sign <line-file> <signature>               Signs the line with the PEM private key in UPDATE_SIGNING_KEY.
+  attach <executable> <version> <signature>  Checks the signature and adds it to the end of the executable.
 
-The signature becomes the zip's comment, so programs that open zip files ignore it. It is for the zip as it was built,
-without a comment. install_verify_package in src/install.c is the other side.
-All of it runs in sign.yml, always from main, and treats the release files as untrusted data.
+Windows ignores what follows an executable's own data. install_verify_exe in src/install.c is the other side.
+All of it runs in sign.yml, always from main, and treats the executable as untrusted data.
 Needs nothing but Python, and OpenSSL for "sign" and "attach".
 """
 import hashlib
@@ -18,30 +17,29 @@ import sys
 import tempfile
 
 KEYS_HEADER = pathlib.Path(__file__).resolve().parent.parent / "src" / "update_keys.h"
-PACKAGE_CAPACITY = 64 * 1024 * 1024  # As in install.h.
+DOWNLOAD_CAPACITY = 64 * 1024 * 1024  # As in install.h.
 COORDINATE_SIZE = 32  # ECDSA P-256
 SIGNATURE_SIZE = 2 * COORDINATE_SIZE
 # DER for "an elliptic curve public key on P-256, uncompressed", which x and y follow.
 PUBLIC_KEY_PREFIX = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d03010703420004")
 
 
-def read_package(folder, version):
-    path = pathlib.Path(folder) / f"capture-viewer-{version}-windows-x64.zip"
-    if path.is_symlink() or not path.is_file() or path.stat().st_size + SIGNATURE_SIZE >= PACKAGE_CAPACITY:
+def read_executable(path):
+    path = pathlib.Path(path)
+    if path.is_symlink() or not path.is_file() or path.stat().st_size + SIGNATURE_SIZE >= DOWNLOAD_CAPACITY:
         sys.exit(f"{path.name} is missing or too large")
     data = path.read_bytes()
-    # The last record of a zip is 22 bytes, ending with the length of the comment, when there is none.
-    if len(data) < 22 or data[-22:-18] != b"PK\5\6" or data[-2:] != b"\0\0":
-        sys.exit(f"{path.name} is not a zip without a comment")
-    return path, data
+    if data[:2] != b"MZ":
+        sys.exit(f"{path.name} is not a Windows executable")
+    return data
 
 
-def checksum_line(path, data):
-    return f"{hashlib.sha256(data).hexdigest()}  {path.name}\n"
+def signed_line(data, version):
+    return f"{hashlib.sha256(data).hexdigest()}  capture_viewer.exe {version}\n"
 
 
-def describe(folder, version):
-    print(checksum_line(*read_package(folder, version)), end="")
+def describe(path, version):
+    print(signed_line(read_executable(path), version), end="")
 
 
 def openssl(arguments, key):
@@ -102,13 +100,13 @@ def is_trusted(line, signature):
     return False
 
 
-def attach(folder, version, signature_path):
-    path, data = read_package(folder, version)
+def attach(path, version, signature_path):
+    data = read_executable(path)
     signature = pathlib.Path(signature_path).read_bytes()
-    if len(signature) != SIGNATURE_SIZE or not is_trusted(checksum_line(path, data).encode("ascii"), signature):
-        sys.exit(f"The signature is not valid for {path.name}")
-    path.write_bytes(data[:-2] + SIGNATURE_SIZE.to_bytes(2, "little") + signature)
-    print(f"Signed {path.name}")
+    if len(signature) != SIGNATURE_SIZE or not is_trusted(signed_line(data, version).encode("ascii"), signature):
+        sys.exit("The signature is not valid for this executable and version")
+    pathlib.Path(path).write_bytes(data + signature)
+    print(f"Signed version {version}")
 
 
 if __name__ == "__main__":

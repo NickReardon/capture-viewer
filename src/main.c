@@ -4,6 +4,7 @@
 #include "audio.h"
 #include "capture.h"
 #include "diagnostics.h"
+#include "embedded_files.h"
 #if defined(_WIN32)
 #include "install.h"
 #endif
@@ -150,7 +151,7 @@ typedef struct App
     bool audio_catalog_dirty;
     bool imgui_ready;
     bool running;
-    bool is_newest_release_bad; // The launcher rolled it back, so it is not offered.
+    bool is_newest_release_bad; // It was rolled back, so it is not offered.
     // Corner notice for screenshot results (issue #14).
     char screenshot_notice[COMMAND_LINE_PATH_CAPACITY + 64];
     Uint64 screenshot_notice_until_ns; // 0 = not shown.
@@ -176,7 +177,7 @@ typedef struct App
     bool window_screenshot_requested;
     bool window_screenshot_done;
     bool started_ok; // The main loop ran for INSTALL_TRIAL_NS. Windows only.
-    bool restart_requested; // Start the launcher once everything is shut down.
+    bool restart_requested; // Start the installed update once everything is shut down.
     Uint64 started_ns;
     Uint64 capture_opened_ns;
     CaptureDeviceClaim device_claim; // The video device this instance has open, so others leave it alone.
@@ -491,14 +492,16 @@ static void app_detect_range(App* app, const CaptureFrame* frame)
 static void app_load_quirks(App* app)
 {
     const char* folder = SDL_GetBasePath();
-    if (folder == NULL)
-    {
-        LOG_WARNING(LOG_CHANNEL_DEVICE, "No executable folder (%s), quirks file not read", SDL_GetError());
-        return;
-    }
     char path[SETTINGS_PATH_CAPACITY];
-    SDL_snprintf(path, sizeof(path), "%s%s", folder, DEVICE_QUIRKS_FILE_NAME);
-    device_quirks_load(&app->quirks, path);
+    SDL_snprintf(path, sizeof(path), "%s%s", folder != NULL ? folder : "", DEVICE_QUIRKS_FILE_NAME);
+    if (folder != NULL && SDL_GetPathInfo(path, NULL))
+    {
+        device_quirks_load(&app->quirks, path);
+    }
+    else if (device_quirks_parse(&app->quirks, embedded_quirks, SDL_strlen(embedded_quirks)))
+    {
+        LOG_INFO(LOG_CHANNEL_DEVICE, "Loaded %d built-in quirks entries", app->quirks.count);
+    }
 }
 
 // Windows takes the window icon from the executable's icon resource (src/app_resources.rc), which SDL loads for
@@ -2008,10 +2011,6 @@ static bool app_init(App* app)
         goto failed;
     }
     app_set_window_icon(app->window);
-#if defined(_WIN32)
-    install_init();
-    install_set_window_relaunch(app->window);
-#endif
     if (!render_init(&app->render, app->window))
     {
         goto failed;
@@ -2036,7 +2035,6 @@ static bool app_init(App* app)
 
     app_load_quirks(app);
     settings_set_defaults(&app->settings);
-    update_parse_version(CAPTURE_VIEWER_VERSION, &app->version);
     if (!app->persistence_enabled)
     {
         LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Command line options given, saved settings are not read or written");
@@ -2553,6 +2551,7 @@ int main(int argc, char* argv[])
     SDL_zero(app);
     app.options = &options;
     app.is_device_closed = true;
+    update_parse_version(CAPTURE_VIEWER_VERSION, &app.version);
     // A launch with options is scripted or a test, and must neither depend on nor change what the user saved.
     // Ceiling: any option turns persistence off, including future ones that should not. Upgrade: a list of
     // options that preset Settings, checked here.
@@ -2573,6 +2572,13 @@ int main(int argc, char* argv[])
         }
         app.has_replay_source = true;
     }
+#if defined(_WIN32)
+    if (install_init() && !install_begin_start(&app.version))
+    {
+        diagnostics_mark_clean_exit();
+        return 0; // The previous version is starting.
+    }
+#endif
     if (!app_init(&app))
     {
         diagnostics_mark_clean_exit();
@@ -2587,10 +2593,11 @@ int main(int argc, char* argv[])
     const int exit_code = app.exit_code;
     app_shutdown(&app);
 #if defined(_WIN32)
+    install_record_closed();
     // Last, because the new window reads the settings this one saved and opens the device it had.
-    if (app.restart_requested && !install_start_launcher())
+    if (app.restart_requested && !install_restart())
     {
-        diagnostics_write_raw("[Diagnostics] The launcher did not start, open the app by hand to run the update\n");
+        diagnostics_write_raw("[Diagnostics] The new version did not start, open the app by hand to run it\n");
     }
 #endif
     diagnostics_mark_clean_exit();

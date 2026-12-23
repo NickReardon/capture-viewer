@@ -1,6 +1,7 @@
 #include "settings.h"
 
 #include "audio.h"
+#include "embedded_files.h"
 #include "log.h"
 #include "render.h"
 
@@ -3182,6 +3183,24 @@ HoverControlsResult settings_draw_hover_controls(Settings* settings)
     return result;
 }
 
+static bool licenses_are_visible = false;
+
+// The executable is all that a release ships, so it shows the license texts itself.
+static void overlay_draw_licenses(void)
+{
+    const ImGuiViewport* viewport = igGetMainViewport();
+    const ImVec2_c size = {viewport->WorkSize.x * 0.6f, viewport->WorkSize.y * 0.7f};
+    const ImVec2_c position = {viewport->WorkPos.x + (viewport->WorkSize.x - size.x) * 0.5f,
+                               viewport->WorkPos.y + (viewport->WorkSize.y - size.y) * 0.5f};
+    igSetNextWindowPos(position, ImGuiCond_FirstUseEver, overlay_zero_size);
+    igSetNextWindowSize(size, ImGuiCond_FirstUseEver);
+    if (igBegin("Licenses", &licenses_are_visible, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_HorizontalScrollbar))
+    {
+        igTextUnformatted(embedded_licenses, NULL);
+    }
+    igEnd();
+}
+
 void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
                            const OverlayStatus* status)
 {
@@ -3227,11 +3246,20 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
         {
             settings->log_panel_visible = !settings->log_panel_visible;
         }
+        igSameLine(0.0f, -1.0f);
+        if (igButton("Licenses", overlay_zero_size))
+        {
+            licenses_are_visible = !licenses_are_visible;
+        }
         igSeparator();
         igTextDisabled("F1 hide this overlay   ` log   F11 or Alt+Enter fullscreen   F12 screenshot   Move the mouse for quick controls");
         igPopItemWidth();
     }
     igEnd();
+    if (licenses_are_visible)
+    {
+        overlay_draw_licenses();
+    }
 }
 
 // Log panel filters. UI thread only, kept for the session.
