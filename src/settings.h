@@ -58,7 +58,10 @@ typedef struct Settings
     // One-shot from the overlay: the user undid the automatic switch to full range (ADR 0008).
     bool range_switch_undone;
     bool check_for_updates; // Issue #87. Once a day.
-    bool open_release_page; // One-shot from the update notice. The settings diff clears it.
+    // One-shots from the update notice. The settings diff clears them.
+    bool open_release_page;
+    bool install_update;
+    bool restart_to_update;
 } Settings;
 
 void settings_set_defaults(Settings* settings);
@@ -346,6 +349,14 @@ bool settings_parse_filter_token(const char* text, RenderFilter* out_filter);
 const char* settings_fit_mode_token(RenderFitMode fit_mode);
 bool settings_parse_fit_mode_token(const char* text, RenderFitMode* out_fit_mode);
 
+typedef enum UpdateState
+{
+    UPDATE_STATE_LINK_ONLY = 0, // This build or folder cannot install updates.
+    UPDATE_STATE_INSTALLABLE,   // Also after a failed try, then OverlayStatus.update_error is set.
+    UPDATE_STATE_INSTALLING,
+    UPDATE_STATE_INSTALLED      // The next start runs it.
+} UpdateState;
+
 // Read-only state shown in the overlay.
 typedef struct OverlayStatus
 {
@@ -369,6 +380,8 @@ typedef struct OverlayStatus
     const char* eyedropper_message;   // Result of the last eyedropper click. Empty = none.
     const char* app_version;
     const char* available_version;    // A newer release than this build. Empty = none known.
+    UpdateState update_state;
+    const char* update_error;         // Why the last install failed. Empty = it did not.
 } OverlayStatus;
 
 // store is NULL when persistence is off for this launch.

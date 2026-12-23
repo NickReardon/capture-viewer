@@ -1,171 +1,55 @@
 // Windows launcher (issue #89): the capture_viewer.exe at the root of an install. It starts the app in the
 // "current" folder, and before that finishes an interrupted update or puts back a version that works.
 //
-// Install layout, shared with install.c:
-//   capture_viewer.exe           this launcher
-//   current\                     the app
-//   current\trial                only in a new version that has not started OK yet: its version, "1.2.3"
-//   current\trial_failures       one byte per failed start of that version
-//   staged\                      a new version, usable once staged\complete exists
-//   previous-<n>\                versions replaced earlier, the highest number is the newest
-//   broken-<n>\                  folders moved out of the way
-//   bad_version                  a version that was rolled back, "1.2.3"
-// The trial files sit inside the version's own folder, so a rename moves a version and its state together.
+// install_layout.h describes the folders.
 //
 // Plain Win32 with the C runtime linked statically, so it runs when the app's DLLs are missing or damaged.
 
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "install_layout.h"
+
 #include <shellapi.h>
 
-#include <stdbool.h>
-#include <stdlib.h>
+#include <stdlib.h> // _countof
 #include <wchar.h>
 
-#define LAUNCHER_PATH_CAPACITY 1024
 #define LAUNCHER_COMMAND_LINE_CAPACITY 32768 // The most CreateProcess takes.
-#define LAUNCHER_VERSION_CAPACITY 20
 #define LAUNCHER_MAX_FAILURES 2
 #define LAUNCHER_LOCK_TIMEOUT_MS 10000
-#define LAUNCHER_APP L"capture_viewer.exe"
 #define LAUNCHER_RELEASES_URL L"https://github.com/NickReardon/capture-viewer/releases"
 
-static wchar_t launcher_root[LAUNCHER_PATH_CAPACITY]; // Without a trailing backslash.
 static bool launcher_has_error_stream;
-
-// Paths and files
-
-// Joins the root, a folder and a file, either of which may be NULL.
-static void launcher_path(wchar_t* out_path, const wchar_t* folder, const wchar_t* file)
-{
-    // Cannot be cut: launcher_find_root leaves room for the longest names used here.
-    (void)swprintf(out_path, LAUNCHER_PATH_CAPACITY, L"%ls%ls%ls%ls%ls", launcher_root, folder != NULL ? L"\\" : L"",
-                   folder != NULL ? folder : L"", file != NULL ? L"\\" : L"", file != NULL ? file : L"");
-}
-
-static bool launcher_exists(const wchar_t* folder, const wchar_t* file)
-{
-    wchar_t path[LAUNCHER_PATH_CAPACITY];
-    launcher_path(path, folder, file);
-    return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
-}
-
-static bool launcher_rename(const wchar_t* from, const wchar_t* to)
-{
-    wchar_t from_path[LAUNCHER_PATH_CAPACITY];
-    wchar_t to_path[LAUNCHER_PATH_CAPACITY];
-    launcher_path(from_path, from, NULL);
-    launcher_path(to_path, to, NULL);
-    // A virus scanner or the search indexer can hold a new file open for a moment.
-    for (int attempt = 0; attempt < 10; ++attempt)
-    {
-        if (MoveFileExW(from_path, to_path, MOVEFILE_WRITE_THROUGH))
-        {
-            return true;
-        }
-        const DWORD error = GetLastError();
-        if (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)
-        {
-            return false;
-        }
-        Sleep(50);
-    }
-    return false;
-}
-
-// Highest n among folders named <prefix><n>, or 0. With needs_app, only folders that hold the app count.
-static unsigned long launcher_highest_number(const wchar_t* prefix, bool needs_app)
-{
-    wchar_t pattern[64];
-    wchar_t path[LAUNCHER_PATH_CAPACITY];
-    (void)swprintf(pattern, _countof(pattern), L"%ls*", prefix);
-    launcher_path(path, pattern, NULL);
-    WIN32_FIND_DATAW found;
-    unsigned long highest = 0;
-    const HANDLE search = FindFirstFileW(path, &found);
-    if (search == INVALID_HANDLE_VALUE)
-    {
-        return 0;
-    }
-    do
-    {
-        wchar_t* end = NULL;
-        const unsigned long number = wcstoul(found.cFileName + wcslen(prefix), &end, 10);
-        if (*end == L'\0' && number > highest && (!needs_app || launcher_exists(found.cFileName, LAUNCHER_APP)))
-        {
-            highest = number;
-        }
-    } while (FindNextFileW(search, &found));
-    FindClose(search);
-    return highest;
-}
-
-// Reads a short text file. Leaves out_text empty when it is missing or empty.
-static void launcher_read_text(const wchar_t* folder, const wchar_t* file, char* out_text, DWORD capacity)
-{
-    wchar_t path[LAUNCHER_PATH_CAPACITY];
-    launcher_path(path, folder, file);
-    DWORD length = 0;
-    const HANDLE handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (handle != INVALID_HANDLE_VALUE)
-    {
-        if (!ReadFile(handle, out_text, capacity - 1, &length, NULL))
-        {
-            length = 0;
-        }
-        CloseHandle(handle);
-    }
-    out_text[length] = '\0';
-}
-
-static void launcher_write_text(const wchar_t* folder, const wchar_t* file, const char* text, bool append)
-{
-    wchar_t path[LAUNCHER_PATH_CAPACITY];
-    launcher_path(path, folder, file);
-    const HANDLE handle = CreateFileW(path, append ? FILE_APPEND_DATA : GENERIC_WRITE, FILE_SHARE_READ, NULL,
-                                      append ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (handle == INVALID_HANDLE_VALUE)
-    {
-        return; // A folder that cannot be written cannot be updated either, so there is no trial to record.
-    }
-    DWORD written = 0;
-    (void)WriteFile(handle, text, (DWORD)lstrlenA(text), &written, NULL);
-    (void)FlushFileBuffers(handle);
-    CloseHandle(handle);
-}
 
 // Repair and rollback. Both run with the install lock held.
 
 // Puts the newest earlier version into "current", which must be free.
 static bool launcher_restore_previous(void)
 {
-    const unsigned long number = launcher_highest_number(L"previous-", true);
+    const unsigned long number = install_highest_number(L"previous-", true);
     wchar_t name[32];
     (void)swprintf(name, _countof(name), L"previous-%lu", number);
-    return number > 0 && launcher_rename(name, L"current");
+    return number > 0 && install_rename(name, L"current");
 }
 
 static bool launcher_set_current_aside(wchar_t* out_name, size_t capacity)
 {
-    (void)swprintf(out_name, capacity, L"broken-%lu", launcher_highest_number(L"broken-", false) + 1);
-    return launcher_rename(L"current", out_name);
+    (void)swprintf(out_name, capacity, L"broken-%lu", install_highest_number(L"broken-", false) + 1);
+    return install_rename(L"current", out_name);
 }
 
 // An update stopped between its two renames, or files were deleted. Returns false when nothing here can run.
 static bool launcher_repair(void)
 {
-    if (launcher_exists(L"current", LAUNCHER_APP))
+    if (install_exists(L"current", INSTALL_APP))
     {
         return true;
     }
     wchar_t broken[32];
-    if (launcher_exists(L"current", NULL) && !launcher_set_current_aside(broken, _countof(broken)))
+    if (install_exists(L"current", NULL) && !launcher_set_current_aside(broken, _countof(broken)))
     {
         return false;
     }
-    if (launcher_exists(L"staged", L"complete") && launcher_exists(L"staged", LAUNCHER_APP) &&
-        launcher_rename(L"staged", L"current"))
+    if (install_exists(L"staged", L"complete") && install_exists(L"staged", INSTALL_APP) &&
+        install_rename(L"staged", L"current"))
     {
         return true;
     }
@@ -175,11 +59,11 @@ static bool launcher_repair(void)
 // Swaps a version that keeps failing for the one before it. Leaves everything as it is when it cannot.
 static bool launcher_roll_back(void)
 {
-    char version[LAUNCHER_VERSION_CAPACITY];
+    char version[INSTALL_VERSION_CAPACITY];
     char failures[LAUNCHER_MAX_FAILURES + 1];
-    launcher_read_text(L"current", L"trial", version, sizeof(version));
-    launcher_read_text(L"current", L"trial_failures", failures, sizeof(failures));
-    if (version[0] == '\0' || lstrlenA(failures) < LAUNCHER_MAX_FAILURES || launcher_highest_number(L"previous-", true) == 0)
+    install_read_text(L"current", L"trial", version, sizeof(version));
+    install_read_text(L"current", L"trial_failures", failures, sizeof(failures));
+    if (version[0] == '\0' || lstrlenA(failures) < LAUNCHER_MAX_FAILURES || install_highest_number(L"previous-", true) == 0)
     {
         return false;
     }
@@ -190,46 +74,11 @@ static bool launcher_roll_back(void)
     }
     if (!launcher_restore_previous())
     {
-        (void)launcher_rename(broken, L"current");
+        (void)install_rename(broken, L"current");
         return false;
     }
-    launcher_write_text(NULL, L"bad_version", version, false);
+    (void)install_write_text(NULL, L"bad_version", version, false);
     return true;
-}
-
-// One launcher or updater changes the folders at a time. The name is per install, so two installs do not wait
-// for each other. Returns NULL when the lock was not free in time.
-static HANDLE launcher_lock(void)
-{
-    // FNV-1a over the lower-case root.
-    unsigned long long hash = 14695981039346656037ull;
-    for (const wchar_t* cursor = launcher_root; *cursor != L'\0'; ++cursor)
-    {
-        hash = (hash ^ (unsigned long long)towlower(*cursor)) * 1099511628211ull;
-    }
-    wchar_t name[64];
-    (void)swprintf(name, _countof(name), L"Local\\CaptureViewerInstall-%016llx", hash);
-    const HANDLE mutex = CreateMutexW(NULL, FALSE, name);
-    if (mutex == NULL)
-    {
-        return NULL;
-    }
-    const DWORD result = WaitForSingleObject(mutex, LAUNCHER_LOCK_TIMEOUT_MS);
-    if (result != WAIT_OBJECT_0 && result != WAIT_ABANDONED)
-    {
-        CloseHandle(mutex);
-        return NULL;
-    }
-    return mutex;
-}
-
-static void launcher_unlock(HANDLE mutex)
-{
-    if (mutex != NULL)
-    {
-        ReleaseMutex(mutex);
-        CloseHandle(mutex);
-    }
 }
 
 // Running the app
@@ -264,8 +113,8 @@ static BOOL WINAPI launcher_ignore_console_control(DWORD control_type)
 static bool launcher_start_app(const STARTUPINFOW* startup, PROCESS_INFORMATION* out_process)
 {
     static wchar_t command_line[LAUNCHER_COMMAND_LINE_CAPACITY];
-    wchar_t path[LAUNCHER_PATH_CAPACITY];
-    launcher_path(path, L"current", LAUNCHER_APP);
+    wchar_t path[INSTALL_PATH_CAPACITY];
+    install_path(path, L"current", INSTALL_APP);
     if (swprintf(command_line, _countof(command_line), L"\"%ls\"%ls", path, launcher_arguments()) < 0)
     {
         SetLastError(ERROR_FILENAME_EXCED_RANGE);
@@ -326,13 +175,12 @@ static void launcher_report(const wchar_t* text, bool offer_download)
 
 static bool launcher_find_root(void)
 {
-    const DWORD length = GetModuleFileNameW(NULL, launcher_root, LAUNCHER_PATH_CAPACITY);
-    // Leaves room for the names this file joins to the root.
-    if (length == 0 || length >= LAUNCHER_PATH_CAPACITY - 96)
+    const DWORD length = GetModuleFileNameW(NULL, install_root, INSTALL_PATH_CAPACITY);
+    if (length == 0 || length >= INSTALL_PATH_CAPACITY - INSTALL_PATH_RESERVE)
     {
         return false;
     }
-    wchar_t* last_separator = wcsrchr(launcher_root, L'\\');
+    wchar_t* last_separator = wcsrchr(install_root, L'\\');
     if (last_separator == NULL)
     {
         return false;
@@ -364,12 +212,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous_instance, PWSTR argum
     // Twice at most: a second failure rolls back and starts the restored version at once.
     for (int run_index = 0; run_index < 2; ++run_index)
     {
-        HANDLE lock = launcher_lock();
+        HANDLE lock = install_lock(LAUNCHER_LOCK_TIMEOUT_MS);
         // Without the lock another process is changing the folders. Starting what is there is all that is safe.
-        const bool is_ready = lock != NULL ? launcher_repair() : launcher_exists(L"current", LAUNCHER_APP);
+        const bool is_ready = lock != NULL ? launcher_repair() : install_exists(L"current", INSTALL_APP);
         if (!is_ready)
         {
-            launcher_unlock(lock);
+            install_unlock(lock);
             launcher_report(L"Capture Viewer's files are missing and there is no earlier version to go back to.\n\n"
                             L"Download it again and extract it over this folder. Your settings are kept.",
                             true);
@@ -379,12 +227,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous_instance, PWSTR argum
         {
             (void)launcher_roll_back(); // In case the launcher was closed before it could.
         }
-        char trial_version[LAUNCHER_VERSION_CAPACITY];
-        launcher_read_text(L"current", L"trial", trial_version, sizeof(trial_version));
+        char trial_version[INSTALL_VERSION_CAPACITY];
+        install_read_text(L"current", L"trial", trial_version, sizeof(trial_version));
         PROCESS_INFORMATION process;
         const bool is_started = launcher_start_app(&startup, &process);
         const DWORD start_error = GetLastError();
-        launcher_unlock(lock);
+        install_unlock(lock);
 
         if (is_started)
         {
@@ -401,17 +249,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous_instance, PWSTR argum
         // Counted only while the same version is still on trial: another window may have started it fine, or
         // another launcher may have replaced it.
         bool is_rolled_back = false;
-        lock = trial_version[0] != '\0' ? launcher_lock() : NULL;
+        lock = trial_version[0] != '\0' ? install_lock(LAUNCHER_LOCK_TIMEOUT_MS) : NULL;
         if (lock != NULL)
         {
-            char current_version[LAUNCHER_VERSION_CAPACITY];
-            launcher_read_text(L"current", L"trial", current_version, sizeof(current_version));
+            char current_version[INSTALL_VERSION_CAPACITY];
+            install_read_text(L"current", L"trial", current_version, sizeof(current_version));
             if (lstrcmpA(current_version, trial_version) == 0)
             {
-                launcher_write_text(L"current", L"trial_failures", "x", true);
+                // A folder that cannot be written cannot be updated either, so there is no trial to count.
+                (void)install_write_text(L"current", L"trial_failures", "x", true);
                 is_rolled_back = launcher_roll_back();
             }
-            launcher_unlock(lock);
+            install_unlock(lock);
         }
         if (is_rolled_back)
         {
