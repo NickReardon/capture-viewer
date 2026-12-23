@@ -57,8 +57,10 @@ typedef struct Settings
     bool retest_slow_modes; // One-shot: forget this device's slow marks (ADR 0007). The settings diff clears it.
     // One-shot from the overlay: the user undid the automatic switch to full range (ADR 0008).
     bool range_switch_undone;
-    bool check_for_updates; // Issue #87. Once a day.
-    // One-shots from the update notice. The settings diff clears them.
+    bool check_for_updates;    // On launch (issue #87).
+    bool update_popup_visible; // Opens when a check finds a newer version. Not saved.
+    // One-shots from the update controls. The settings diff clears them.
+    bool check_for_updates_now; // Works with check_for_updates off too.
     bool open_release_page;
     bool install_update;
     bool restart_to_update;
@@ -187,9 +189,8 @@ struct SettingsStore
     SlowMode* slow_modes;
     int slow_mode_count;
     int slow_mode_capacity;
-    // Update check (issue #87). The newest version is kept so a restart shows the notice without asking again.
-    Sint64 last_update_check_seconds; // Unix time of the last check that got an answer. 0 = never.
-    ReleaseVersion newest_release;    // Unknown until a check finds one.
+    // Kept so the overlay offers an update without a connection too (issue #87). Unknown until a check finds one.
+    ReleaseVersion newest_release;
     bool is_dirty;
     Uint64 last_change_ns;
     // The file contents as this instance last loaded or saved them, the base of the merge on save.
@@ -382,6 +383,8 @@ typedef struct OverlayStatus
     const char* available_version;    // A newer release than this build. Empty = none known.
     UpdateState update_state;
     const char* update_error;         // Why the last install failed. Empty = it did not.
+    bool is_checking_for_updates;
+    const char* update_check_message; // Result of the last check. Empty = none yet.
 } OverlayStatus;
 
 // store is NULL when persistence is off for this launch.
@@ -390,6 +393,8 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
 // The log panel (issue #79): the newest lines from every channel, with level and text filters. Its close
 // button clears settings->log_panel_visible.
 void settings_draw_log_panel(Settings* settings);
+// Offers the newer version, with the overlay hidden too. Closing it clears settings->update_popup_visible.
+void settings_draw_update_popup(Settings* settings, const OverlayStatus* status);
 // Shown for a few seconds after range detection switches to full range while the overlay is hidden.
 // Takes no input.
 void settings_draw_range_hint(void);

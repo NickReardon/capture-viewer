@@ -1029,7 +1029,6 @@ static void test_settings_round_trip(void)
     settings.exclusive_fullscreen = true;
     settings.ui_scale = 1.5f;
     settings.check_for_updates = false;
-    store.last_update_check_seconds = 1766448000;
     store.newest_release = (ReleaseVersion){1, 20, 3};
     SDL_strlcpy(settings.screenshot_folder, "D:/Shots", sizeof(settings.screenshot_folder));
     settings.scaling.filter = RENDER_FILTER_FSR1;
@@ -1088,7 +1087,7 @@ static void test_settings_round_trip(void)
     EXPECT_TRUE(!loaded.audio_input_follows_camera && !loaded.overlay_visible);
     EXPECT_TRUE(loaded.fullscreen && loaded.exclusive_fullscreen);
     EXPECT_NEAR(loaded.ui_scale, 1.5, 1e-6);
-    EXPECT_TRUE(!loaded.check_for_updates && loaded_store.last_update_check_seconds == 1766448000);
+    EXPECT_TRUE(!loaded.check_for_updates);
     EXPECT_TRUE(update_compare_versions(&loaded_store.newest_release, &(ReleaseVersion){1, 20, 3}) == 0);
     EXPECT_TRUE(SDL_strcmp(loaded.screenshot_folder, "D:/Shots") == 0);
     EXPECT_TRUE(loaded.scaling.filter == RENDER_FILTER_FSR1 && loaded.scaling.fit_mode == RENDER_FIT_MODE_INTEGER);
@@ -2007,7 +2006,7 @@ static bool read_release(int http_status, const char* body, ReleaseVersion* out_
     return result.succeeded;
 }
 
-// The update check's version rules, schedule and reading of GitHub's answer (issue #87). No network.
+// The update check's version rules and reading of GitHub's answer (issue #87). No network.
 static void test_update_check(void)
 {
     ReleaseVersion version = {7, 7, 7};
@@ -2041,11 +2040,6 @@ static void test_update_check(void)
     EXPECT_TRUE(!read_release(200, "[]", &newest));
     EXPECT_TRUE(!read_release(200, "{\"tag_name\": 2}", &newest));
     EXPECT_TRUE(!read_release(200, "{\"tag_name\": \"nightly\"}", &newest));
-
-    const Sint64 now = 1766448000;
-    EXPECT_TRUE(update_check_is_due(now, 0));
-    EXPECT_TRUE(!update_check_is_due(now, now) && !update_check_is_due(now, now - 86399));
-    EXPECT_TRUE(update_check_is_due(now, now - 86400) && update_check_is_due(now, now + 1));
 }
 
 #ifdef CAPTURE_VIEWER_REQUIRE_LGPL_FFMPEG

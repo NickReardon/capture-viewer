@@ -1558,7 +1558,6 @@ static cJSON* settings_store_to_tree(const SettingsStore* store, const Settings*
         cJSON_AddBoolToObject(root, "temporal_denoise", settings->scaling.temporal_denoise) != NULL &&
         cJSON_AddNumberToObject(root, "temporal_strength", (double)settings->scaling.temporal_strength) != NULL &&
         cJSON_AddBoolToObject(root, "check_for_updates", settings->check_for_updates) != NULL &&
-        cJSON_AddNumberToObject(root, "last_update_check", (double)store->last_update_check_seconds) != NULL &&
         cJSON_AddStringToObject(root, "newest_release", newest_release) != NULL &&
         cJSON_AddNumberToObject(root, "profile_use_counter", (double)store->use_counter) != NULL;
     cJSON* profiles = built ? cJSON_AddArrayToObject(root, "profiles") : NULL;
@@ -1850,11 +1849,6 @@ static bool settings_store_from_json(SettingsStore* store, Settings* settings, c
         settings->scaling.temporal_strength = (float)temporal_strength;
     }
     settings_json_read_bool(root, "check_for_updates", &settings->check_for_updates);
-    double last_update_check = 0.0;
-    if (settings_json_read_number(root, "last_update_check", 0.0, 9007199254740992.0, &last_update_check))
-    {
-        store->last_update_check_seconds = (Sint64)last_update_check;
-    }
     char newest_release[RELEASE_VERSION_TEXT_CAPACITY] = "";
     settings_json_read_string(root, "newest_release", newest_release, sizeof(newest_release));
     if (newest_release[0] != '\0' && !update_parse_version(newest_release, &store->newest_release))
@@ -2893,24 +2887,22 @@ static void overlay_draw_update_notice(Settings* settings, const OverlayStatus* 
     if (status->update_state == UPDATE_STATE_INSTALLED)
     {
         igTextColored(notice_color, "Version %s is installed and runs from the next start.", status->available_version);
-        igSameLine(0.0f, -1.0f);
-        if (igSmallButton("Restart now"))
+        if (igButton("Restart now", overlay_zero_size))
         {
             settings->restart_to_update = true;
         }
         return;
     }
-    igTextColored(notice_color, "Version %s is available.", status->available_version);
-    igSameLine(0.0f, -1.0f);
+    igTextColored(notice_color, "Version %s is available. This is version %s.", status->available_version, status->app_version);
     if (status->update_state == UPDATE_STATE_INSTALLABLE)
     {
-        if (igSmallButton(status->update_error[0] != '\0' ? "Try again" : "Install"))
+        if (igButton(status->update_error[0] != '\0' ? "Try again" : "Update", overlay_zero_size))
         {
             settings->install_update = true;
         }
         igSameLine(0.0f, -1.0f);
     }
-    if (igSmallButton("Open release page"))
+    if (igButton("Open release page", overlay_zero_size))
     {
         settings->open_release_page = true;
     }
@@ -2919,6 +2911,49 @@ static void overlay_draw_update_notice(Settings* settings, const OverlayStatus* 
         const ImVec4_c warning_color = {1.0f, 0.75f, 0.2f, 1.0f};
         igTextColored(warning_color, "%s", status->update_error);
     }
+}
+
+static void overlay_draw_update_controls(Settings* settings, const OverlayStatus* status)
+{
+    igCheckbox("Check for updates on launch", &settings->check_for_updates);
+    igBeginDisabled(status->is_checking_for_updates || status->update_state == UPDATE_STATE_INSTALLING ||
+                    status->update_state == UPDATE_STATE_INSTALLED);
+    if (igButton("Check now", overlay_zero_size))
+    {
+        settings->check_for_updates_now = true;
+    }
+    igEndDisabled();
+    igSameLine(0.0f, -1.0f);
+    igAlignTextToFramePadding();
+    igText("This is version %s. %s", status->app_version,
+           status->is_checking_for_updates ? "Checking..." : status->update_check_message);
+    igTextDisabled("The check asks GitHub for the newest release. Installing needs a click.");
+}
+
+void settings_draw_update_popup(Settings* settings, const OverlayStatus* status)
+{
+    const ImGuiViewport* viewport = igGetMainViewport();
+    const float margin = OVERLAY_EDGE_MARGIN * overlay_scale();
+    // Bottom right, away from the settings overlay at the top left.
+    const ImVec2_c position = {viewport->WorkPos.x + viewport->WorkSize.x - margin,
+                               viewport->WorkPos.y + viewport->WorkSize.y - margin};
+    const ImVec2_c pivot = {1.0f, 1.0f};
+    igSetNextWindowPos(position, ImGuiCond_Appearing, pivot);
+    igSetNextWindowBgAlpha(0.88f);
+    // No focus on appearing, so keys and an open text field stay where they were.
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse |
+                                   ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings;
+    if (igBegin("Update", &settings->update_popup_visible, flags))
+    {
+        overlay_draw_update_notice(settings, status);
+        igCheckbox("Check for updates on launch", &settings->check_for_updates);
+        if (igButton(status->update_state == UPDATE_STATE_INSTALLING || status->update_state == UPDATE_STATE_INSTALLED ? "Close" : "Not now",
+                     overlay_zero_size))
+        {
+            settings->update_popup_visible = false;
+        }
+    }
+    igEnd();
 }
 
 static void overlay_draw_status(const OverlayStatus* status)
@@ -3217,7 +3252,7 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
     if (igBegin("Capture Viewer", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse))
     {
         igPushItemWidth(360.0f * overlay_scale());
-        if (status->available_version[0] != '\0')
+        if (status->available_version[0] != '\0' && !settings->update_popup_visible)
         {
             overlay_draw_update_notice(settings, status);
         }
@@ -3243,9 +3278,7 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
         igSeparatorText("Screenshots");
         overlay_draw_screenshot_controls(settings);
         igSeparatorText("Updates");
-        igCheckbox("Check for updates once a day", &settings->check_for_updates);
-        igTextDisabled("This is version %s. The check asks GitHub for the newest release. Installing needs a click.",
-                       status->app_version);
+        overlay_draw_update_controls(settings, status);
         igSeparatorText("Status");
         overlay_draw_status(status);
         if (igButton(settings->log_panel_visible ? "Hide log" : "Show log", overlay_zero_size))

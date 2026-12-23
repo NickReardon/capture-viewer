@@ -26,7 +26,6 @@
 #define UPDATE_ACCEPT "Accept: application/vnd.github+json"
 // Release notes make up most of the answer. GitHub caps them at 125,000 characters.
 #define UPDATE_RESPONSE_CAPACITY ((size_t)1024 * 1024)
-#define UPDATE_INTERVAL_SECONDS ((Sint64)24 * 60 * 60)
 #define UPDATE_VERSION_PART_MAX 65535
 
 // Versions
@@ -115,12 +114,6 @@ void update_read_release_response(int http_status, const char* body, size_t body
         SDL_strlcpy(out_result->error, "GitHub's answer has no release version this build can read", sizeof(out_result->error));
     }
     cJSON_Delete(root);
-}
-
-bool update_check_is_due(Sint64 now_seconds, Sint64 last_check_seconds)
-{
-    return last_check_seconds <= 0 || now_seconds < last_check_seconds ||
-           now_seconds - last_check_seconds >= UPDATE_INTERVAL_SECONDS;
 }
 
 // Request. Runs on the worker thread, blocking. Returns false with a message in error when no complete answer

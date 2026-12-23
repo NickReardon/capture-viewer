@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 # The only place the version is set. Release tags are this version with a leading v.
-project(capture_viewer VERSION 0.2.2 LANGUAGES C CXX)
+project(capture_viewer VERSION 0.2.3 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -341,7 +341,7 @@ if(BUILD_TESTING)
         ENVIRONMENT "${replay_run_environment}"
         SKIP_REGULAR_EXPRESSION "No GPU device on this machine"
     )
-    # The update notice (issue #87) in the overlay, for a made-up newer release. No network.
+    # The update popup (issue #87) over the overlay, for a made-up newer release. No network.
     add_test(NAME capture_viewer_update_notice
         COMMAND ${CMAKE_COMMAND} -DAPP=$<TARGET_FILE:capture_viewer>
             -DREPLAY_FILE=${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replay_nv12_64x36_30fps_tone.avi
