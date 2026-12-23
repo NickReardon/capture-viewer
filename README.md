@@ -19,7 +19,9 @@ C17 · SDL3 (window, input, camera capture, audio, GPU) · FFmpeg libavcodec (MJ
 
 ## Status
 
-Pre-code. Live status is in [milestones](https://github.com/NickReardon/capture-viewer/milestones) and [issues](https://github.com/NickReardon/capture-viewer/issues). See `docs/design.md` for the full design and build plan, and `docs/adr/` for the reasoning behind major decisions.
+Usable on Windows, with ready-made [downloads](#download). Linux works when [built from source](#building). macOS is untested. HDR (10-bit) capture is not supported yet, and the targets above describe where the project is going.
+
+Planned work is in [milestones](https://github.com/NickReardon/capture-viewer/milestones) and [issues](https://github.com/NickReardon/capture-viewer/issues). `docs/adr/` holds the reasoning behind major decisions.
 
 ## Contributing
 
