@@ -26,6 +26,7 @@ void settings_set_defaults(Settings* settings)
     settings->scaling.deblock_strength = RENDER_DEBLOCK_STRENGTH_DEFAULT;
     settings->scaling.temporal_strength = RENDER_TEMPORAL_STRENGTH_DEFAULT;
     settings->ui_scale = 1.0f;
+    settings->check_for_updates = true;
     picture_adjustments_set_defaults(&settings->picture);
     settings->active_profile_index = -1;
 }
@@ -514,6 +515,7 @@ const char* const command_line_usage =
     "                               unless --run-seconds is longer\n"
     "  --screenshot-after <s>       Seconds after the mode opens before either screenshot (default 3)\n"
     "  --dump-yuv <prefix>          With --screenshot, also write the raw luma and CbCr planes\n"
+    "  --assume-release <x.y.z>     Test: act as if this version were the newest release\n"
     "  --help                       Show this text\n"
     "Exit codes: 0 ok, 1 startup failure, 2 bad arguments or no matching device or mode,\n"
     "            3 mode delivered under 80% of its frame rate, 4 no frames or screenshot failed\n";
@@ -723,6 +725,7 @@ static bool settings_option_takes_value(const char* argument)
         "--device", "--mode", "--range", "--matrix", "--audio-delay", "--filter", "--fit", "--deblock", "--deblock-strength",
         "--temporal-denoise", "--sharpen", "--run-seconds", "--run-recoveries",
         "--screenshot", "--screenshot-window", "--screenshot-after", "--dump-yuv", "--input-frame", "--replay", "--replay-end",
+        "--assume-release",
     };
     for (size_t option_index = 0; option_index < SDL_arraysize(options_with_values); ++option_index)
     {
@@ -882,6 +885,10 @@ bool settings_parse_command_line(int argc, char** argv, CommandLineOptions* out_
         {
             is_valid = SDL_strlcpy(out_options->replay_path, value, sizeof(out_options->replay_path)) <
                        sizeof(out_options->replay_path);
+        }
+        else if (SDL_strcmp(argument, "--assume-release") == 0)
+        {
+            is_valid = update_parse_version(value, &out_options->assumed_release);
         }
         else if (SDL_strcmp(argument, "--replay-end") == 0)
         {
@@ -1269,6 +1276,7 @@ void settings_store_apply_changes(SettingsStore* store, Settings* settings, cons
     if (settings->audio_input_follows_camera != previous->audio_input_follows_camera ||
         settings->overlay_visible != previous->overlay_visible || settings->fullscreen != previous->fullscreen ||
         settings->exclusive_fullscreen != previous->exclusive_fullscreen || settings->ui_scale != previous->ui_scale ||
+        settings->check_for_updates != previous->check_for_updates ||
         !render_scaling_equals(&settings->scaling, &previous->scaling) ||
         SDL_strcmp(settings->screenshot_folder, previous->screenshot_folder) != 0)
     {
@@ -1522,6 +1530,8 @@ static cJSON* settings_profile_to_json(const DeviceProfile* profile)
 // Returns the file contents as a tree, freed with cJSON_Delete, or NULL when out of memory.
 static cJSON* settings_store_to_tree(const SettingsStore* store, const Settings* settings)
 {
+    char newest_release[RELEASE_VERSION_TEXT_CAPACITY];
+    update_format_version(&store->newest_release, newest_release, sizeof(newest_release));
     cJSON* root = cJSON_CreateObject();
     if (root == NULL)
     {
@@ -1546,6 +1556,9 @@ static cJSON* settings_store_to_tree(const SettingsStore* store, const Settings*
         cJSON_AddNumberToObject(root, "deblock_strength", (double)settings->scaling.deblock_strength) != NULL &&
         cJSON_AddBoolToObject(root, "temporal_denoise", settings->scaling.temporal_denoise) != NULL &&
         cJSON_AddNumberToObject(root, "temporal_strength", (double)settings->scaling.temporal_strength) != NULL &&
+        cJSON_AddBoolToObject(root, "check_for_updates", settings->check_for_updates) != NULL &&
+        cJSON_AddNumberToObject(root, "last_update_check", (double)store->last_update_check_seconds) != NULL &&
+        cJSON_AddStringToObject(root, "newest_release", newest_release) != NULL &&
         cJSON_AddNumberToObject(root, "profile_use_counter", (double)store->use_counter) != NULL;
     cJSON* profiles = built ? cJSON_AddArrayToObject(root, "profiles") : NULL;
     if (profiles == NULL)
@@ -1834,6 +1847,18 @@ static bool settings_store_from_json(SettingsStore* store, Settings* settings, c
     if (settings_json_read_number(root, "temporal_strength", 0.0, 1.0, &temporal_strength))
     {
         settings->scaling.temporal_strength = (float)temporal_strength;
+    }
+    settings_json_read_bool(root, "check_for_updates", &settings->check_for_updates);
+    double last_update_check = 0.0;
+    if (settings_json_read_number(root, "last_update_check", 0.0, 9007199254740992.0, &last_update_check))
+    {
+        store->last_update_check_seconds = (Sint64)last_update_check;
+    }
+    char newest_release[RELEASE_VERSION_TEXT_CAPACITY] = "";
+    settings_json_read_string(root, "newest_release", newest_release, sizeof(newest_release));
+    if (newest_release[0] != '\0' && !update_parse_version(newest_release, &store->newest_release))
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings field 'newest_release' is '%s', not a version, ignored", newest_release);
     }
     double counter = 0.0;
     if (settings_json_read_number(root, "profile_use_counter", 0.0, 9007199254740992.0, &counter))
@@ -2856,6 +2881,17 @@ static void overlay_draw_range_switch_notice(Settings* settings)
     }
 }
 
+static void overlay_draw_update_notice(Settings* settings, const OverlayStatus* status)
+{
+    const ImVec4_c notice_color = {0.45f, 0.8f, 1.0f, 1.0f};
+    igTextColored(notice_color, "Version %s is available.", status->available_version);
+    igSameLine(0.0f, -1.0f);
+    if (igSmallButton("Open release page"))
+    {
+        settings->open_release_page = true;
+    }
+}
+
 static void overlay_draw_status(const OverlayStatus* status)
 {
     igText("Capture: %s", status->capture_state);
@@ -3128,6 +3164,10 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
     if (igBegin("Capture Viewer", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse))
     {
         igPushItemWidth(360.0f * overlay_scale());
+        if (status->available_version[0] != '\0')
+        {
+            overlay_draw_update_notice(settings, status);
+        }
         igSeparatorText("Video");
         overlay_draw_video_controls(settings, catalog, store, status->slow_mode_count);
         igSeparatorText("Audio");
@@ -3149,6 +3189,10 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
         overlay_draw_window_controls(settings);
         igSeparatorText("Screenshots");
         overlay_draw_screenshot_controls(settings);
+        igSeparatorText("Updates");
+        igCheckbox("Check for updates once a day", &settings->check_for_updates);
+        igTextDisabled("This is version %s. The check asks GitHub for the newest release and installs nothing.",
+                       status->app_version);
         igSeparatorText("Status");
         overlay_draw_status(status);
         if (igButton(settings->log_panel_visible ? "Hide log" : "Show log", overlay_zero_size))

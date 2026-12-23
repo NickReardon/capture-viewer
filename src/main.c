@@ -9,6 +9,7 @@
 #include "render.h"
 #include "settings.h"
 #include "ui_backend.h"
+#include "update.h"
 
 #if !defined(_WIN32)
 #include "app_icon_pixels.h"
@@ -61,6 +62,9 @@ typedef struct AutoModeProbe
 
 // Long enough to read, short enough not to sit over the game.
 #define MODE_NOTICE_NS (4 * SDL_NS_PER_SECOND)
+
+// After a failed update check. One that got an answer waits a day (update_check_is_due).
+#define UPDATE_RETRY_NS ((Uint64)3600 * SDL_NS_PER_SECOND)
 
 // Long enough to average out a slow start, short enough that a bad pick is replaced quickly.
 #define AUTO_MODE_PROBE_SECONDS 3u
@@ -146,6 +150,9 @@ typedef struct App
     // Corner notice for screenshot results (issue #14).
     char screenshot_notice[COMMAND_LINE_PATH_CAPACITY + 64];
     Uint64 screenshot_notice_until_ns; // 0 = not shown.
+    // Update notice (issue #87).
+    Uint64 next_update_attempt_ns; // Earliest next check after a failed one.
+    Uint64 update_notice_until_ns; // Corner notice for a hidden overlay. 0 = not shown.
     // Hover controls (issue #49): shown while the mouse moves, until then.
     Uint64 hover_controls_until_ns; // 0 = hidden.
     HoverControlsAction hover_controls_action;
@@ -167,6 +174,7 @@ typedef struct App
     CaptureDeviceClaim device_claim; // The video device this instance has open, so others leave it alone.
     Uint64 claims_checked_ns;        // When CameraEntry.is_claimed_elsewhere was last refreshed.
     int exit_code;
+    ReleaseVersion version; // This build's own.
 } App;
 
 // Helpers
@@ -604,6 +612,17 @@ static void app_apply_ui_scale(App* app)
     app->window_needs_redraw = true;
 }
 
+static void app_open_release_page(const App* app)
+{
+    char url[RELEASE_PAGE_URL_CAPACITY];
+    update_release_page_url(&app->store.newest_release, url, sizeof(url));
+    LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Opening %s", url);
+    if (!SDL_OpenURL(url))
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "SDL_OpenURL failed: %s", SDL_GetError());
+    }
+}
+
 // Settings diff (ADR 0005). Every side effect of a settings change happens here.
 
 static void settings_apply_changes(App* app)
@@ -652,6 +671,12 @@ static void settings_apply_changes(App* app)
                 app->capture_reconfigure_pending = true;
             }
         }
+    }
+
+    if (settings->open_release_page)
+    {
+        settings->open_release_page = false;
+        app_open_release_page(app);
     }
 
     if (settings->camera_id != previous->camera_id ||
@@ -1611,6 +1636,67 @@ static void app_overlay_draw(SDL_GPUCommandBuffer* command_buffer, SDL_GPURender
 }
 
 // Returns true when the frame needs another attempt soon because the swapchain was busy.
+// Update check (issue #87)
+
+static bool app_is_update_available(const App* app)
+{
+    return app->settings.check_for_updates && update_compare_versions(&app->store.newest_release, &app->version) > 0;
+}
+
+// Takes the result of a check that ended and shows the notice when it found a newer version.
+static void app_finish_update_check(App* app, const UpdateCheckResult* result)
+{
+    if (!result->succeeded)
+    {
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Update check failed: %s", result->error);
+        app->next_update_attempt_ns = SDL_GetTicksNS() + UPDATE_RETRY_NS;
+        return;
+    }
+    SDL_Time now = 0;
+    SDL_GetCurrentTime(&now);
+    app->store.last_update_check_seconds = SDL_NS_TO_SECONDS(now);
+    app->store.newest_release = result->newest;
+    settings_store_mark_dirty(&app->store, SDL_GetTicksNS());
+    if (!app_is_update_available(app))
+    {
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Update check: no newer release than %s", CAPTURE_VIEWER_VERSION);
+        return;
+    }
+    char newest[RELEASE_VERSION_TEXT_CAPACITY];
+    update_format_version(&app->store.newest_release, newest, sizeof(newest));
+    LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Version %s is available, this is %s", newest, CAPTURE_VIEWER_VERSION);
+    app->window_needs_redraw = true;
+    if (!app->settings.overlay_visible)
+    {
+        app->update_notice_until_ns = SDL_GetTicksNS() + MODE_NOTICE_NS;
+    }
+}
+
+static void app_advance_update_check(App* app)
+{
+    UpdateCheckResult result;
+    if (update_check_take_result(&result))
+    {
+        app_finish_update_check(app, &result);
+    }
+    // Without a settings file, such as in scripted launches, there is no check: nothing would limit it to one a day.
+    if (app->store.path[0] == '\0' || !app->settings.check_for_updates || update_check_is_running() ||
+        SDL_GetTicksNS() < app->next_update_attempt_ns)
+    {
+        return;
+    }
+    SDL_Time now = 0;
+    if (!SDL_GetCurrentTime(&now) || !update_check_is_due(SDL_NS_TO_SECONDS(now), app->store.last_update_check_seconds))
+    {
+        return;
+    }
+    if (!update_check_start())
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Update check did not start: %s", SDL_GetError());
+        app->next_update_attempt_ns = SDL_GetTicksNS() + UPDATE_RETRY_NS;
+    }
+}
+
 static bool app_draw(App* app)
 {
     ColorRange range;
@@ -1628,10 +1714,17 @@ static bool app_draw(App* app)
         LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Range switch hint shown while the overlay is hidden");
     }
     const bool draw_screenshot_notice = app->screenshot_notice_until_ns != 0;
+    // The screenshot notice has the same corner and answers something the user did, so it goes first.
+    const bool draw_update_notice = app->update_notice_until_ns != 0 && !app->settings.overlay_visible && !draw_screenshot_notice;
+    char available_version[RELEASE_VERSION_TEXT_CAPACITY] = "";
+    if (app_is_update_available(app))
+    {
+        update_format_version(&app->store.newest_release, available_version, sizeof(available_version));
+    }
     const bool draw_no_signal = app->is_signal_lost || app->recovery.is_active;
     const bool draw_hover_controls = app->hover_controls_until_ns != 0;
     const bool draw_overlay = app->settings.overlay_visible || app->settings.log_panel_visible || draw_range_hint ||
-                              draw_screenshot_notice || draw_mode_notice || draw_no_signal || draw_hover_controls;
+                              draw_screenshot_notice || draw_update_notice || draw_mode_notice || draw_no_signal || draw_hover_controls;
     PROFILE_ZONE_BEGIN(overlay_zone, "Build overlay");
     if (draw_overlay)
     {
@@ -1678,6 +1771,8 @@ static bool app_draw(App* app)
         status.effective_matrix = matrix;
         status.range_switched_by_detection = app->range_switched_by_detection;
         status.eyedropper_message = app->eyedropper_message;
+        status.app_version = CAPTURE_VIEWER_VERSION;
+        status.available_version = available_version;
         settings_draw_overlay(&app->settings, &app->catalog, app->store.path[0] != '\0' ? &app->store : NULL, &status);
     }
     if (app->settings.log_panel_visible)
@@ -1709,6 +1804,12 @@ static bool app_draw(App* app)
     if (draw_screenshot_notice)
     {
         settings_draw_corner_notice("Screenshot notice", app->screenshot_notice, true, 0.0f);
+    }
+    if (draw_update_notice)
+    {
+        char text[64];
+        SDL_snprintf(text, sizeof(text), "Version %s is available. F1 shows more.", available_version);
+        settings_draw_corner_notice("Update notice", text, true, 0.0f);
     }
     if (draw_overlay)
     {
@@ -1799,6 +1900,7 @@ static void app_shutdown(App* app)
         SDL_DestroyWindow(app->window);
         app->window = NULL;
     }
+    update_check_abandon();
     SDL_Quit();
 }
 
@@ -1848,6 +1950,7 @@ static bool app_init(App* app)
 
     app_load_quirks(app);
     settings_set_defaults(&app->settings);
+    update_parse_version(CAPTURE_VIEWER_VERSION, &app->version);
     if (!app->persistence_enabled)
     {
         LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Command line options given, saved settings are not read or written");
@@ -1977,6 +2080,11 @@ static void app_apply_command_line(App* app)
     {
         settings->scaling.sharpen = true;
         settings->scaling.sharpness_stops = options->sharpen_stops;
+    }
+    if (update_compare_versions(&options->assumed_release, &(ReleaseVersion){0}) > 0)
+    {
+        const UpdateCheckResult result = {.succeeded = true, .newest = options->assumed_release};
+        app_finish_update_check(app, &result);
     }
 }
 
@@ -2265,6 +2373,7 @@ static void app_run(App* app)
         settings_store_save_if_due(&app->store, &app->settings, SDL_GetTicksNS());
         PROFILE_ZONE_END(settings_zone);
         app_poll_window_screenshot(app);
+        app_advance_update_check(app);
         if (app->mode_notice_until_ns != 0 && SDL_GetTicksNS() >= app->mode_notice_until_ns)
         {
             // One more draw takes the notice off, even when no frames arrive.
@@ -2275,6 +2384,13 @@ static void app_run(App* app)
         {
             // One more draw takes the notice off, even when no frames arrive.
             app->screenshot_notice_until_ns = 0;
+            app->window_needs_redraw = true;
+        }
+
+        if (app->update_notice_until_ns != 0 && SDL_GetTicksNS() >= app->update_notice_until_ns)
+        {
+            // One more draw takes the notice off, even when no frames arrive.
+            app->update_notice_until_ns = 0;
             app->window_needs_redraw = true;
         }
 
