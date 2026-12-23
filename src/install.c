@@ -19,9 +19,7 @@
 
 #define INSTALL_APP_ID L"NickReardon.CaptureViewer"
 #define INSTALL_SWAP_LOCK_TIMEOUT_MS 30000
-#define INSTALL_MANIFEST_NAME "update_manifest.json"
-#define INSTALL_SIGNATURE_NAME "update_manifest.sig"
-#define INSTALL_MANIFEST_CAPACITY ((size_t)64 * 1024)
+#define INSTALL_PACKAGE_NAME_FORMAT "capture-viewer-%s-windows-x64.zip"
 #define INSTALL_STAGED_PACKAGE L"package.zip"
 #define INSTALL_UNPACK_TIMEOUT_MS 60000
 #define INSTALL_QUIRKS_MAX_SIZE ((Uint64)1024 * 1024)
@@ -246,14 +244,14 @@ bool install_is_bad_version(const ReleaseVersion* version)
 
 static bool install_hash(const void* data, size_t length, Uint8* out_hash)
 {
-    return length <= ULONG_MAX && BCryptHash(BCRYPT_SHA256_ALG_HANDLE, NULL, 0, (PUCHAR)data, (ULONG)length, out_hash, UPDATE_SHA256_SIZE) >= 0;
+    return length <= ULONG_MAX && BCryptHash(BCRYPT_SHA256_ALG_HANDLE, NULL, 0, (PUCHAR)data, (ULONG)length, out_hash, INSTALL_SHA256_SIZE) >= 0;
 }
 
-bool install_verify_signature(const void* data, size_t length, const void* signature, size_t signature_length,
-                              const InstallPublicKey* keys, int key_count)
+// The signature is INSTALL_SIGNATURE_SIZE bytes.
+static bool install_verify_signature(const void* data, size_t length, const void* signature, const InstallPublicKey* keys, int key_count)
 {
-    Uint8 hash[UPDATE_SHA256_SIZE];
-    if (signature_length != INSTALL_SIGNATURE_SIZE || !install_hash(data, length, hash))
+    Uint8 hash[INSTALL_SHA256_SIZE];
+    if (!install_hash(data, length, hash))
     {
         return false;
     }
@@ -276,6 +274,42 @@ bool install_verify_signature(const void* data, size_t length, const void* signa
         }
     }
     return is_valid;
+}
+
+bool install_verify_package(char* package, size_t* length, const ReleaseVersion* version, const InstallPublicKey* keys, int key_count)
+{
+    // A zip ends with the length of its comment, two bytes with the low one first, and the comment.
+    if (*length < INSTALL_SIGNATURE_SIZE + 2)
+    {
+        return false;
+    }
+    const size_t built_length = *length - INSTALL_SIGNATURE_SIZE;
+    char* comment_length = package + built_length - 2;
+    if (comment_length[0] != INSTALL_SIGNATURE_SIZE || comment_length[1] != 0)
+    {
+        return false;
+    }
+    comment_length[0] = 0;
+    Uint8 hash[INSTALL_SHA256_SIZE];
+    if (!install_hash(package, built_length, hash))
+    {
+        return false;
+    }
+    char text[INSTALL_SHA256_SIZE * 2 + 1];
+    char version_text[RELEASE_VERSION_TEXT_CAPACITY];
+    char checksum_line[sizeof(text) + 64];
+    for (int byte_index = 0; byte_index < INSTALL_SHA256_SIZE; ++byte_index)
+    {
+        SDL_snprintf(text + (size_t)byte_index * 2, 3, "%02x", hash[byte_index]);
+    }
+    update_format_version(version, version_text, sizeof(version_text));
+    SDL_snprintf(checksum_line, sizeof(checksum_line), "%s  " INSTALL_PACKAGE_NAME_FORMAT "\n", text, version_text);
+    if (!install_verify_signature(checksum_line, SDL_strlen(checksum_line), package + built_length, keys, key_count))
+    {
+        return false;
+    }
+    *length = built_length;
+    return true;
 }
 
 // Install
@@ -332,45 +366,6 @@ static bool install_write_staged_file(const wchar_t* name, const void* data, siz
     CloseHandle(handle);
     SetLastError(error);
     return is_written;
-}
-
-static bool install_fetch_manifest(const InstallSource* source, const ReleaseVersion* wanted, UpdateManifest* out_manifest, char* error,
-                                   size_t error_size)
-{
-    bool succeeded = false;
-    char* text = NULL;
-    char* signature = NULL;
-    size_t text_length = 0;
-    size_t signature_length = 0;
-    if (!source->fetch(source->user_data, wanted, INSTALL_MANIFEST_NAME, INSTALL_MANIFEST_CAPACITY, &text, &text_length, error, error_size) ||
-        !source->fetch(source->user_data, wanted, INSTALL_SIGNATURE_NAME, INSTALL_SIGNATURE_SIZE + 1, &signature, &signature_length, error,
-                       error_size))
-    {
-        goto cleanup;
-    }
-    // Nothing in the manifest is read before this.
-    if (!install_verify_signature(text, text_length, signature, signature_length, source->keys, source->key_count))
-    {
-        SDL_strlcpy(error, "The update's signature is not valid, so it was not installed.", error_size);
-        goto cleanup;
-    }
-    if (!update_parse_manifest(text, text_length, out_manifest))
-    {
-        SDL_strlcpy(error, "This version cannot read the update's description. Install it from the release page.", error_size);
-        goto cleanup;
-    }
-    // An old signed manifest served in place of the new one.
-    if (update_compare_versions(&out_manifest->version, wanted) != 0)
-    {
-        SDL_strlcpy(error, "The update's description is for another version, so it was not installed.", error_size);
-        goto cleanup;
-    }
-    succeeded = true;
-
-cleanup:
-    SDL_free(text);
-    SDL_free(signature);
-    return succeeded;
 }
 
 // Runs the tar.exe that is part of Windows since version 1803. It reads zip files, and leaves out paths that lead out
@@ -466,26 +461,28 @@ static bool install_keep_quirks(void)
 }
 
 // Downloads the release's zip, checks it and fills "staged" with the app's folder from it.
-static bool install_stage_package(const InstallSource* source, const UpdateManifest* manifest, char* error, size_t error_size)
+static bool install_stage_package(const InstallSource* source, const ReleaseVersion* wanted, char* error, size_t error_size)
 {
     bool succeeded = false;
     char* package = NULL;
     size_t length = 0;
-    Uint8 hash[UPDATE_SHA256_SIZE];
+    char version[RELEASE_VERSION_TEXT_CAPACITY];
+    char name[64];
     wchar_t package_path[INSTALL_PATH_CAPACITY];
     install_path(package_path, L"staged", INSTALL_STAGED_PACKAGE);
-    if (!source->fetch(source->user_data, &manifest->version, manifest->package_name, (size_t)manifest->package_size + 1, &package, &length,
-                       error, error_size))
+    update_format_version(wanted, version, sizeof(version));
+    SDL_snprintf(name, sizeof(name), INSTALL_PACKAGE_NAME_FORMAT, version);
+    if (!source->fetch(source->user_data, wanted, name, INSTALL_PACKAGE_CAPACITY, &package, &length, error, error_size))
     {
         goto cleanup;
     }
     // Nothing is unpacked before this.
-    if (length != manifest->package_size || !install_hash(package, length, hash) ||
-        SDL_memcmp(hash, manifest->package_sha256, sizeof(hash)) != 0)
+    if (!install_verify_package(package, &length, wanted, source->keys, source->key_count))
     {
-        SDL_strlcpy(error, "The update arrived damaged or changed, so it was not installed.", error_size);
+        SDL_strlcpy(error, "The update's signature is not valid, so it was not installed.", error_size);
         goto cleanup;
     }
+    install_step(source, "verified");
     if (!install_write_staged_file(INSTALL_STAGED_PACKAGE, package, length))
     {
         SDL_snprintf(error, error_size, "The update could not be written (error %lu).", GetLastError());
@@ -557,7 +554,6 @@ bool install_update(const InstallSource* source, const ReleaseVersion* own_versi
 {
     bool succeeded = false;
     bool owns_staged = false;
-    UpdateManifest manifest;
     wchar_t staged[INSTALL_PATH_CAPACITY];
     char version[RELEASE_VERSION_TEXT_CAPACITY];
     char installed[INSTALL_VERSION_CAPACITY];
@@ -593,12 +589,7 @@ bool install_update(const InstallSource* source, const ReleaseVersion* own_versi
         goto cleanup;
     }
     install_step(source, "created");
-    if (!install_fetch_manifest(source, wanted, &manifest, error, error_size))
-    {
-        goto cleanup;
-    }
-    install_step(source, "verified");
-    if (!install_stage_package(source, &manifest, error, error_size))
+    if (!install_stage_package(source, wanted, error, error_size))
     {
         goto cleanup;
     }

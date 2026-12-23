@@ -358,7 +358,7 @@ if(WIN32)
     if(POLICY CMP0207)
         cmake_policy(SET CMP0207 NEW)
     endif()
-    # The launcher is alone at the root, the app and everything it needs are in "current" (issue #89). That folder
+    # The launcher is at the root, the app and everything it needs are in "current" (issue #89). That folder
     # is flat, because an update unpacks it without folders (install_unpack in install.c).
     install(TARGETS capture_viewer_launcher RUNTIME DESTINATION .)
     # Every DLL the app loads at startup, found by reading the import tables. An unresolved one fails the install.
@@ -373,6 +373,8 @@ if(WIN32)
     set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION current)
     include(InstallRequiredSystemLibraries)
 
+    # Reads this build's crash dumps. Outside "current", so an update leaves it out.
+    install(FILES $<TARGET_PDB_FILE:capture_viewer> DESTINATION symbols OPTIONAL)
     install(FILES data/quirks.json LICENSE data/THIRD_PARTY_NOTICES.txt DESTINATION current)
     install(FILES ${cimgui_SOURCE_DIR}/LICENSE DESTINATION current RENAME license_cimgui.txt)
     install(FILES ${cimgui_SOURCE_DIR}/imgui/LICENSE.txt DESTINATION current RENAME license_imgui.txt)

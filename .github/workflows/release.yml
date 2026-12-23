@@ -1,9 +1,14 @@
 name: Release
 
 # Pushing a version tag such as v0.2.0 builds the Windows package and attaches it to a draft release. sign.yml
-# then waits for the owner's approval and adds the signature that lets the app install it as an update. The owner
-# checks the draft and publishes it by hand. Published releases and v* tags cannot be changed, so everything is
+# then waits for the owner's approval and puts the signature into the zip that lets the app install it as an update. The
+# owner checks the draft and publishes it by hand. Published releases and v* tags cannot be changed, so everything is
 # attached while the release is a draft. Its title says so until it is signed.
+#
+# The LGPL asks to offer FFmpeg's exact source with its DLLs. It has a release of its own per FFmpeg version, tagged
+# ffmpeg-<version>-<port version>, and data/THIRD_PARTY_NOTICES.txt links to it. After a change of FFmpeg's version, the
+# pull request's run makes the new source zip as the artifact "ffmpeg-source". The owner publishes it as a prerelease,
+# because the app's update check asks for the latest release and never gets a prerelease. Without it, a tag fails here.
 # Pull requests that touch the packaging build and check the same files, without any release.
 
 on:
@@ -12,10 +17,10 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - CMakeLists.txt
       - CMakePresets.json
       - data/THIRD_PARTY_NOTICES.txt
       - tools/check_release_package.ps1
-      - tools/update_signing.py
       - vcpkg.json
 
 permissions:
@@ -54,6 +59,24 @@ jobs:
           }
           "VERSION=$version" >> $env:GITHUB_ENV
 
+      - name: Check that FFmpeg's source is published
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          $match = Select-String -Path data/THIRD_PARTY_NOTICES.txt -Pattern '/capture-viewer/releases/tag/(ffmpeg-[0-9.]+-\d+)$'
+          if (-not $match) { throw 'data/THIRD_PARTY_NOTICES.txt does not link to a release with the FFmpeg source' }
+          $tag = $match.Matches[0].Groups[1].Value
+          "FFMPEG_TAG=$tag" >> $env:GITHUB_ENV
+          $published = gh release view $tag --json isDraft,isPrerelease,assets `
+            --jq "(.isDraft | not) and .isPrerelease and any(.assets[]; .name == \"$tag-source.zip\")"
+          if ($published -ne 'true') {
+            $message = "The prerelease $tag with $tag-source.zip is not published"
+            if ($env:REF_TYPE -eq 'tag') { throw $message }
+            "::warning::$message. A release needs it."
+          }
+          exit 0
+
       # Runs before VCPKG_ROOT is set, see ci.yml.
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
 
@@ -78,42 +101,45 @@ jobs:
       - name: Check the package
         run: ./tools/check_release_package.ps1 -Package "build/windows-package/capture-viewer-$env:VERSION-windows-x64.zip" -Version $env:VERSION
 
-      # The PDB reads crash dumps from this build. The FFmpeg source is what the LGPL asks to offer beside
-      # the DLLs: the archive vcpkg built from plus its port with the patches and build options.
-      - name: Collect the release files
+      - name: Collect the release's zip
         run: |
           $ErrorActionPreference = 'Stop'
           $assets = New-Item -ItemType Directory release-files
           Copy-Item "build/windows-package/capture-viewer-$env:VERSION-windows-x64.zip" $assets
-          Compress-Archive build/windows-package/capture_viewer.pdb "$assets/capture-viewer-$env:VERSION-symbols.zip"
+          Get-ChildItem $assets | Format-Table Name, Length
 
+      # The archive vcpkg built from plus its port with the patches and build options.
+      - name: Collect the FFmpeg source
+        run: |
+          $ErrorActionPreference = 'Stop'
           $archives = @(Get-ChildItem "$env:VCPKG_ROOT/downloads" -File -Filter 'ffmpeg-ffmpeg-*.tar.gz')
           $ports = @(Get-ChildItem "$env:VCPKG_ROOT/buildtrees/versioning_/versions/ffmpeg" -Directory)
           if ($archives.Count -ne 1 -or $ports.Count -ne 1) {
             throw "Expected one FFmpeg archive and one port, found $($archives.Count) and $($ports.Count)"
           }
-          $source = New-Item -ItemType Directory ffmpeg-source
+          $port = Get-Content "$($ports[0].FullName)/vcpkg.json" -Raw | ConvertFrom-Json
+          $tag = "ffmpeg-$($port.version)-$([int]$port.'port-version')"
+          if ($tag -cne $env:FFMPEG_TAG) {
+            throw "The build uses $tag, but data/THIRD_PARTY_NOTICES.txt links to $env:FFMPEG_TAG"
+          }
+          $source = New-Item -ItemType Directory "$tag-source"
           Copy-Item $archives[0].FullName $source
           Copy-Item $ports[0].FullName "$source/vcpkg-port" -Recurse
           Copy-Item vcpkg.json $source
-          Compress-Archive $source "$assets/capture-viewer-$env:VERSION-ffmpeg-source.zip"
-
-          # What sign.yml signs, so the app can check the zip it updates from.
-          python tools/update_signing.py manifest $assets $env:VERSION
-          if ($LASTEXITCODE -ne 0) { throw 'The update description could not be made' }
-
-          $sums = Get-ChildItem $assets -File | ForEach-Object {
-            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
-          }
-          # LF line endings, so sha256sum -c reads it.
-          [IO.File]::WriteAllText("$assets/SHA256SUMS.txt", ($sums -join "`n") + "`n")
-          Get-ChildItem $assets | Format-Table Name, Length
-          Get-Content "$assets/SHA256SUMS.txt"
+          $folder = New-Item -ItemType Directory ffmpeg-source
+          Compress-Archive $source "$folder/$tag-source.zip"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-files
           path: release-files
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ffmpeg-source
+          path: ffmpeg-source
           if-no-files-found: error
           retention-days: 7
 
@@ -131,10 +157,6 @@ jobs:
         with:
           name: release-files
           path: release-files
-
-      - name: Verify checksums
-        working-directory: release-files
-        run: sha256sum -c SHA256SUMS.txt
 
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:

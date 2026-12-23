@@ -32,11 +32,11 @@ try {
     }
     $folder = $topLevel[0].FullName
 
-    # The launcher is alone at the root. The app's folder is flat, because an update unpacks it without folders.
+    # The launcher and the PDB that reads crash dumps are outside the app's folder. That folder is flat, because an update unpacks it without folders.
     $appFolder = Join-Path $folder 'current'
     $rootNames = (Get-ChildItem $folder | Sort-Object Name).Name -join ', '
-    if ($rootNames -ne 'capture_viewer.exe, current') {
-        throw "Expected capture_viewer.exe and current at the root, found: $rootNames"
+    if ($rootNames -ne 'capture_viewer.exe, current, symbols') {
+        throw "Expected capture_viewer.exe, current and symbols at the root, found: $rootNames"
     }
     foreach ($name in 'capture_viewer.exe', 'SDL3.dll', 'vcruntime140.dll', 'quirks.json', 'LICENSE',
         'THIRD_PARTY_NOTICES.txt', 'license_cimgui.txt', 'license_cjson.txt', 'license_ffmpeg.txt',
@@ -62,8 +62,9 @@ try {
         throw 'An update would not unpack the same app files as the zip holds'
     }
 
-    if (Get-ChildItem $folder -Recurse -Filter *.pdb) {
-        throw 'The package contains a PDB'
+    $symbolNames = (Get-ChildItem (Join-Path $folder 'symbols')).Name -join ', '
+    if ($symbolNames -ne 'capture_viewer.pdb') {
+        throw "Expected only capture_viewer.pdb in symbols, found: $symbolNames"
     }
 
     $executable = Join-Path $folder 'capture_viewer.exe'

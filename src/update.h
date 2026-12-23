@@ -42,22 +42,6 @@ void update_read_release_response(int http_status, const char* body, size_t body
 // set back, counts as due.
 bool update_check_is_due(Sint64 now_seconds, Sint64 last_check_seconds);
 
-// The signed description of a release's zip (issue #82). install.c checks the signature first.
-#define UPDATE_PACKAGE_NAME_CAPACITY 64
-#define UPDATE_PACKAGE_MAX_SIZE ((Uint64)256 * 1024 * 1024)
-#define UPDATE_SHA256_SIZE 32
-
-typedef struct UpdateManifest
-{
-    ReleaseVersion version;
-    char package_name[UPDATE_PACKAGE_NAME_CAPACITY];
-    Uint64 package_size;
-    Uint8 package_sha256[UPDATE_SHA256_SIZE];
-} UpdateManifest;
-
-// Refuses the whole manifest when anything in it is not as expected.
-bool update_parse_manifest(const char* text, size_t length, UpdateManifest* out_manifest);
-
 #if defined(_WIN32)
 // One blocking HTTPS GET, following redirects to other HTTPS addresses. Fails unless the whole answer arrived and is
 // smaller than capacity. The caller frees *out_body with SDL_free. Logs nothing, any thread.

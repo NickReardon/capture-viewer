@@ -96,11 +96,8 @@ typedef struct TestRelease
 {
     char* package;
     size_t package_length;
-    char manifest[512];
-    Uint8 signature[INSTALL_SIGNATURE_SIZE + 1];
-    size_t signature_length;
-    const char* missing;   // Answers for this file fail, as with a lost connection.
-    const char* corrupted; // This file arrives with one bit changed.
+    bool is_missing;                // The download fails, as with a lost connection.
+    size_t corrupted_from_the_end; // This byte arrives with one bit changed, 1 = the last. 0 = none.
     int fetch_count;
     const char* stop_step; // NULL = run to the end.
     int stop_count;
@@ -129,31 +126,37 @@ static void hash_data(const void* data, size_t length, Uint8* out_hash)
 {
     BCRYPT_ALG_HANDLE algorithm = NULL;
     EXPECT_TRUE(BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, NULL, 0) >= 0);
-    EXPECT_TRUE(BCryptHash(algorithm, NULL, 0, (PUCHAR)data, (ULONG)length, out_hash, UPDATE_SHA256_SIZE) >= 0);
+    EXPECT_TRUE(BCryptHash(algorithm, NULL, 0, (PUCHAR)data, (ULONG)length, out_hash, INSTALL_SHA256_SIZE) >= 0);
     BCryptCloseAlgorithmProvider(algorithm, 0);
 }
 
-static void sign_release(TestRelease* release, const TestKey* key)
+// Appends the signature like tools/update_signing.py. The zip must be unsigned.
+static void sign_release(TestRelease* release, const char* version, const TestKey* key)
 {
-    Uint8 hash[UPDATE_SHA256_SIZE];
+    Uint8 hash[INSTALL_SHA256_SIZE];
+    char line[256];
     ULONG length = 0;
-    hash_data(release->manifest, SDL_strlen(release->manifest), hash);
-    EXPECT_TRUE(BCryptSignHash(key->handle, NULL, hash, sizeof(hash), release->signature, INSTALL_SIGNATURE_SIZE, &length, 0) >= 0);
-    release->signature_length = length;
+    hash_data(release->package, release->package_length, hash);
+    for (int byte_index = 0; byte_index < INSTALL_SHA256_SIZE; ++byte_index)
+    {
+        (void)SDL_snprintf(line + (size_t)byte_index * 2, 3, "%02x", hash[byte_index]);
+    }
+    SDL_strlcat(line, "  capture-viewer-", sizeof(line));
+    SDL_strlcat(line, version, sizeof(line));
+    SDL_strlcat(line, "-windows-x64.zip\n", sizeof(line));
+    hash_data(line, SDL_strlen(line), hash);
+    release->package = (char*)SDL_realloc(release->package, release->package_length + INSTALL_SIGNATURE_SIZE);
+    char* end = release->package + release->package_length;
+    EXPECT_TRUE(end[-1] == 0 && end[-2] == 0); // No comment yet.
+    end[-2] = INSTALL_SIGNATURE_SIZE;
+    EXPECT_TRUE(BCryptSignHash(key->handle, NULL, hash, sizeof(hash), (PUCHAR)end, INSTALL_SIGNATURE_SIZE, &length, 0) >= 0);
+    release->package_length += length;
 }
 
-static void write_manifest(TestRelease* release, const char* version)
+static void remove_signature(TestRelease* release)
 {
-    Uint8 hash[UPDATE_SHA256_SIZE];
-    char text[UPDATE_SHA256_SIZE * 2 + 1];
-    hash_data(release->package, release->package_length, hash);
-    for (int byte_index = 0; byte_index < UPDATE_SHA256_SIZE; ++byte_index)
-    {
-        (void)SDL_snprintf(text + (size_t)byte_index * 2, 3, "%02x", hash[byte_index]);
-    }
-    (void)SDL_snprintf(release->manifest, sizeof(release->manifest),
-                       "{\"format\": 1, \"version\": \"%s\", \"package\": {\"name\": \"" PACKAGE_NAME "\", \"size\": %d, \"sha256\": \"%s\"}}",
-                       version, (int)release->package_length, text);
+    release->package_length -= INSTALL_SIGNATURE_SIZE;
+    release->package[release->package_length - 2] = 0;
 }
 
 // Version 0.2.0 in a zip like the real one, made by the same tar.exe. With escapes, one path in it leads out of
@@ -198,8 +201,7 @@ static void make_release_with(TestRelease* release, const char* app_name, const 
         }
     }
     delete_folder(folder);
-    write_manifest(release, "0.2.0");
-    sign_release(release, &main_key);
+    sign_release(release, "0.2.0", &main_key);
 }
 
 static void make_release(TestRelease* release, const char* behavior)
@@ -216,37 +218,20 @@ static bool fetch_test_file(void* user_data, const ReleaseVersion* version, cons
                             size_t* out_length, char* error, size_t error_size)
 {
     TestRelease* release = (TestRelease*)user_data;
-    const void* data = NULL;
-    size_t length = 0;
     (void)version;
     ++release->fetch_count;
-    if (SDL_strcmp(name, "update_manifest.json") == 0)
-    {
-        data = release->manifest;
-        length = SDL_strlen(release->manifest);
-    }
-    else if (SDL_strcmp(name, "update_manifest.sig") == 0)
-    {
-        data = release->signature;
-        length = release->signature_length;
-    }
-    else if (SDL_strcmp(name, PACKAGE_NAME) == 0)
-    {
-        data = release->package;
-        length = release->package_length;
-    }
-    if (data == NULL || length >= capacity || (release->missing != NULL && SDL_strcmp(name, release->missing) == 0))
+    if (SDL_strcmp(name, PACKAGE_NAME) != 0 || release->package_length >= capacity || release->is_missing)
     {
         SDL_strlcpy(error, "not available", error_size);
         return false;
     }
-    *out_body = (char*)SDL_malloc(length + 1);
-    SDL_memcpy(*out_body, data, length);
-    if (release->corrupted != NULL && SDL_strcmp(name, release->corrupted) == 0)
+    *out_body = (char*)SDL_malloc(release->package_length);
+    SDL_memcpy(*out_body, release->package, release->package_length);
+    if (release->corrupted_from_the_end > 0)
     {
-        (*out_body)[length / 2] ^= 1;
+        (*out_body)[release->package_length - release->corrupted_from_the_end] ^= 1;
     }
-    *out_length = length;
+    *out_length = release->package_length;
     return true;
 }
 
@@ -330,17 +315,36 @@ static DWORD run_launcher(void)
 static void test_signature(void)
 {
     const InstallPublicKey keys[] = {main_key.public_key, spare_key.public_key};
+    const ReleaseVersion version = {0, 2, 0};
     static TestRelease release;
     make_release(&release, "exit 0");
-    const size_t length = SDL_strlen(release.manifest);
-    EXPECT_TRUE(install_verify_signature(release.manifest, length, release.signature, INSTALL_SIGNATURE_SIZE, keys, 2));
-    EXPECT_TRUE(!install_verify_signature(release.manifest, length - 1, release.signature, INSTALL_SIGNATURE_SIZE, keys, 2));
-    EXPECT_TRUE(!install_verify_signature(release.manifest, length, release.signature, INSTALL_SIGNATURE_SIZE - 1, keys, 2));
-    EXPECT_TRUE(!install_verify_signature(release.manifest, length, release.signature, 0, keys, 2));
-    EXPECT_TRUE(!install_verify_signature(release.manifest, length, release.signature, INSTALL_SIGNATURE_SIZE, keys, 0));
-    EXPECT_TRUE(!install_verify_signature(release.manifest, length, release.signature, INSTALL_SIGNATURE_SIZE, &keys[1], 1));
-    SDL_zeroa(release.signature);
-    EXPECT_TRUE(!install_verify_signature(release.manifest, length, release.signature, INSTALL_SIGNATURE_SIZE, keys, 2));
+    const size_t signed_length = release.package_length;
+    char* copy = (char*)SDL_malloc(signed_length);
+
+    // Taking the signature off leaves the zip as it was built.
+    size_t length = signed_length;
+    SDL_memcpy(copy, release.package, signed_length);
+    EXPECT_TRUE(install_verify_package(copy, &length, &version, keys, 2) && length == signed_length - INSTALL_SIGNATURE_SIZE);
+    EXPECT_TRUE(copy[length - 2] == 0 && SDL_memcmp(copy, release.package, length - 2) == 0);
+    // Without its signature it is refused, and so is every short length.
+    EXPECT_TRUE(!install_verify_package(copy, &length, &version, keys, 2));
+    for (length = 0; length < 200;)
+    {
+        const size_t short_length = length;
+        SDL_memcpy(copy, release.package, signed_length);
+        EXPECT_TRUE(!install_verify_package(copy, &length, &version, keys, 2) && length == short_length);
+        ++length;
+    }
+    // No keys, or only one that did not sign.
+    length = signed_length;
+    SDL_memcpy(copy, release.package, signed_length);
+    EXPECT_TRUE(!install_verify_package(copy, &length, &version, keys, 0));
+    SDL_memcpy(copy, release.package, signed_length);
+    EXPECT_TRUE(!install_verify_package(copy, &length, &version, &keys[1], 1));
+    SDL_memcpy(copy, release.package, signed_length);
+    SDL_memset(copy + signed_length - INSTALL_SIGNATURE_SIZE, 0, INSTALL_SIGNATURE_SIZE);
+    EXPECT_TRUE(!install_verify_package(copy, &length, &version, keys, 2));
+    SDL_free(copy);
     free_release(&release);
 }
 
@@ -352,9 +356,10 @@ static void test_install(void)
     {
         new_install();
         make_release(&release, "exit 0");
-        sign_release(&release, key_index == 0 ? &main_key : &spare_key);
+        remove_signature(&release);
+        sign_release(&release, "0.2.0", key_index == 0 ? &main_key : &spare_key);
         EXPECT_TRUE(install_release(&release, error, sizeof(error)));
-        EXPECT_TRUE(release.fetch_count == 3 && !install_exists(L"current", L"package.zip"));
+        EXPECT_TRUE(release.fetch_count == 1 && !install_exists(L"current", L"package.zip"));
         EXPECT_TRUE(text_is(L"current", L"id", "2") && text_is(L"current", L"same.dll", "same"));
         EXPECT_TRUE(text_is(L"current", L"quirks.json", "{\"new\": 1}") && text_is(L"current", L"quirks_previous.json", "{\"edited\": 1}"));
         EXPECT_TRUE(text_is(L"current", L"trial", "0.2.0") && text_is(L"previous-1", L"id", "1") && !install_exists(L"staged", NULL));
@@ -394,34 +399,37 @@ static void test_refusals(void)
 {
     static TestRelease release;
     make_release(&release, "exit 0");
-    sign_release(&release, &unknown_key);
+    remove_signature(&release);
     expect_refused(&release, "signature");
 
     make_release(&release, "exit 0");
-    release.missing = "update_manifest.sig";
-    expect_refused(&release, "not available");
-
-    // Signed, but changed afterwards.
-    make_release(&release, "exit 0");
-    release.corrupted = "update_manifest.json";
+    remove_signature(&release);
+    sign_release(&release, "0.2.0", &unknown_key);
     expect_refused(&release, "signature");
 
     make_release(&release, "exit 0");
-    release.corrupted = PACKAGE_NAME;
-    expect_refused(&release, "damaged or changed");
-
-    make_release(&release, "exit 0");
-    release.missing = PACKAGE_NAME;
+    release.is_missing = true;
     expect_refused(&release, "not available");
 
-    // Older or other versions, properly signed.
+    // Signed, but changed afterwards: in the signature, the comment's length, the zip's directory and its first file.
+    make_release(&release, "exit 0");
+    const size_t corrupted[] = {1, INSTALL_SIGNATURE_SIZE + 1, INSTALL_SIGNATURE_SIZE + 2, INSTALL_SIGNATURE_SIZE + 100, release.package_length - 100};
+    free_release(&release);
+    for (int corrupted_index = 0; corrupted_index < (int)SDL_arraysize(corrupted); ++corrupted_index)
+    {
+        make_release(&release, "exit 0");
+        release.corrupted_from_the_end = corrupted[corrupted_index];
+        expect_refused(&release, "signature");
+    }
+
+    // Other versions' zips, properly signed.
     static const char* const versions[] = {"0.1.0", "0.0.9", "0.3.0"};
     for (int version_index = 0; version_index < 3; ++version_index)
     {
         make_release(&release, "exit 0");
-        write_manifest(&release, versions[version_index]);
-        sign_release(&release, &main_key);
-        expect_refused(&release, "another version");
+        remove_signature(&release);
+        sign_release(&release, versions[version_index], &main_key);
+        expect_refused(&release, "signature");
     }
 
     // Properly signed, but the zip is not usable: no app in it, a path that leads out of the folder, not a zip.
@@ -432,9 +440,9 @@ static void test_refusals(void)
     expect_refused(&release, "unpacked");
 
     make_release(&release, "exit 0");
-    SDL_memset(release.package, 'x', release.package_length);
-    write_manifest(&release, "0.2.0");
-    sign_release(&release, &main_key);
+    remove_signature(&release);
+    SDL_memset(release.package, 'x', release.package_length - 2);
+    sign_release(&release, "0.2.0", &main_key);
     expect_refused(&release, "unpacked");
 
     // Another program holds an app file open without sharing it. Closing it lets the same update through.

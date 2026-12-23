@@ -7,8 +7,8 @@ FFmpeg (avcodec and avutil DLLs, and swresample when present)
     This software uses libraries from the FFmpeg project under the LGPLv2.1. Capture Viewer links to them
     dynamically and does not own FFmpeg. You may replace the DLLs with your own compatible build, and
     reverse engineer Capture Viewer as far as needed to debug such a change.
-    Source code: the ffmpeg-source zip on the same GitHub release as this package holds the exact source,
-    patches and build script of these DLLs. https://github.com/NickReardon/capture-viewer/releases
+    Source code: the exact source, patches and build script of these DLLs are at
+    https://github.com/NickReardon/capture-viewer/releases/tag/ffmpeg-9.1-2
     Project: https://ffmpeg.org
 
 SDL 3 (SDL3.dll)

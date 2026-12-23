@@ -1957,9 +1957,6 @@ static void test_log_history(void)
     log_history_clear();
 }
 
-#define TEST_HASH "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-#define TEST_FILE(name, size, hash) "{\"name\": \"" name "\", \"size\": " size ", \"sha256\": \"" hash "\"}"
-
 // Reads one answer and returns whether it was accepted.
 static bool read_release(int http_status, const char* body, ReleaseVersion* out_newest)
 {
@@ -2011,58 +2008,6 @@ static void test_update_check(void)
     EXPECT_TRUE(update_check_is_due(now, now - 86400) && update_check_is_due(now, now + 1));
 }
 
-static bool parse_manifest(const char* version, const char* package)
-{
-    UpdateManifest manifest;
-    char text[1024];
-    SDL_snprintf(text, sizeof(text), "{\"format\": 1, \"version\": \"%s\", \"package\": %s}", version, package);
-    return update_parse_manifest(text, SDL_strlen(text), &manifest);
-}
-
-static bool parse_manifest_package_name(const char* name)
-{
-    char package[256];
-    SDL_snprintf(package, sizeof(package), "{\"name\": \"%s\", \"size\": 1, \"sha256\": \"" TEST_HASH "\"}", name);
-    return parse_manifest("0.2.0", package);
-}
-
-// The description of the zip an update installs (issue #82). Anything unexpected refuses all of it.
-static void test_update_manifest(void)
-{
-    UpdateManifest manifest;
-    const char* text = "{\"format\": 1, \"version\": \"0.2.0\", \"package\": "
-                       "{\"name\": \"capture-viewer-0.2.0.zip\", \"size\": 5000000, \"sha256\": \"" TEST_HASH "\"}}";
-    EXPECT_TRUE(update_parse_manifest(text, SDL_strlen(text), &manifest));
-    EXPECT_TRUE(manifest.version.minor == 2 && manifest.package_size == 5000000);
-    EXPECT_TRUE(SDL_strcmp(manifest.package_name, "capture-viewer-0.2.0.zip") == 0);
-    EXPECT_TRUE(manifest.package_sha256[0] == 0x01 && manifest.package_sha256[31] == 0xef);
-    // Cut short at every length.
-    for (size_t length = 0; length < SDL_strlen(text); ++length)
-    {
-        EXPECT_TRUE(!update_parse_manifest(text, length, &manifest));
-    }
-
-    static const char* const bad_names[] = {"", ".", "..", "../x", "..\\\\x", "a/b", "a\\\\b", "C:x", ".x", "x ", "x?y", "x%2fy",
-                                            "0123456789012345678901234567890123456789012345678901234567890123"};
-    for (size_t name_index = 0; name_index < SDL_arraysize(bad_names); ++name_index)
-    {
-        EXPECT_TRUE(!parse_manifest_package_name(bad_names[name_index]));
-    }
-
-    EXPECT_TRUE(parse_manifest("0.2.0", TEST_FILE("a", "1", TEST_HASH)));
-    EXPECT_TRUE(!parse_manifest("0.2", TEST_FILE("a", "1", TEST_HASH)));
-    EXPECT_TRUE(!parse_manifest("0.2.0", "[]"));
-    EXPECT_TRUE(!parse_manifest("0.2.0", "{}"));
-    EXPECT_TRUE(!parse_manifest("0.2.0", TEST_FILE("a", "0", TEST_HASH)));
-    EXPECT_TRUE(!parse_manifest("0.2.0", TEST_FILE("a", "-1", TEST_HASH)));
-    EXPECT_TRUE(!parse_manifest("0.2.0", TEST_FILE("a", "1.5", TEST_HASH)));
-    EXPECT_TRUE(!parse_manifest("0.2.0", TEST_FILE("a", "1e30", TEST_HASH)));
-    EXPECT_TRUE(!parse_manifest("0.2.0", TEST_FILE("a", "\"1\"", TEST_HASH)));
-    EXPECT_TRUE(!parse_manifest("0.2.0", TEST_FILE("a", "1", "abc")));
-    EXPECT_TRUE(!parse_manifest("0.2.0", TEST_FILE("a", "1", "zz23456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")));
-    EXPECT_TRUE(!update_parse_manifest("{\"format\": 2}", 13, &manifest));
-}
-
 #ifdef CAPTURE_VIEWER_REQUIRE_LGPL_FFMPEG
 // ADR 0002 and 0006: a GPL or nonfree FFmpeg could not ship with the app.
 static void test_ffmpeg_license(void)
@@ -2083,7 +2028,6 @@ int main(int argc, char* argv[])
     test_ffmpeg_license();
 #endif
     test_update_check();
-    test_update_manifest();
     test_mode_policy();
     test_decoded_format_ranking();
     test_auto_demotion_sequence();
