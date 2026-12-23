@@ -218,7 +218,6 @@ static BOOL WINAPI ignore_control(DWORD control_type)
 // exit code back.
 static void test_ctrl_c(void)
 {
-    const bool has_own_console = AllocConsole() != 0; // Fails when this test already has one.
     (void)SetConsoleCtrlHandler(NULL, FALSE);
     (void)SetConsoleCtrlHandler(ignore_control, TRUE);
     new_install();
@@ -230,10 +229,28 @@ static void test_ctrl_c(void)
         ++failure_count;
     }
     delete_folder(root);
-    (void)SetConsoleCtrlHandler(ignore_control, FALSE);
-    if (has_own_console)
+}
+
+// Runs test_ctrl_c in a copy of this program with a hidden console of its own. In a shared one the Ctrl+C would
+// also end whatever started the tests, such as ctest.
+static void run_ctrl_c_test(const char* own_path)
+{
+    char command_line[PATH_CAPACITY * 3];
+    STARTUPINFOA startup;
+    PROCESS_INFORMATION process;
+    memset(&startup, 0, sizeof(startup));
+    memset(&process, 0, sizeof(process));
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    (void)snprintf(command_line, sizeof(command_line), "\"%s\" \"%s\" \"%s\" ctrl-c", own_path, launcher_source, app_source);
+    EXPECT_TRUE(CreateProcessA(NULL, command_line, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &startup, &process));
+    if (process.hProcess != NULL)
     {
-        (void)FreeConsole();
+        CloseHandle(process.hThread);
+        EXPECT_TRUE(wait_for_launcher(process.hProcess) == 0);
     }
 }
 
@@ -385,7 +402,8 @@ static void test_simultaneous_starts(void)
 
 int main(int argc, char* argv[])
 {
-    if (argc != 3)
+    const bool is_ctrl_c_copy = argc == 4 && strcmp(argv[3], "ctrl-c") == 0;
+    if (argc != 3 && !is_ctrl_c_copy)
     {
         fprintf(stderr, "Usage: launcher_tests <launcher.exe> <launcher_test_app.exe>\n");
         return 2;
@@ -393,8 +411,13 @@ int main(int argc, char* argv[])
     launcher_source = argv[1];
     app_source = argv[2];
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    if (is_ctrl_c_copy)
+    {
+        test_ctrl_c();
+        return failure_count > 0 ? 1 : 0;
+    }
     test_passthrough();
-    test_ctrl_c();
+    run_ctrl_c_test(argv[0]);
     test_repair();
     test_rollback();
     test_simultaneous_starts();
