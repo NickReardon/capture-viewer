@@ -6,6 +6,7 @@
 
 #include "capture.h"
 #include "render.h"
+#include "update.h"
 
 #include <SDL3/SDL_audio.h>
 #include <SDL3/SDL_camera.h>
@@ -56,6 +57,8 @@ typedef struct Settings
     bool retest_slow_modes; // One-shot: forget this device's slow marks (ADR 0007). The settings diff clears it.
     // One-shot from the overlay: the user undid the automatic switch to full range (ADR 0008).
     bool range_switch_undone;
+    bool check_for_updates; // Issue #87. Once a day.
+    bool open_release_page; // One-shot from the update notice. The settings diff clears it.
 } Settings;
 
 void settings_set_defaults(Settings* settings);
@@ -181,6 +184,9 @@ struct SettingsStore
     SlowMode* slow_modes;
     int slow_mode_count;
     int slow_mode_capacity;
+    // Update check (issue #87). The newest version is kept so a restart shows the notice without asking again.
+    Sint64 last_update_check_seconds; // Unix time of the last check that got an answer. 0 = never.
+    ReleaseVersion newest_release;    // Unknown until a check finds one.
     bool is_dirty;
     Uint64 last_change_ns;
     // The file contents as this instance last loaded or saved them, the base of the merge on save.
@@ -317,6 +323,7 @@ typedef struct CommandLineOptions
     char dump_yuv_path[COMMAND_LINE_PATH_CAPACITY];
     char replay_path[COMMAND_LINE_PATH_CAPACITY]; // Empty = live device.
     CaptureReplayEnd replay_end;
+    ReleaseVersion assumed_release; // Test: act as if this were the newest release. Unknown = unset.
 } CommandLineOptions;
 
 extern const char* const command_line_usage;
@@ -360,6 +367,8 @@ typedef struct OverlayStatus
     ColorMatrix effective_matrix;
     bool range_switched_by_detection; // Range detection set Range to Full (ADR 0008). Offers Undo.
     const char* eyedropper_message;   // Result of the last eyedropper click. Empty = none.
+    const char* app_version;
+    const char* available_version;    // A newer release than this build. Empty = none known.
 } OverlayStatus;
 
 // store is NULL when persistence is off for this launch.

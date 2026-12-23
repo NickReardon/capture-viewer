@@ -1027,6 +1027,9 @@ static void test_settings_round_trip(void)
     settings.fullscreen = true;
     settings.exclusive_fullscreen = true;
     settings.ui_scale = 1.5f;
+    settings.check_for_updates = false;
+    store.last_update_check_seconds = 1766448000;
+    store.newest_release = (ReleaseVersion){1, 20, 3};
     SDL_strlcpy(settings.screenshot_folder, "D:/Shots", sizeof(settings.screenshot_folder));
     settings.scaling.filter = RENDER_FILTER_FSR1;
     settings.scaling.fit_mode = RENDER_FIT_MODE_INTEGER;
@@ -1084,6 +1087,8 @@ static void test_settings_round_trip(void)
     EXPECT_TRUE(!loaded.audio_input_follows_camera && !loaded.overlay_visible);
     EXPECT_TRUE(loaded.fullscreen && loaded.exclusive_fullscreen);
     EXPECT_NEAR(loaded.ui_scale, 1.5, 1e-6);
+    EXPECT_TRUE(!loaded.check_for_updates && loaded_store.last_update_check_seconds == 1766448000);
+    EXPECT_TRUE(update_compare_versions(&loaded_store.newest_release, &(ReleaseVersion){1, 20, 3}) == 0);
     EXPECT_TRUE(SDL_strcmp(loaded.screenshot_folder, "D:/Shots") == 0);
     EXPECT_TRUE(loaded.scaling.filter == RENDER_FILTER_FSR1 && loaded.scaling.fit_mode == RENDER_FIT_MODE_INTEGER);
     EXPECT_NEAR(loaded.scaling.sharpness_stops, 0.75, 1e-6);
@@ -1944,6 +1949,57 @@ static void test_log_history(void)
     log_history_clear();
 }
 
+// Reads one answer and returns whether it was accepted.
+static bool read_release(int http_status, const char* body, ReleaseVersion* out_newest)
+{
+    UpdateCheckResult result;
+    update_read_release_response(http_status, body, SDL_strlen(body), &result);
+    EXPECT_TRUE(result.succeeded == (result.error[0] == '\0'));
+    *out_newest = result.newest;
+    return result.succeeded;
+}
+
+// The update check's version rules, schedule and reading of GitHub's answer (issue #87). No network.
+static void test_update_check(void)
+{
+    ReleaseVersion version = {7, 7, 7};
+    static const char* const rejected[] = {"", "v", "1", "1.2", "1.2.", "1.2.3.4", "1.2.3-beta", "1.2.3 ", " 1.2.3", "V1.2.3",
+                                           "vv1.2.3", "-1.2.3", "1.+2.3", "1..3", "65536.0.0", "1.2.99999999999999999999"};
+    for (size_t text_index = 0; text_index < SDL_arraysize(rejected); ++text_index)
+    {
+        EXPECT_TRUE(!update_parse_version(rejected[text_index], &version));
+    }
+    EXPECT_TRUE(version.major == 7 && version.minor == 7 && version.patch == 7);
+    EXPECT_TRUE(update_parse_version("v0.10.2", &version));
+    EXPECT_TRUE(version.major == 0 && version.minor == 10 && version.patch == 2);
+
+    ReleaseVersion older;
+    EXPECT_TRUE(update_parse_version("0.9.12", &older) && update_compare_versions(&older, &version) < 0);
+    EXPECT_TRUE(update_compare_versions(&version, &older) > 0 && update_compare_versions(&version, &version) == 0);
+
+    char url[RELEASE_PAGE_URL_CAPACITY];
+    update_release_page_url(&version, url, sizeof(url));
+    EXPECT_TRUE(SDL_strcmp(url, "https://github.com/NickReardon/capture-viewer/releases/tag/v0.10.2") == 0);
+
+    ReleaseVersion newest;
+    EXPECT_TRUE(read_release(200, "{\"tag_name\": \"v0.2.0\", \"html_url\": \"https://example.com\"}", &newest));
+    EXPECT_TRUE(newest.major == 0 && newest.minor == 2 && newest.patch == 0);
+    // Nothing published yet is an answer, not a failure.
+    EXPECT_TRUE(read_release(404, "{\"message\": \"Not Found\"}", &newest));
+    EXPECT_TRUE(update_compare_versions(&newest, &(ReleaseVersion){0}) == 0);
+    EXPECT_TRUE(!read_release(403, "{\"tag_name\": \"v0.2.0\"}", &newest));
+    EXPECT_TRUE(!read_release(200, "", &newest));
+    EXPECT_TRUE(!read_release(200, "<html>Sign in to this network</html>", &newest));
+    EXPECT_TRUE(!read_release(200, "[]", &newest));
+    EXPECT_TRUE(!read_release(200, "{\"tag_name\": 2}", &newest));
+    EXPECT_TRUE(!read_release(200, "{\"tag_name\": \"nightly\"}", &newest));
+
+    const Sint64 now = 1766448000;
+    EXPECT_TRUE(update_check_is_due(now, 0));
+    EXPECT_TRUE(!update_check_is_due(now, now) && !update_check_is_due(now, now - 86399));
+    EXPECT_TRUE(update_check_is_due(now, now - 86400) && update_check_is_due(now, now + 1));
+}
+
 #ifdef CAPTURE_VIEWER_REQUIRE_LGPL_FFMPEG
 // ADR 0002 and 0006: a GPL or nonfree FFmpeg could not ship with the app.
 static void test_ffmpeg_license(void)
@@ -1962,6 +2018,7 @@ int main(int argc, char* argv[])
 #ifdef CAPTURE_VIEWER_REQUIRE_LGPL_FFMPEG
     test_ffmpeg_license();
 #endif
+    test_update_check();
     test_mode_policy();
     test_decoded_format_ranking();
     test_auto_demotion_sequence();

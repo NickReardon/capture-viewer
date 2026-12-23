@@ -127,6 +127,8 @@ add_library(capture_viewer_core STATIC
     src/profile.h
     src/render.c
     src/render.h
+    src/update.c
+    src/update.h
 )
 target_include_directories(capture_viewer_core PUBLIC src)
 target_compile_definitions(capture_viewer_core PUBLIC CAPTURE_VIEWER_HAS_FFMPEG=$<BOOL:${CAPTURE_VIEWER_HAS_FFMPEG}>
@@ -134,14 +136,15 @@ target_compile_definitions(capture_viewer_core PUBLIC CAPTURE_VIEWER_HAS_FFMPEG=
     CAPTURE_VIEWER_PREFERENCES_FOLDER="${preferences_folder}")
 target_link_libraries(capture_viewer_core
     PUBLIC SDL3::SDL3
-    PRIVATE capture_viewer_options capture_viewer_ffmpeg
+    PRIVATE capture_viewer_options capture_viewer_ffmpeg cjson
 )
 if(CAPTURE_VIEWER_TRACY)
     target_link_libraries(capture_viewer_core PUBLIC Tracy::TracyClient)
 endif()
 if(WIN32)
-    # AvSetMmThreadCharacteristicsW for MMCSS in capture.c. Part of Windows, not a third-party dependency.
-    target_link_libraries(capture_viewer_core PRIVATE avrt)
+    # AvSetMmThreadCharacteristicsW for MMCSS in capture.c and WinHTTP in update.c. Part of Windows, not
+    # third-party dependencies.
+    target_link_libraries(capture_viewer_core PRIVATE avrt winhttp)
 endif()
 
 add_executable(capture_viewer
@@ -235,6 +238,18 @@ if(BUILD_TESTING)
             -DSECONDS=2 -DWINDOW_SCREENSHOT=${CMAKE_CURRENT_BINARY_DIR}/window_screenshot.png
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_replay.cmake)
     set_tests_properties(capture_viewer_window_screenshot PROPERTIES
+        ENVIRONMENT "${replay_run_environment}"
+        SKIP_REGULAR_EXPRESSION "No GPU device on this machine"
+    )
+    # The update notice (issue #87) in the overlay, for a made-up newer release. No network.
+    add_test(NAME capture_viewer_update_notice
+        COMMAND ${CMAKE_COMMAND} -DAPP=$<TARGET_FILE:capture_viewer>
+            -DREPLAY_FILE=${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replay_nv12_64x36_30fps_tone.avi
+            -DSECONDS=1 -DWINDOW_SCREENSHOT=${CMAKE_CURRENT_BINARY_DIR}/update_notice.png
+            "-DEXTRA_ARGUMENTS=--assume-release;65535.0.0"
+            "-DEXPECT_LOG=Version 65535.0.0 is available, this is ${PROJECT_VERSION}"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_replay.cmake)
+    set_tests_properties(capture_viewer_update_notice PROPERTIES
         ENVIRONMENT "${replay_run_environment}"
         SKIP_REGULAR_EXPRESSION "No GPU device on this machine"
     )
