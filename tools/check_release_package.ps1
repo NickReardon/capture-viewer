@@ -32,7 +32,7 @@ try {
     }
     $folder = $topLevel[0].FullName
 
-    # The launcher is alone at the root. The app's folder is flat, because an update downloads its files one by one.
+    # The launcher is alone at the root. The app's folder is flat, because an update unpacks it without folders.
     $appFolder = Join-Path $folder 'current'
     $rootNames = (Get-ChildItem $folder | Sort-Object Name).Name -join ', '
     if ($rootNames -ne 'capture_viewer.exe, current') {
@@ -46,8 +46,22 @@ try {
         }
     }
     if (Get-ChildItem $appFolder -Directory) {
-        throw 'The current folder has a subfolder, which an update cannot download'
+        throw 'The current folder has a subfolder, which an update would flatten'
     }
+    # The same command as install_unpack in install.c.
+    $updateFolder = New-Item -ItemType Directory (Join-Path $extractFolder 'update')
+    Copy-Item $Package (Join-Path $updateFolder 'package.zip')
+    Push-Location $updateFolder
+    & "$env:SystemRoot\System32\tar.exe" -xf package.zip --strip-components 2 '*/current/*'
+    $tarExitCode = $LASTEXITCODE
+    Pop-Location
+    Remove-Item (Join-Path $updateFolder 'package.zip')
+    $expectedHashes = Get-ChildItem $appFolder | Sort-Object Name | ForEach-Object { "$($_.Name) $((Get-FileHash $_.FullName).Hash)" }
+    $updateHashes = Get-ChildItem $updateFolder | Sort-Object Name | ForEach-Object { "$($_.Name) $((Get-FileHash $_.FullName).Hash)" }
+    if ($tarExitCode -ne 0 -or ($expectedHashes -join "`n") -ne ($updateHashes -join "`n")) {
+        throw 'An update would not unpack the same app files as the zip holds'
+    }
+
     if (Get-ChildItem $folder -Recurse -Filter *.pdb) {
         throw 'The package contains a PDB'
     }

@@ -1,6 +1,6 @@
 name: Sign release
 
-# Signs the update file list of a draft release, so the app installs it (issue #82).
+# Signs the description of a draft release's Windows zip, so the app installs it (issue #82).
 #
 # This is a second workflow because a tag push runs the workflow file of the tagged commit, and a changed file
 # there must not reach the signing key. "workflow_run" always runs this file from main, and the release-signing
@@ -63,7 +63,7 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
 
-      # The file list holds the hash of every file an update downloads, so its attestation covers them all.
+      # The description holds the hash of the zip that an update downloads, so its attestation covers both.
       - name: Verify the build attestation
         env:
           GH_TOKEN: ${{ github.token }}
@@ -72,7 +72,7 @@ jobs:
           --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
           --source-ref "refs/tags/$TAG" --source-digest "$COMMIT" --deny-self-hosted-runners
 
-      - name: Check the files and show what would be signed
+      - name: Check the zip and show what would be signed
         id: check
         run: |
           python3 -I tools/update_signing.py check release-files "${TAG#v}" > files.md
@@ -109,7 +109,7 @@ jobs:
           name: update-manifest
           path: signing
 
-      - name: Check that this is the approved file list
+      - name: Check that this is the approved description
         env:
           MANIFEST_SHA256: ${{ needs.check.outputs.manifest-sha256 }}
         run: echo "$MANIFEST_SHA256  signing/update_manifest.json" | sha256sum -c -

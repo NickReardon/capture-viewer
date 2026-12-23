@@ -2011,76 +2011,56 @@ static void test_update_check(void)
     EXPECT_TRUE(update_check_is_due(now, now - 86400) && update_check_is_due(now, now + 1));
 }
 
-static bool parse_manifest(const char* version, const char* files)
+static bool parse_manifest(const char* version, const char* package)
 {
-    static UpdateManifest manifest;
+    UpdateManifest manifest;
     char text[1024];
-    SDL_snprintf(text, sizeof(text), "{\"format\": 1, \"version\": \"%s\", \"files\": [%s]}", version, files);
+    SDL_snprintf(text, sizeof(text), "{\"format\": 1, \"version\": \"%s\", \"package\": %s}", version, package);
     return update_parse_manifest(text, SDL_strlen(text), &manifest);
 }
 
-static bool parse_manifest_file_name(const char* name)
+static bool parse_manifest_package_name(const char* name)
 {
-    char file[256];
-    SDL_snprintf(file, sizeof(file), "{\"name\": \"%s\", \"size\": 1, \"sha256\": \"" TEST_HASH "\"}", name);
-    return parse_manifest("0.2.0", file);
+    char package[256];
+    SDL_snprintf(package, sizeof(package), "{\"name\": \"%s\", \"size\": 1, \"sha256\": \"" TEST_HASH "\"}", name);
+    return parse_manifest("0.2.0", package);
 }
 
-// The list of files an update installs (issue #82). Anything unexpected refuses all of it.
+// The description of the zip an update installs (issue #82). Anything unexpected refuses all of it.
 static void test_update_manifest(void)
 {
-    static UpdateManifest manifest;
-    const char* text = "{\"format\": 1, \"version\": \"0.2.0\", \"files\": ["
-                       "{\"name\": \"capture_viewer.exe\", \"size\": 5000000, \"sha256\": \"" TEST_HASH "\"},"
-                       "{\"name\": \"avcodec-62.dll\", \"size\": 0, \"sha256\": \"" TEST_HASH "\"}]}";
+    UpdateManifest manifest;
+    const char* text = "{\"format\": 1, \"version\": \"0.2.0\", \"package\": "
+                       "{\"name\": \"capture-viewer-0.2.0.zip\", \"size\": 5000000, \"sha256\": \"" TEST_HASH "\"}}";
     EXPECT_TRUE(update_parse_manifest(text, SDL_strlen(text), &manifest));
-    EXPECT_TRUE(manifest.version.minor == 2 && manifest.file_count == 2 && manifest.files[0].size == 5000000);
-    EXPECT_TRUE(SDL_strcmp(manifest.files[1].name, "avcodec-62.dll") == 0);
-    EXPECT_TRUE(manifest.files[0].sha256[0] == 0x01 && manifest.files[0].sha256[31] == 0xef);
+    EXPECT_TRUE(manifest.version.minor == 2 && manifest.package_size == 5000000);
+    EXPECT_TRUE(SDL_strcmp(manifest.package_name, "capture-viewer-0.2.0.zip") == 0);
+    EXPECT_TRUE(manifest.package_sha256[0] == 0x01 && manifest.package_sha256[31] == 0xef);
     // Cut short at every length.
     for (size_t length = 0; length < SDL_strlen(text); ++length)
     {
         EXPECT_TRUE(!update_parse_manifest(text, length, &manifest));
     }
 
-    static const char* const bad_names[] = {"", ".", "..", "../x", "..\\\\x", "a/b", "a\\\\b", "C:x", "x:stream", "x.", ".x", "x ", "nul",
-                                            "NUL.txt", "com1", "Com1.dll", "lpt9.a.b", "trial", "Complete", "version",
+    static const char* const bad_names[] = {"", ".", "..", "../x", "..\\\\x", "a/b", "a\\\\b", "C:x", ".x", "x ", "x?y", "x%2fy",
                                             "0123456789012345678901234567890123456789012345678901234567890123"};
     for (size_t name_index = 0; name_index < SDL_arraysize(bad_names); ++name_index)
     {
-        EXPECT_TRUE(!parse_manifest_file_name(bad_names[name_index]));
+        EXPECT_TRUE(!parse_manifest_package_name(bad_names[name_index]));
     }
-    EXPECT_TRUE(parse_manifest_file_name("LICENSE") && parse_manifest_file_name("common.dll") && parse_manifest_file_name("console.txt"));
 
+    EXPECT_TRUE(parse_manifest("0.2.0", TEST_FILE("a", "1", TEST_HASH)));
     EXPECT_TRUE(!parse_manifest("0.2", TEST_FILE("a", "1", TEST_HASH)));
-    EXPECT_TRUE(!parse_manifest("0.2.0", ""));
+    EXPECT_TRUE(!parse_manifest("0.2.0", "[]"));
+    EXPECT_TRUE(!parse_manifest("0.2.0", "{}"));
+    EXPECT_TRUE(!parse_manifest("0.2.0", TEST_FILE("a", "0", TEST_HASH)));
     EXPECT_TRUE(!parse_manifest("0.2.0", TEST_FILE("a", "-1", TEST_HASH)));
     EXPECT_TRUE(!parse_manifest("0.2.0", TEST_FILE("a", "1.5", TEST_HASH)));
     EXPECT_TRUE(!parse_manifest("0.2.0", TEST_FILE("a", "1e30", TEST_HASH)));
     EXPECT_TRUE(!parse_manifest("0.2.0", TEST_FILE("a", "\"1\"", TEST_HASH)));
     EXPECT_TRUE(!parse_manifest("0.2.0", TEST_FILE("a", "1", "abc")));
     EXPECT_TRUE(!parse_manifest("0.2.0", TEST_FILE("a", "1", "zz23456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")));
-    EXPECT_TRUE(!parse_manifest("0.2.0", TEST_FILE("a", "1", TEST_HASH) "," TEST_FILE("A", "1", TEST_HASH)));
     EXPECT_TRUE(!update_parse_manifest("{\"format\": 2}", 13, &manifest));
-
-    // One more file than fits.
-    char* large = NULL;
-    size_t used = 0;
-    const size_t capacity = (size_t)(UPDATE_MANIFEST_MAX_FILES + 2) * 128;
-    large = (char*)SDL_malloc(capacity);
-    EXPECT_TRUE(large != NULL);
-    if (large != NULL)
-    {
-        used = (size_t)SDL_snprintf(large, capacity, "{\"format\": 1, \"version\": \"0.2.0\", \"files\": [");
-        for (int file_index = 0; file_index <= UPDATE_MANIFEST_MAX_FILES; ++file_index)
-        {
-            used += (size_t)SDL_snprintf(large + used, capacity - used, "%s{\"name\":\"f%d\",\"size\":1,\"sha256\":\"" TEST_HASH "\"}",
-                                         file_index > 0 ? "," : "", file_index);
-        }
-        (void)SDL_snprintf(large + used, capacity - used, "]}");
-        EXPECT_TRUE(!update_parse_manifest(large, SDL_strlen(large), &manifest));
-        SDL_free(large);
-    }
 }
 
 #ifdef CAPTURE_VIEWER_REQUIRE_LGPL_FFMPEG

@@ -11,7 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#define FILE_COUNT 5
+#define PACKAGE_NAME "capture-viewer-0.2.0-windows-x64.zip"
 #define STOPPED_EXIT_CODE 99
 #define RUN_TIMEOUT_MS 60000
 
@@ -30,14 +30,61 @@ static int failure_count = 0;
         }                                                                               \
     } while (0)
 
-// The made-up release
+// Helpers
 
-typedef struct TestFile
+static DWORD run_program(char* command_line, const char* folder)
 {
-    const char* name;
-    char* data;
-    size_t length;
-} TestFile;
+    STARTUPINFOA startup;
+    PROCESS_INFORMATION process;
+    DWORD exit_code = 0;
+    SDL_zero(startup);
+    SDL_zero(process);
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES; // With an error stream, a launcher that fails shows no message box.
+    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    EXPECT_TRUE(CreateProcessA(NULL, command_line, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, folder, &startup, &process));
+    EXPECT_TRUE(WaitForSingleObject(process.hProcess, RUN_TIMEOUT_MS) == WAIT_OBJECT_0);
+    (void)GetExitCodeProcess(process.hProcess, &exit_code);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return exit_code;
+}
+
+static void delete_folder(const char* path)
+{
+    int count = 0;
+    char** names = SDL_GlobDirectory(path, NULL, 0, &count);
+    // Longest first, so a folder comes after what is in it.
+    for (int length = INSTALL_PATH_CAPACITY; length > 0; --length)
+    {
+        for (int name_index = 0; name_index < count; ++name_index)
+        {
+            if ((int)SDL_strlen(names[name_index]) == length)
+            {
+                char child[INSTALL_PATH_CAPACITY * 2];
+                (void)SDL_snprintf(child, sizeof(child), "%s\\%s", path, names[name_index]);
+                (void)SDL_RemovePath(child);
+            }
+        }
+    }
+    SDL_free(names);
+    (void)SDL_RemovePath(path);
+}
+
+// A new folder under the temporary folder. The space tests quoting.
+static void make_temporary_folder(const char* purpose, char* out_path, size_t capacity)
+{
+    static int folder_index = 0;
+    char temporary[MAX_PATH];
+    (void)GetTempPathA(sizeof(temporary), temporary);
+    (void)SDL_snprintf(out_path, capacity, "%scapture viewer %s %lu-%llu-%d", temporary, purpose, GetCurrentProcessId(), GetTickCount64(),
+                       folder_index++);
+    EXPECT_TRUE(CreateDirectoryA(out_path, NULL));
+}
+
+// The made-up release
 
 typedef struct TestKey
 {
@@ -47,8 +94,9 @@ typedef struct TestKey
 
 typedef struct TestRelease
 {
-    TestFile files[FILE_COUNT];
-    char manifest[4096];
+    char* package;
+    size_t package_length;
+    char manifest[512];
     Uint8 signature[INSTALL_SIGNATURE_SIZE + 1];
     size_t signature_length;
     const char* missing;   // Answers for this file fail, as with a lost connection.
@@ -96,51 +144,72 @@ static void sign_release(TestRelease* release, const TestKey* key)
 
 static void write_manifest(TestRelease* release, const char* version)
 {
-    int used = SDL_snprintf(release->manifest, sizeof(release->manifest), "{\"format\": 1, \"version\": \"%s\", \"files\": [", version);
-    for (int file_index = 0; file_index < FILE_COUNT; ++file_index)
+    Uint8 hash[UPDATE_SHA256_SIZE];
+    char text[UPDATE_SHA256_SIZE * 2 + 1];
+    hash_data(release->package, release->package_length, hash);
+    for (int byte_index = 0; byte_index < UPDATE_SHA256_SIZE; ++byte_index)
     {
-        const TestFile* file = &release->files[file_index];
-        Uint8 hash[UPDATE_SHA256_SIZE];
-        char text[UPDATE_SHA256_SIZE * 2 + 1];
-        hash_data(file->data, file->length, hash);
-        for (int byte_index = 0; byte_index < UPDATE_SHA256_SIZE; ++byte_index)
-        {
-            (void)SDL_snprintf(text + (size_t)byte_index * 2, 3, "%02x", hash[byte_index]);
-        }
-        used += SDL_snprintf(release->manifest + used, sizeof(release->manifest) - (size_t)used,
-                             "%s{\"name\": \"%s\", \"size\": %d, \"sha256\": \"%s\"}", file_index > 0 ? ", " : "", file->name,
-                             (int)file->length, text);
+        (void)SDL_snprintf(text + (size_t)byte_index * 2, 3, "%02x", hash[byte_index]);
     }
-    (void)SDL_snprintf(release->manifest + used, sizeof(release->manifest) - (size_t)used, "]}");
+    (void)SDL_snprintf(release->manifest, sizeof(release->manifest),
+                       "{\"format\": 1, \"version\": \"%s\", \"package\": {\"name\": \"" PACKAGE_NAME "\", \"size\": %d, \"sha256\": \"%s\"}}",
+                       version, (int)release->package_length, text);
 }
 
-// Version 0.2.0: "same.dll" is unchanged from the installed version, the rest is new.
-static void make_release(TestRelease* release, const char* behavior)
+// Version 0.2.0 in a zip like the real one, made by the same tar.exe. With escapes, one path in it leads out of
+// the folder it is unpacked into.
+static void make_release_with(TestRelease* release, const char* app_name, const char* behavior, bool escapes)
 {
+    char folder[INSTALL_PATH_CAPACITY];
+    char path[INSTALL_PATH_CAPACITY + 64];
+    const char* const texts[][2] = {{"id", "2"}, {"behavior", behavior}, {"same.dll", "same"}, {"quirks.json", "{\"new\": 1}"}};
     SDL_zerop(release);
-    release->files[0].name = "capture_viewer.exe";
-    release->files[0].data = (char*)SDL_LoadFile(app_source, &release->files[0].length);
-    const char* const texts[FILE_COUNT - 1][2] = {{"id", "2"}, {"behavior", behavior}, {"same.dll", "same"}, {"quirks.json", "{\"new\": 1}"}};
-    for (int file_index = 1; file_index < FILE_COUNT; ++file_index)
+    make_temporary_folder("package", folder, sizeof(folder));
+    (void)SDL_snprintf(path, sizeof(path), "%s\\release\\current", folder);
+    EXPECT_TRUE(SDL_CreateDirectory(path));
+    (void)SDL_snprintf(path, sizeof(path), "%s\\release\\current\\%s", folder, app_name);
+    EXPECT_TRUE(CopyFileA(app_source, path, TRUE));
+    // The launcher is in the zip too, and an update leaves it out.
+    (void)SDL_snprintf(path, sizeof(path), "%s\\release\\capture_viewer.exe", folder);
+    EXPECT_TRUE(CopyFileA(launcher_source, path, TRUE));
+    for (int file_index = 0; file_index < (int)SDL_arraysize(texts); ++file_index)
     {
-        release->files[file_index].name = texts[file_index - 1][0];
-        release->files[file_index].data = SDL_strdup(texts[file_index - 1][1]);
-        release->files[file_index].length = SDL_strlen(texts[file_index - 1][1]);
+        (void)SDL_snprintf(path, sizeof(path), "%s\\release\\current\\%s", folder, texts[file_index][0]);
+        EXPECT_TRUE(SDL_SaveFile(path, texts[file_index][1], SDL_strlen(texts[file_index][1])));
     }
-    EXPECT_TRUE(release->files[0].data != NULL);
-    // Differs from the installed one. Windows ignores bytes after the end of the program. SDL_LoadFile leaves room
-    // for the first of them, its terminator.
-    ++release->files[0].length;
+    if (escapes)
+    {
+        (void)SDL_snprintf(path, sizeof(path), "%s\\release\\current\\aa\\bb", folder);
+        EXPECT_TRUE(SDL_CreateDirectory(path));
+        SDL_strlcat(path, "\\escaped", sizeof(path));
+        EXPECT_TRUE(SDL_SaveFile(path, "x", 1));
+    }
+    char command_line[] = "tar.exe -a -cf release.zip release";
+    EXPECT_TRUE(run_program(command_line, folder) == 0);
+    (void)SDL_snprintf(path, sizeof(path), "%s\\release.zip", folder);
+    release->package = (char*)SDL_LoadFile(path, &release->package_length);
+    EXPECT_TRUE(release->package != NULL);
+    // The zip has each name twice, uncompressed, with a checksum of the content only. "aa/bb" stands in for "../..".
+    for (size_t offset = 0; escapes && offset + 5 <= release->package_length; ++offset)
+    {
+        if (SDL_memcmp(release->package + offset, "aa/bb", 5) == 0)
+        {
+            SDL_memcpy(release->package + offset, "../..", 5);
+        }
+    }
+    delete_folder(folder);
     write_manifest(release, "0.2.0");
     sign_release(release, &main_key);
 }
 
+static void make_release(TestRelease* release, const char* behavior)
+{
+    make_release_with(release, "capture_viewer.exe", behavior, false);
+}
+
 static void free_release(TestRelease* release)
 {
-    for (int file_index = 0; file_index < FILE_COUNT; ++file_index)
-    {
-        SDL_free(release->files[file_index].data);
-    }
+    SDL_free(release->package);
 }
 
 static bool fetch_test_file(void* user_data, const ReleaseVersion* version, const char* name, size_t capacity, char** out_body,
@@ -161,13 +230,10 @@ static bool fetch_test_file(void* user_data, const ReleaseVersion* version, cons
         data = release->signature;
         length = release->signature_length;
     }
-    for (int file_index = 0; file_index < FILE_COUNT; ++file_index)
+    else if (SDL_strcmp(name, PACKAGE_NAME) == 0)
     {
-        if (SDL_strcmp(name, release->files[file_index].name) == 0)
-        {
-            data = release->files[file_index].data;
-            length = release->files[file_index].length;
-        }
+        data = release->package;
+        length = release->package_length;
     }
     if (data == NULL || length >= capacity || (release->missing != NULL && SDL_strcmp(name, release->missing) == 0))
     {
@@ -230,15 +296,10 @@ static void set_root(const char* path)
 // Version 0.1.0 as the zip leaves it, with an edited quirks file.
 static void new_install(void)
 {
-    static int install_index = 0;
-    char temporary[MAX_PATH];
     char path[INSTALL_PATH_CAPACITY];
     char target[INSTALL_PATH_CAPACITY + 32];
-    (void)GetTempPathA(sizeof(temporary), temporary);
-    (void)SDL_snprintf(path, sizeof(path), "%scapture viewer update %lu-%llu-%d", temporary, GetCurrentProcessId(), GetTickCount64(),
-                       install_index++);
+    make_temporary_folder("update", path, sizeof(path));
     set_root(path);
-    EXPECT_TRUE(CreateDirectoryA(root, NULL));
     (void)SDL_snprintf(target, sizeof(target), "%s\\capture_viewer.exe", root);
     EXPECT_TRUE(CopyFileA(launcher_source, target, TRUE));
     (void)SDL_snprintf(target, sizeof(target), "%s\\current", root);
@@ -251,58 +312,17 @@ static void new_install(void)
     write_text(L"current", L"quirks.json", "{\"edited\": 1}");
 }
 
-static void delete_folder(const char* path)
-{
-    int count = 0;
-    char** names = SDL_GlobDirectory(path, NULL, 0, &count);
-    // Longest first, so a folder comes after what is in it.
-    for (int length = INSTALL_PATH_CAPACITY; length > 0; --length)
-    {
-        for (int name_index = 0; name_index < count; ++name_index)
-        {
-            if ((int)SDL_strlen(names[name_index]) == length)
-            {
-                char child[INSTALL_PATH_CAPACITY * 2];
-                (void)SDL_snprintf(child, sizeof(child), "%s\\%s", path, names[name_index]);
-                (void)SDL_RemovePath(child);
-            }
-        }
-    }
-    SDL_free(names);
-    (void)SDL_RemovePath(path);
-}
-
 static bool is_unchanged(void)
 {
     return text_is(L"current", L"id", "1") && text_is(L"current", L"quirks.json", "{\"edited\": 1}") && !install_exists(L"staged", NULL) &&
            install_highest_number(L"previous-", false) == 0;
 }
 
-static DWORD run_program(char* command_line)
-{
-    STARTUPINFOA startup;
-    PROCESS_INFORMATION process;
-    DWORD exit_code = 0;
-    SDL_zero(startup);
-    SDL_zero(process);
-    startup.cb = sizeof(startup);
-    startup.dwFlags = STARTF_USESTDHANDLES; // With an error stream, a launcher that fails shows no message box.
-    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
-    startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-    EXPECT_TRUE(CreateProcessA(NULL, command_line, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &startup, &process));
-    EXPECT_TRUE(WaitForSingleObject(process.hProcess, RUN_TIMEOUT_MS) == WAIT_OBJECT_0);
-    (void)GetExitCodeProcess(process.hProcess, &exit_code);
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-    return exit_code;
-}
-
 static DWORD run_launcher(void)
 {
     char command_line[INSTALL_PATH_CAPACITY + 32];
     (void)SDL_snprintf(command_line, sizeof(command_line), "\"%s\\capture_viewer.exe\"", root);
-    return run_program(command_line);
+    return run_program(command_line, NULL);
 }
 
 // Tests
@@ -334,7 +354,7 @@ static void test_install(void)
         make_release(&release, "exit 0");
         sign_release(&release, key_index == 0 ? &main_key : &spare_key);
         EXPECT_TRUE(install_release(&release, error, sizeof(error)));
-        EXPECT_TRUE(release.fetch_count == 2 + FILE_COUNT - 2); // Two files are unchanged and copied.
+        EXPECT_TRUE(release.fetch_count == 3 && !install_exists(L"current", L"package.zip"));
         EXPECT_TRUE(text_is(L"current", L"id", "2") && text_is(L"current", L"same.dll", "same"));
         EXPECT_TRUE(text_is(L"current", L"quirks.json", "{\"new\": 1}") && text_is(L"current", L"quirks_previous.json", "{\"edited\": 1}"));
         EXPECT_TRUE(text_is(L"current", L"trial", "0.2.0") && text_is(L"previous-1", L"id", "1") && !install_exists(L"staged", NULL));
@@ -365,7 +385,7 @@ static void expect_refused(TestRelease* release, const char* part_of_error)
         fprintf(stderr, "The error is '%s', expected '%s' in it\n", error, part_of_error);
         ++failure_count;
     }
-    EXPECT_TRUE(is_unchanged());
+    EXPECT_TRUE(is_unchanged() && !install_exists(L"..", L"escaped"));
     free_release(release);
     delete_folder(root);
 }
@@ -387,11 +407,11 @@ static void test_refusals(void)
     expect_refused(&release, "signature");
 
     make_release(&release, "exit 0");
-    release.corrupted = "capture_viewer.exe";
+    release.corrupted = PACKAGE_NAME;
     expect_refused(&release, "damaged or changed");
 
     make_release(&release, "exit 0");
-    release.missing = "quirks.json";
+    release.missing = PACKAGE_NAME;
     expect_refused(&release, "not available");
 
     // Older or other versions, properly signed.
@@ -404,17 +424,18 @@ static void test_refusals(void)
         expect_refused(&release, "another version");
     }
 
-    make_release(&release, "exit 0");
-    release.files[1].name = "..\\id";
-    write_manifest(&release, "0.2.0");
-    sign_release(&release, &main_key);
-    expect_refused(&release, "file list");
+    // Properly signed, but the zip is not usable: no app in it, a path that leads out of the folder, not a zip.
+    make_release_with(&release, "other.exe", "exit 0", false);
+    expect_refused(&release, "unpacked");
+
+    make_release_with(&release, "capture_viewer.exe", "exit 0", true);
+    expect_refused(&release, "unpacked");
 
     make_release(&release, "exit 0");
-    release.files[0].name = "other.exe";
+    SDL_memset(release.package, 'x', release.package_length);
     write_manifest(&release, "0.2.0");
     sign_release(&release, &main_key);
-    expect_refused(&release, "no app");
+    expect_refused(&release, "unpacked");
 
     // Another program holds an app file open without sharing it. Closing it lets the same update through.
     char error[INSTALL_ERROR_CAPACITY];
@@ -439,7 +460,7 @@ static void test_interruptions(const char* own_path)
         const char* step;
         int count;
         const char* expected_id;
-    } stops[] = {{"created", 1, "1"}, {"verified", 1, "1"}, {"file", 1, "1"},     {"file", FILE_COUNT, "1"},
+    } stops[] = {{"created", 1, "1"}, {"verified", 1, "1"}, {"downloaded", 1, "1"}, {"unpacked", 1, "1"},
                  {"complete", 1, "1"}, {"swapping", 1, "2"}, {"swapped", 1, "2"}};
     static TestRelease release;
     for (int stop_index = 0; stop_index < (int)SDL_arraysize(stops); ++stop_index)
@@ -449,7 +470,7 @@ static void test_interruptions(const char* own_path)
         new_install();
         (void)SDL_snprintf(command_line, sizeof(command_line), "\"%s\" \"%s\" \"%s\" stop %s %d \"%s\"", own_path, launcher_source, app_source,
                            stops[stop_index].step, stops[stop_index].count, root);
-        EXPECT_TRUE(run_program(command_line) == STOPPED_EXIT_CODE);
+        EXPECT_TRUE(run_program(command_line, NULL) == STOPPED_EXIT_CODE);
         EXPECT_TRUE(run_launcher() == 0 && text_is(NULL, L"runs", stops[stop_index].expected_id));
         make_release(&release, "exit 0");
         EXPECT_TRUE(install_release(&release, error, sizeof(error)) && text_is(L"current", L"id", "2"));

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 # The only place the version is set. Release tags are this version with a leading v.
-project(capture_viewer VERSION 0.2.0 LANGUAGES C CXX)
+project(capture_viewer VERSION 0.2.1 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -359,7 +359,7 @@ if(WIN32)
         cmake_policy(SET CMP0207 NEW)
     endif()
     # The launcher is alone at the root, the app and everything it needs are in "current" (issue #89). That folder
-    # is flat, because an update downloads its files one by one from the release, where names have no folders.
+    # is flat, because an update unpacks it without folders (install_unpack in install.c).
     install(TARGETS capture_viewer_launcher RUNTIME DESTINATION .)
     # Every DLL the app loads at startup, found by reading the import tables. An unresolved one fails the install.
     install(TARGETS capture_viewer
