@@ -214,8 +214,9 @@ void log_open_file(void)
 
     bool is_open = false;
 #ifdef _WIN32
-    wchar_t* path_wide = (wchar_t*)SDL_iconv_utf8_ucs2(path);
-    wchar_t* previous_path_wide = (wchar_t*)SDL_iconv_utf8_ucs2(previous_path);
+    // Not SDL_iconv_utf8_ucs2, whose byte order is not the one Windows uses.
+    wchar_t* path_wide = (wchar_t*)SDL_iconv_string("UTF-16LE", "UTF-8", path, SDL_strlen(path) + 1);
+    wchar_t* previous_path_wide = (wchar_t*)SDL_iconv_string("UTF-16LE", "UTF-8", previous_path, SDL_strlen(previous_path) + 1);
     if (path_wide == NULL || previous_path_wide == NULL)
     {
         goto cleanup;
