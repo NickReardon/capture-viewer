@@ -4,6 +4,9 @@
 #include "audio.h"
 #include "capture.h"
 #include "diagnostics.h"
+#if defined(_WIN32)
+#include "install.h"
+#endif
 #include "log.h"
 #include "profile.h"
 #include "render.h"
@@ -169,6 +172,7 @@ typedef struct App
     bool screenshot_done;
     bool window_screenshot_requested;
     bool window_screenshot_done;
+    bool started_ok; // The main loop ran for INSTALL_TRIAL_NS. Windows only.
     Uint64 started_ns;
     Uint64 capture_opened_ns;
     CaptureDeviceClaim device_claim; // The video device this instance has open, so others leave it alone.
@@ -1926,6 +1930,10 @@ static bool app_init(App* app)
         goto failed;
     }
     app_set_window_icon(app->window);
+#if defined(_WIN32)
+    install_init();
+    install_set_window_relaunch(app->window);
+#endif
     if (!render_init(&app->render, app->window))
     {
         goto failed;
@@ -2374,6 +2382,13 @@ static void app_run(App* app)
         PROFILE_ZONE_END(settings_zone);
         app_poll_window_screenshot(app);
         app_advance_update_check(app);
+#if defined(_WIN32)
+        if (!app->started_ok && SDL_GetTicksNS() - app->started_ns >= INSTALL_TRIAL_NS)
+        {
+            app->started_ok = true;
+            install_record_started_ok(&app->version);
+        }
+#endif
         if (app->mode_notice_until_ns != 0 && SDL_GetTicksNS() >= app->mode_notice_until_ns)
         {
             // One more draw takes the notice off, even when no frames arrive.
