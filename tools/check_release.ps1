@@ -60,7 +60,9 @@ try {
     # The app's own side of an update, on the real executable. tests/test_install.c covers the rest with a stand-in.
     $state = Join-Path $folder 'capture_viewer.update'
     $replay = "--replay `"$repositoryRoot\tests\data\replay_nv12_64x36_30fps_tone.avi`" --run-seconds"
-    Copy-Item $copy (Join-Path $folder 'capture_viewer.previous.exe')
+    # Any other program will do as the version before. This one has a different version, which is what counts.
+    $previous = Join-Path $system32 'whoami.exe'
+    Copy-Item $previous (Join-Path $folder 'capture_viewer.previous.exe')
     [IO.File]::WriteAllText($state, "trial $Version 1 0`n")
     $process = Start-Process $copy "$replay 8" -Wait -PassThru
     if ($process.ExitCode -ne 0 -or (Test-Path $state)) {
@@ -69,8 +71,9 @@ try {
     [IO.File]::WriteAllText($state, "trial $Version 1 1`n")
     $process = Start-Process $copy "$replay 2" -Wait -PassThru
     if ($process.ExitCode -ne 0 -or [IO.File]::ReadAllText($state) -ne "failed $Version 2 0`n" -or
-        -not (Test-Path (Join-Path $folder 'capture_viewer.failed.exe')) -or -not (Test-Path $copy)) {
-        throw 'A new version that failed to start twice did not go back to the one before'
+        -not (Test-Path (Join-Path $folder 'capture_viewer.failed.exe')) -or
+        (Get-FileHash $copy).Hash -ne (Get-FileHash $previous).Hash) {
+        throw "A new version that failed to start twice did not go back (exit code $($process.ExitCode), $([IO.File]::ReadAllText($state)))"
     }
     # Going back starts the earlier version.
     Get-Process capture_viewer -ErrorAction SilentlyContinue | Where-Object Path -eq $copy | Wait-Process -Timeout 60
