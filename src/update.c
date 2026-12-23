@@ -15,7 +15,6 @@
 #else
 #include <errno.h>
 #include <stdio.h>
-#include <strings.h> // The clang analyzer maps SDL_strcasecmp to strcasecmp.
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -116,128 +115,6 @@ void update_read_release_response(int http_status, const char* body, size_t body
         SDL_strlcpy(out_result->error, "GitHub's answer has no release version this build can read", sizeof(out_result->error));
     }
     cJSON_Delete(root);
-}
-
-// Manifest
-
-static bool update_is_safe_file_name(const char* name)
-{
-    // The names install_layout.h gives meaning to, and the DOS devices, which Windows opens whatever the extension.
-    static const char* const reserved[] = {"trial", "trial_failures", "complete", "version", "quirks_previous.json"};
-    static const char* const devices[] = {"con", "prn", "aux", "nul", "com", "lpt"};
-    const size_t length = SDL_strlen(name);
-    if (length == 0 || length >= UPDATE_FILE_NAME_CAPACITY || name[0] == '.' || name[length - 1] == '.')
-    {
-        return false;
-    }
-    for (const char* cursor = name; *cursor != '\0'; ++cursor)
-    {
-        const bool is_letter = (*cursor >= 'a' && *cursor <= 'z') || (*cursor >= 'A' && *cursor <= 'Z');
-        if (!is_letter && (*cursor < '0' || *cursor > '9') && *cursor != '_' && *cursor != '-' && *cursor != '.')
-        {
-            return false;
-        }
-    }
-    for (size_t name_index = 0; name_index < SDL_arraysize(reserved); ++name_index)
-    {
-        if (SDL_strcasecmp(name, reserved[name_index]) == 0)
-        {
-            return false;
-        }
-    }
-    const char* dot = SDL_strchr(name, '.');
-    const size_t stem_length = dot != NULL ? (size_t)(dot - name) : length;
-    for (size_t device_index = 0; device_index < SDL_arraysize(devices); ++device_index)
-    {
-        // "com" and "lpt" take one digit.
-        const size_t device_length = device_index < 4 ? 3 : 4;
-        if (stem_length == device_length && SDL_strncasecmp(name, devices[device_index], 3) == 0)
-        {
-            return false;
-        }
-    }
-    return true;
-}
-
-static bool update_parse_sha256(const char* text, Uint8* out_hash)
-{
-    if (SDL_strlen(text) != (size_t)UPDATE_SHA256_SIZE * 2)
-    {
-        return false;
-    }
-    for (int digit_index = 0; digit_index < UPDATE_SHA256_SIZE * 2; ++digit_index)
-    {
-        const char digit = text[digit_index];
-        int value = 0;
-        if (digit >= '0' && digit <= '9')
-        {
-            value = digit - '0';
-        }
-        else if (digit >= 'a' && digit <= 'f')
-        {
-            value = digit - 'a' + 10;
-        }
-        else
-        {
-            return false;
-        }
-        Uint8* byte = &out_hash[digit_index / 2];
-        *byte = (Uint8)(digit_index % 2 == 0 ? value << 4 : *byte | value);
-    }
-    return true;
-}
-
-static bool update_read_manifest_file(const cJSON* object, UpdateFile* out_file)
-{
-    const cJSON* name = cJSON_GetObjectItemCaseSensitive(object, "name");
-    const cJSON* size = cJSON_GetObjectItemCaseSensitive(object, "size");
-    const cJSON* hash = cJSON_GetObjectItemCaseSensitive(object, "sha256");
-    if (!cJSON_IsString(name) || !cJSON_IsNumber(size) || !cJSON_IsString(hash) || !update_is_safe_file_name(name->valuestring) ||
-        !(size->valuedouble >= 0.0 && size->valuedouble <= (double)UPDATE_FILE_MAX_SIZE) ||
-        size->valuedouble != SDL_floor(size->valuedouble) || !update_parse_sha256(hash->valuestring, out_file->sha256))
-    {
-        return false;
-    }
-    SDL_strlcpy(out_file->name, name->valuestring, sizeof(out_file->name));
-    out_file->size = (Uint64)size->valuedouble;
-    return true;
-}
-
-bool update_parse_manifest(const char* text, size_t length, UpdateManifest* out_manifest)
-{
-    SDL_zerop(out_manifest);
-    bool is_valid = false;
-    cJSON* root = cJSON_ParseWithLength(text, length);
-    const cJSON* format = cJSON_GetObjectItemCaseSensitive(root, "format");
-    const cJSON* version = cJSON_GetObjectItemCaseSensitive(root, "version");
-    const cJSON* files = cJSON_GetObjectItemCaseSensitive(root, "files");
-    if (!cJSON_IsNumber(format) || format->valuedouble != 1.0 || !cJSON_IsString(version) ||
-        !update_parse_version(version->valuestring, &out_manifest->version) || !cJSON_IsArray(files))
-    {
-        goto cleanup;
-    }
-    const cJSON* file = NULL;
-    cJSON_ArrayForEach(file, files)
-    {
-        UpdateFile* entry = &out_manifest->files[out_manifest->file_count];
-        if (out_manifest->file_count == UPDATE_MANIFEST_MAX_FILES || !update_read_manifest_file(file, entry))
-        {
-            goto cleanup;
-        }
-        for (int file_index = 0; file_index < out_manifest->file_count; ++file_index)
-        {
-            if (SDL_strcasecmp(out_manifest->files[file_index].name, entry->name) == 0)
-            {
-                goto cleanup;
-            }
-        }
-        ++out_manifest->file_count;
-    }
-    is_valid = out_manifest->file_count > 0;
-
-cleanup:
-    cJSON_Delete(root);
-    return is_valid;
 }
 
 bool update_check_is_due(Sint64 now_seconds, Sint64 last_check_seconds)

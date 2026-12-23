@@ -19,9 +19,10 @@
 
 #define INSTALL_APP_ID L"NickReardon.CaptureViewer"
 #define INSTALL_SWAP_LOCK_TIMEOUT_MS 30000
-#define INSTALL_MANIFEST_NAME "update_manifest.json"
-#define INSTALL_SIGNATURE_NAME "update_manifest.sig"
-#define INSTALL_MANIFEST_CAPACITY ((size_t)256 * 1024)
+#define INSTALL_PACKAGE_NAME_FORMAT "capture-viewer-%s-windows-x64.zip"
+#define INSTALL_STAGED_PACKAGE L"package.zip"
+#define INSTALL_UNPACK_TIMEOUT_MS 60000
+#define INSTALL_QUIRKS_MAX_SIZE ((Uint64)1024 * 1024)
 
 static bool install_is_managed; // This process runs from an install, whose folder is install_root.
 
@@ -90,10 +91,28 @@ void install_set_window_relaunch(SDL_Window* window)
 
 // Folders. Everything here runs with the install lock held, except on "staged", which only the update lock guards.
 
-// Deletes a folder without subfolders, which is all this layout has. What another window still uses stays for next time.
+// True after a short wait when the last call failed because something holds a file open. A virus scanner or the search
+// indexer does that with new files for a moment.
+static bool install_should_retry(int attempt)
+{
+    const DWORD error = GetLastError();
+    if (attempt >= 10 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_DIR_NOT_EMPTY))
+    {
+        return false;
+    }
+    Sleep(50);
+    SetLastError(error);
+    return true;
+}
+
+// Deletes a folder in the root. What another window still uses stays for next time.
 static bool install_delete_folder(const wchar_t* folder)
 {
     wchar_t path[INSTALL_PATH_CAPACITY];
+    if (wcslen(folder) > INSTALL_PATH_RESERVE / 2)
+    {
+        return false;
+    }
     // First, so a folder deleted halfway never looks complete.
     install_path(path, folder, L"complete");
     (void)DeleteFileW(path);
@@ -104,16 +123,41 @@ static bool install_delete_folder(const wchar_t* folder)
     {
         do
         {
-            if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 && wcslen(found.cFileName) < INSTALL_PATH_RESERVE / 2)
+            if (wcslen(found.cFileName) >= INSTALL_PATH_RESERVE / 2)
             {
-                install_path(path, folder, found.cFileName);
+                continue;
+            }
+            install_path(path, folder, found.cFileName);
+            if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+            {
                 (void)DeleteFileW(path);
+            }
+            else if ((found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            {
+                (void)RemoveDirectoryW(path); // The link, not what it leads to.
+            }
+            else if (wcscmp(found.cFileName, L".") != 0 && wcscmp(found.cFileName, L"..") != 0)
+            {
+                // Not part of this layout, but it must not block every later update.
+                wchar_t subfolder[INSTALL_PATH_RESERVE * 2];
+                (void)swprintf(subfolder, SDL_arraysize(subfolder), L"%ls\\%ls", folder, found.cFileName);
+                (void)install_delete_folder(subfolder);
             }
         } while (FindNextFileW(search, &found));
         FindClose(search);
     }
     install_path(path, folder, NULL);
     return RemoveDirectoryW(path) || GetLastError() == ERROR_FILE_NOT_FOUND;
+}
+
+static bool install_delete_staged(void)
+{
+    bool is_deleted = install_delete_folder(L"staged");
+    for (int attempt = 0; !is_deleted && install_should_retry(attempt); ++attempt)
+    {
+        is_deleted = install_delete_folder(L"staged");
+    }
+    return is_deleted;
 }
 
 // Keeps the newest earlier version, so there is always one to go back to by hand.
@@ -200,14 +244,14 @@ bool install_is_bad_version(const ReleaseVersion* version)
 
 static bool install_hash(const void* data, size_t length, Uint8* out_hash)
 {
-    return length <= ULONG_MAX && BCryptHash(BCRYPT_SHA256_ALG_HANDLE, NULL, 0, (PUCHAR)data, (ULONG)length, out_hash, UPDATE_SHA256_SIZE) >= 0;
+    return length <= ULONG_MAX && BCryptHash(BCRYPT_SHA256_ALG_HANDLE, NULL, 0, (PUCHAR)data, (ULONG)length, out_hash, INSTALL_SHA256_SIZE) >= 0;
 }
 
-bool install_verify_signature(const void* data, size_t length, const void* signature, size_t signature_length,
-                              const InstallPublicKey* keys, int key_count)
+// The signature is INSTALL_SIGNATURE_SIZE bytes.
+static bool install_verify_signature(const void* data, size_t length, const void* signature, const InstallPublicKey* keys, int key_count)
 {
-    Uint8 hash[UPDATE_SHA256_SIZE];
-    if (signature_length != INSTALL_SIGNATURE_SIZE || !install_hash(data, length, hash))
+    Uint8 hash[INSTALL_SHA256_SIZE];
+    if (!install_hash(data, length, hash))
     {
         return false;
     }
@@ -232,10 +276,40 @@ bool install_verify_signature(const void* data, size_t length, const void* signa
     return is_valid;
 }
 
-static bool install_is_file_content(const UpdateFile* file, const void* data, size_t length)
+bool install_verify_package(char* package, size_t* length, const ReleaseVersion* version, const InstallPublicKey* keys, int key_count)
 {
-    Uint8 hash[UPDATE_SHA256_SIZE];
-    return length == file->size && install_hash(data, length, hash) && SDL_memcmp(hash, file->sha256, sizeof(hash)) == 0;
+    // A zip ends with the length of its comment, two bytes with the low one first, and the comment.
+    if (*length < INSTALL_SIGNATURE_SIZE + 2)
+    {
+        return false;
+    }
+    const size_t built_length = *length - INSTALL_SIGNATURE_SIZE;
+    char* comment_length = package + built_length - 2;
+    if (comment_length[0] != INSTALL_SIGNATURE_SIZE || comment_length[1] != 0)
+    {
+        return false;
+    }
+    comment_length[0] = 0;
+    Uint8 hash[INSTALL_SHA256_SIZE];
+    if (!install_hash(package, built_length, hash))
+    {
+        return false;
+    }
+    char text[INSTALL_SHA256_SIZE * 2 + 1];
+    char version_text[RELEASE_VERSION_TEXT_CAPACITY];
+    char checksum_line[sizeof(text) + 64];
+    for (int byte_index = 0; byte_index < INSTALL_SHA256_SIZE; ++byte_index)
+    {
+        SDL_snprintf(text + (size_t)byte_index * 2, 3, "%02x", hash[byte_index]);
+    }
+    update_format_version(version, version_text, sizeof(version_text));
+    SDL_snprintf(checksum_line, sizeof(checksum_line), "%s  " INSTALL_PACKAGE_NAME_FORMAT "\n", text, version_text);
+    if (!install_verify_signature(checksum_line, SDL_strlen(checksum_line), package + built_length, keys, key_count))
+    {
+        return false;
+    }
+    *length = built_length;
+    return true;
 }
 
 // Install
@@ -294,97 +368,146 @@ static bool install_write_staged_file(const wchar_t* name, const void* data, siz
     return is_written;
 }
 
-static bool install_fetch_manifest(const InstallSource* source, const ReleaseVersion* wanted, UpdateManifest* out_manifest, char* error,
-                                   size_t error_size)
+// Runs the tar.exe that is part of Windows since version 1803. It reads zip files, and leaves out paths that lead out
+// of the folder. Everything goes into "staged" without folders, because the app's folder has none.
+static bool install_unpack(char* error, size_t error_size)
 {
     bool succeeded = false;
-    char* text = NULL;
-    char* signature = NULL;
-    size_t text_length = 0;
-    size_t signature_length = 0;
-    if (!source->fetch(source->user_data, wanted, INSTALL_MANIFEST_NAME, INSTALL_MANIFEST_CAPACITY, &text, &text_length, error, error_size) ||
-        !source->fetch(source->user_data, wanted, INSTALL_SIGNATURE_NAME, INSTALL_SIGNATURE_SIZE + 1, &signature, &signature_length, error,
-                       error_size))
+    wchar_t staged[INSTALL_PATH_CAPACITY];
+    wchar_t program[MAX_PATH + 16];
+    // Relative names, because tar.exe does not take every character in an argument.
+    wchar_t command_line[] = L"tar.exe -xf " INSTALL_STAGED_PACKAGE L" --strip-components 2 */current/*";
+    STARTUPINFOW startup;
+    PROCESS_INFORMATION process;
+    DWORD exit_code = 1;
+    install_path(staged, L"staged", NULL);
+    ZeroMemory(&startup, sizeof(startup));
+    startup.cb = sizeof(startup);
+    const UINT length = GetSystemDirectoryW(program, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH)
+    {
+        SDL_strlcpy(error, "The Windows folder was not found, so the update could not be unpacked.", error_size);
+        return false;
+    }
+    (void)wcscat_s(program, SDL_arraysize(program), L"\\tar.exe");
+    if (!CreateProcessW(program, command_line, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, staged, &startup, &process))
+    {
+        SDL_snprintf(error, error_size, "Windows could not unpack the update (error %lu). Install it from the release page.", GetLastError());
+        return false;
+    }
+    if (WaitForSingleObject(process.hProcess, INSTALL_UNPACK_TIMEOUT_MS) != WAIT_OBJECT_0)
+    {
+        (void)TerminateProcess(process.hProcess, 1);
+        (void)WaitForSingleObject(process.hProcess, INSTALL_UNPACK_TIMEOUT_MS);
+    }
+    (void)GetExitCodeProcess(process.hProcess, &exit_code);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    succeeded = exit_code == 0 && install_exists(L"staged", INSTALL_APP);
+    if (!succeeded)
+    {
+        SDL_snprintf(error, error_size, "The update could not be unpacked (tar.exe ended with %lu), so it was not installed.", exit_code);
+    }
+    return succeeded;
+}
+
+// Returns once the unpacked files are on the disk, so the complete marker written after it never vouches for lost data.
+static bool install_flush_staged(void)
+{
+    wchar_t path[INSTALL_PATH_CAPACITY];
+    WIN32_FIND_DATAW found;
+    install_path(path, L"staged", L"*");
+    const HANDLE search = FindFirstFileW(path, &found);
+    bool is_flushed = search != INVALID_HANDLE_VALUE;
+    if (!is_flushed)
+    {
+        return false;
+    }
+    do
+    {
+        if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+        {
+            install_path(path, L"staged", found.cFileName);
+            HANDLE handle = INVALID_HANDLE_VALUE;
+            int attempt = 0;
+            do
+            {
+                handle = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                                     FILE_ATTRIBUTE_NORMAL, NULL);
+            } while (handle == INVALID_HANDLE_VALUE && install_should_retry(attempt++));
+            is_flushed = handle != INVALID_HANDLE_VALUE && FlushFileBuffers(handle);
+            if (handle != INVALID_HANDLE_VALUE)
+            {
+                CloseHandle(handle);
+            }
+        }
+    } while (is_flushed && FindNextFileW(search, &found));
+    FindClose(search);
+    return is_flushed;
+}
+
+// The one file people edit. Its old content stays beside the new one.
+static bool install_keep_quirks(void)
+{
+    size_t old_length = 0;
+    size_t new_length = 0;
+    char* old_data = install_read_file(L"current", L"quirks.json", INSTALL_QUIRKS_MAX_SIZE, &old_length);
+    char* new_data = install_read_file(L"staged", L"quirks.json", INSTALL_QUIRKS_MAX_SIZE, &new_length);
+    const bool is_same = old_data == NULL || (new_data != NULL && old_length == new_length && SDL_memcmp(old_data, new_data, old_length) == 0);
+    const bool is_kept = is_same || install_write_staged_file(L"quirks_previous.json", old_data, old_length);
+    SDL_free(old_data);
+    SDL_free(new_data);
+    return is_kept;
+}
+
+// Downloads the release's zip, checks it and fills "staged" with the app's folder from it.
+static bool install_stage_package(const InstallSource* source, const ReleaseVersion* wanted, char* error, size_t error_size)
+{
+    bool succeeded = false;
+    char* package = NULL;
+    size_t length = 0;
+    char version[RELEASE_VERSION_TEXT_CAPACITY];
+    char name[64];
+    wchar_t package_path[INSTALL_PATH_CAPACITY];
+    install_path(package_path, L"staged", INSTALL_STAGED_PACKAGE);
+    update_format_version(wanted, version, sizeof(version));
+    SDL_snprintf(name, sizeof(name), INSTALL_PACKAGE_NAME_FORMAT, version);
+    if (!source->fetch(source->user_data, wanted, name, INSTALL_PACKAGE_CAPACITY, &package, &length, error, error_size))
     {
         goto cleanup;
     }
-    // Nothing in the manifest is read before this.
-    if (!install_verify_signature(text, text_length, signature, signature_length, source->keys, source->key_count))
+    // Nothing is unpacked before this.
+    if (!install_verify_package(package, &length, wanted, source->keys, source->key_count))
     {
         SDL_strlcpy(error, "The update's signature is not valid, so it was not installed.", error_size);
         goto cleanup;
     }
-    if (!update_parse_manifest(text, text_length, out_manifest))
+    install_step(source, "verified");
+    if (!install_write_staged_file(INSTALL_STAGED_PACKAGE, package, length))
     {
-        SDL_strlcpy(error, "This version cannot read the update's file list. Install it from the release page.", error_size);
+        SDL_snprintf(error, error_size, "The update could not be written (error %lu).", GetLastError());
         goto cleanup;
     }
-    // An old signed manifest served in place of the new one.
-    if (update_compare_versions(&out_manifest->version, wanted) != 0)
+    install_step(source, "downloaded");
+    if (!install_unpack(error, error_size))
     {
-        SDL_strlcpy(error, "The update's file list is for another version, so it was not installed.", error_size);
         goto cleanup;
     }
-    bool has_app = false;
-    for (int file_index = 0; file_index < out_manifest->file_count; ++file_index)
+    install_step(source, "unpacked");
+    bool is_package_deleted = DeleteFileW(package_path);
+    for (int attempt = 0; !is_package_deleted && install_should_retry(attempt); ++attempt)
     {
-        has_app = has_app || SDL_strcmp(out_manifest->files[file_index].name, "capture_viewer.exe") == 0;
+        is_package_deleted = DeleteFileW(package_path);
     }
-    if (!has_app)
+    if (!is_package_deleted || !install_keep_quirks() || !install_flush_staged())
     {
-        SDL_strlcpy(error, "The update's file list has no app in it, so it was not installed.", error_size);
+        SDL_snprintf(error, error_size, "The update could not be written (error %lu).", GetLastError());
         goto cleanup;
     }
     succeeded = true;
 
 cleanup:
-    SDL_free(text);
-    SDL_free(signature);
-    return succeeded;
-}
-
-// Puts one file into "staged", from "current" when that has the same content, otherwise from the release.
-static bool install_stage_file(const InstallSource* source, const UpdateManifest* manifest, const UpdateFile* file, char* error,
-                               size_t error_size)
-{
-    bool succeeded = false;
-    wchar_t name[UPDATE_FILE_NAME_CAPACITY];
-    (void)swprintf(name, SDL_arraysize(name), L"%hs", file->name);
-    size_t length = 0;
-    char* data = install_read_file(L"current", name, UPDATE_FILE_MAX_SIZE, &length);
-    if (data != NULL && !install_is_file_content(file, data, length))
-    {
-        // The one file people edit. Its old content stays beside the new one.
-        if (SDL_strcasecmp(file->name, "quirks.json") == 0 && !install_write_staged_file(L"quirks_previous.json", data, length))
-        {
-            goto write_failed;
-        }
-        SDL_free(data);
-        data = NULL;
-    }
-    if (data == NULL)
-    {
-        if (!source->fetch(source->user_data, &manifest->version, file->name, (size_t)file->size + 1, &data, &length, error, error_size))
-        {
-            goto cleanup;
-        }
-        if (!install_is_file_content(file, data, length))
-        {
-            SDL_snprintf(error, error_size, "%s arrived damaged or changed, so the update was not installed.", file->name);
-            goto cleanup;
-        }
-    }
-    if (install_write_staged_file(name, data, length))
-    {
-        succeeded = true;
-        goto cleanup;
-    }
-
-write_failed:
-    SDL_snprintf(error, error_size, "%s could not be written (error %lu).", file->name, GetLastError());
-
-cleanup:
-    SDL_free(data);
+    SDL_free(package);
     return succeeded;
 }
 
@@ -430,7 +553,7 @@ cleanup:
 bool install_update(const InstallSource* source, const ReleaseVersion* own_version, const ReleaseVersion* wanted, char* error, size_t error_size)
 {
     bool succeeded = false;
-    UpdateManifest* manifest = NULL;
+    bool owns_staged = false;
     wchar_t staged[INSTALL_PATH_CAPACITY];
     char version[RELEASE_VERSION_TEXT_CAPACITY];
     char installed[INSTALL_VERSION_CAPACITY];
@@ -459,30 +582,16 @@ bool install_update(const InstallSource* source, const ReleaseVersion* own_versi
         SDL_snprintf(error, error_size, "Version %s is not newer than this one.", version);
         goto cleanup;
     }
-    manifest = (UpdateManifest*)SDL_malloc(sizeof(UpdateManifest));
-    if (manifest == NULL)
-    {
-        SDL_strlcpy(error, "Out of memory.", error_size);
-        goto cleanup;
-    }
-    if (!install_delete_folder(L"staged") || !CreateDirectoryW(staged, NULL))
+    owns_staged = true;
+    if (!install_delete_staged() || !CreateDirectoryW(staged, NULL))
     {
         SDL_snprintf(error, error_size, "The app's folder cannot be written to (error %lu). Install from the release page.", GetLastError());
         goto cleanup;
     }
     install_step(source, "created");
-    if (!install_fetch_manifest(source, wanted, manifest, error, error_size))
+    if (!install_stage_package(source, wanted, error, error_size))
     {
         goto cleanup;
-    }
-    install_step(source, "verified");
-    for (int file_index = 0; file_index < manifest->file_count; ++file_index)
-    {
-        if (!install_stage_file(source, manifest, &manifest->files[file_index], error, error_size))
-        {
-            goto cleanup;
-        }
-        install_step(source, "file");
     }
     // The marker is written last: until it is there, a launcher does not use the folder.
     if (!install_write_text(L"staged", L"version", version, false) || !install_write_text(L"staged", L"trial", version, false) ||
@@ -496,11 +605,10 @@ bool install_update(const InstallSource* source, const ReleaseVersion* own_versi
     install_step(source, "swapped");
 
 cleanup:
-    if (!succeeded && manifest != NULL)
+    if (!succeeded && owns_staged)
     {
-        (void)install_delete_folder(L"staged");
+        (void)install_delete_staged();
     }
-    SDL_free(manifest);
     install_unlock(update_lock);
     return succeeded;
 }

@@ -42,30 +42,6 @@ void update_read_release_response(int http_status, const char* body, size_t body
 // set back, counts as due.
 bool update_check_is_due(Sint64 now_seconds, Sint64 last_check_seconds);
 
-// The signed list of a release's files (issue #82). install.c checks the signature first.
-#define UPDATE_MANIFEST_MAX_FILES 128
-#define UPDATE_FILE_NAME_CAPACITY 64
-#define UPDATE_FILE_MAX_SIZE ((Uint64)256 * 1024 * 1024)
-#define UPDATE_SHA256_SIZE 32
-
-typedef struct UpdateFile
-{
-    char name[UPDATE_FILE_NAME_CAPACITY];
-    Uint64 size;
-    Uint8 sha256[UPDATE_SHA256_SIZE];
-} UpdateFile;
-
-typedef struct UpdateManifest
-{
-    ReleaseVersion version;
-    UpdateFile files[UPDATE_MANIFEST_MAX_FILES];
-    int file_count;
-} UpdateManifest;
-
-// Refuses the whole manifest when anything in it is not as expected. File names must be plain names that Windows
-// takes literally and that install_layout.h does not use itself.
-bool update_parse_manifest(const char* text, size_t length, UpdateManifest* out_manifest);
-
 #if defined(_WIN32)
 // One blocking HTTPS GET, following redirects to other HTTPS addresses. Fails unless the whole answer arrived and is
 // smaller than capacity. The caller frees *out_body with SDL_free. Logs nothing, any thread.

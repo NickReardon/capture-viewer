@@ -11,6 +11,9 @@
 #define INSTALL_ERROR_CAPACITY 256
 #define INSTALL_PUBLIC_KEY_SIZE 64 // ECDSA P-256, x then y.
 #define INSTALL_SIGNATURE_SIZE 64  // r then s.
+#define INSTALL_SHA256_SIZE 32
+// Ceiling: the download gets a buffer of this size, whatever the zip's size. Upgrade: size it from Content-Length.
+#define INSTALL_PACKAGE_CAPACITY ((size_t)64 * 1024 * 1024)
 
 typedef struct InstallPublicKey
 {
@@ -54,5 +57,10 @@ typedef struct InstallSource
 // Blocking. What install_start runs on its thread.
 bool install_update(const InstallSource* source, const ReleaseVersion* own_version, const ReleaseVersion* wanted, char* error, size_t error_size);
 // Exposed for tests.
-bool install_verify_signature(const void* data, size_t length, const void* signature, size_t signature_length,
-                              const InstallPublicKey* keys, int key_count);
+//
+// A release's zip ends with its signature, as the zip's comment. The signature is for a checksum line of the zip as it
+// was built, without the comment: "<SHA-256 in hex>  capture-viewer-<version>-windows-x64.zip" and a line feed. The name
+// keeps an old signed zip from passing as a newer version. tools/update_signing.py signs.
+//
+// Takes the signature off again when it is valid, which changes the length. Otherwise returns false.
+bool install_verify_package(char* package, size_t* length, const ReleaseVersion* version, const InstallPublicKey* keys, int key_count);

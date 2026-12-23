@@ -1,6 +1,6 @@
 name: Sign release
 
-# Signs the update file list of a draft release, so the app installs it (issue #82).
+# Puts a signature into a draft release's Windows zip, so the app installs it (issue #82).
 #
 # This is a second workflow because a tag push runs the workflow file of the tagged commit, and a changed file
 # there must not reach the signing key. "workflow_run" always runs this file from main, and the release-signing
@@ -8,7 +8,7 @@ name: Sign release
 #
 # 1. "check" has no key. It verifies where the files came from and shows what would be signed.
 # 2. "sign" waits for the owner's approval of the release-signing environment. Only the owner approves.
-# 3. "attach" adds the signature to the draft.
+# 3. "attach" replaces the draft's zip with the signed one, which has the signature as its comment.
 
 on:
   workflow_run:
@@ -31,7 +31,7 @@ jobs:
       attestations: read
       contents: read
     outputs:
-      manifest-sha256: ${{ steps.check.outputs.manifest-sha256 }}
+      checksum-line: ${{ steps.check.outputs.checksum-line }}
     env:
       TAG: ${{ github.event.workflow_run.head_branch }}
       COMMIT: ${{ github.event.workflow_run.head_sha }}
@@ -63,19 +63,18 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
 
-      # The file list holds the hash of every file an update downloads, so its attestation covers them all.
       - name: Verify the build attestation
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-
-          gh attestation verify release-files/update_manifest.json --repo "$GITHUB_REPOSITORY"
+          gh attestation verify "release-files/capture-viewer-${TAG#v}-windows-x64.zip" --repo "$GITHUB_REPOSITORY"
           --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
           --source-ref "refs/tags/$TAG" --source-digest "$COMMIT" --deny-self-hosted-runners
 
-      - name: Check the files and show what would be signed
+      - name: Check the zip and show what would be signed
         id: check
         run: |
-          python3 -I tools/update_signing.py check release-files "${TAG#v}" > files.md
+          line=$(python3 -I tools/update_signing.py describe release-files "${TAG#v}")
           {
             echo "## Capture Viewer ${TAG#v}"
             echo
@@ -83,14 +82,18 @@ jobs:
             echo
             echo "Commit: [\`$COMMIT\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$COMMIT)"
             echo
-            cat files.md
+            echo "What gets signed is the SHA-256 and name of the zip, as the draft has it now:"
+            echo
+            echo '```'
+            echo "$line"
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "manifest-sha256=$(sha256sum release-files/update_manifest.json | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          echo "checksum-line=$line" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: update-manifest
-          path: release-files/update_manifest.json
+          name: unsigned-package
+          path: release-files
           if-no-files-found: error
 
   sign:
@@ -104,25 +107,19 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: update-manifest
-          path: signing
-
-      - name: Check that this is the approved file list
-        env:
-          MANIFEST_SHA256: ${{ needs.check.outputs.manifest-sha256 }}
-        run: echo "$MANIFEST_SHA256  signing/update_manifest.json" | sha256sum -c -
-
+      # The line the approval showed. This job never gets the zip.
       - name: Sign
         env:
+          CHECKSUM_LINE: ${{ needs.check.outputs.checksum-line }}
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
-        run: python3 -I tools/update_signing.py sign signing/update_manifest.json signing/update_manifest.sig
+        run: |
+          echo "$CHECKSUM_LINE" > checksum_line.txt
+          python3 -I tools/update_signing.py sign checksum_line.txt update.sig
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: update-signature
-          path: signing/update_manifest.sig
+          path: update.sig
           if-no-files-found: error
 
   attach:
@@ -130,16 +127,36 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ github.event.workflow_run.head_branch }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-package
+          path: release-files
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: update-signature
 
-      - name: Attach the signature to the draft release
+      - name: Check the signature and put it into the zip
+        run: python3 -I tools/update_signing.py attach release-files "${TAG#v}" update.sig
+
+      # The signature changed the zip, so the build's attestation no longer fits it.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release-files/*
+
+      - name: Replace the zip in the draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.event.workflow_run.head_branch }}
         run: |
-          gh release upload "$TAG" update_manifest.sig --clobber
+          gh release upload "$TAG" "release-files/capture-viewer-${TAG#v}-windows-x64.zip" --clobber
           gh release edit "$TAG" --title "Capture Viewer ${TAG#v}"

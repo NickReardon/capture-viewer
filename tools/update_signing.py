@@ -1,68 +1,47 @@
-"""Makes, checks and signs the file list that the in-app updater downloads (issue #82).
+"""Signs the Windows zip that the in-app updater downloads (issue #82).
 
-  manifest <release-files> <app-folder> <version>  Copies the app's files to the release files and lists them.
-  check <release-files> <version>                  Checks the listed files and prints them as Markdown.
-  sign <manifest> <signature>                      Signs with the PEM private key in UPDATE_SIGNING_KEY.
+  describe <release-files> <version>            Prints the checksum line that is signed for the version's zip.
+  sign <checksum-line-file> <signature>         Signs it with the PEM private key in UPDATE_SIGNING_KEY.
+  attach <release-files> <version> <signature>  Checks the signature and puts it into the zip.
 
-"check" and "sign" run in sign.yml, always from main. They treat the release files as untrusted data.
-Needs nothing but Python, and OpenSSL for "sign".
+The signature becomes the zip's comment, so programs that open zip files ignore it. It is for the zip as it was built,
+without a comment. install_verify_package in src/install.c is the other side.
+All of it runs in sign.yml, always from main, and treats the release files as untrusted data.
+Needs nothing but Python, and OpenSSL for "sign" and "attach".
 """
 import hashlib
-import json
 import os
 import pathlib
 import re
-import shutil
 import subprocess
 import sys
+import tempfile
 
-MANIFEST_NAME = "update_manifest.json"
 KEYS_HEADER = pathlib.Path(__file__).resolve().parent.parent / "src" / "update_keys.h"
-FILE_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,62}")
-FILE_MAX_COUNT = 128
-FILE_MAX_SIZE = 256 * 1024 * 1024
+PACKAGE_CAPACITY = 64 * 1024 * 1024  # As in install.h.
 COORDINATE_SIZE = 32  # ECDSA P-256
+SIGNATURE_SIZE = 2 * COORDINATE_SIZE
+# DER for "an elliptic curve public key on P-256, uncompressed", which x and y follow.
+PUBLIC_KEY_PREFIX = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d03010703420004")
 
 
-def describe(path):
+def read_package(folder, version):
+    path = pathlib.Path(folder) / f"capture-viewer-{version}-windows-x64.zip"
+    if path.is_symlink() or not path.is_file() or path.stat().st_size + SIGNATURE_SIZE >= PACKAGE_CAPACITY:
+        sys.exit(f"{path.name} is missing or too large")
     data = path.read_bytes()
-    return {"name": path.name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    # The last record of a zip is 22 bytes, ending with the length of the comment, when there is none.
+    if len(data) < 22 or data[-22:-18] != b"PK\5\6" or data[-2:] != b"\0\0":
+        sys.exit(f"{path.name} is not a zip without a comment")
+    return path, data
 
 
-def make_manifest(release_folder, app_folder, version):
-    files = []
-    for path in sorted(pathlib.Path(app_folder).iterdir()):
-        if not path.is_file() or not FILE_NAME.fullmatch(path.name):
-            sys.exit(f"An update cannot download {path.name!r}: it must be a file with a plain name")
-        if (pathlib.Path(release_folder) / path.name).exists():
-            sys.exit(f"Two release files are named {path.name}")
-        shutil.copyfile(path, pathlib.Path(release_folder) / path.name)
-        files.append(describe(path))
-    text = json.dumps({"format": 1, "version": version, "files": files}, indent=1) + "\n"
-    (pathlib.Path(release_folder) / MANIFEST_NAME).write_bytes(text.encode("ascii"))
-    check_manifest(release_folder, version)
+def checksum_line(path, data):
+    return f"{hashlib.sha256(data).hexdigest()}  {path.name}\n"
 
 
-def check_manifest(release_folder, version):
-    folder = pathlib.Path(release_folder)
-    manifest = json.loads((folder / MANIFEST_NAME).read_text("ascii"))
-    files = manifest["files"]
-    names = [file["name"] for file in files]
-    if manifest.keys() != {"format", "version", "files"} or manifest["format"] != 1 or manifest["version"] != version:
-        sys.exit(f"{MANIFEST_NAME} is not a format 1 file list for version {version}")
-    if not 0 < len(files) <= FILE_MAX_COUNT or "capture_viewer.exe" not in names:
-        sys.exit("The file list is too long or has no app in it")
-    if not all(isinstance(name, str) and FILE_NAME.fullmatch(name) for name in names):
-        sys.exit("The file list has a name that is not a plain file name")
-    if len({name.lower() for name in names}) != len(names):
-        sys.exit("The file list names a file twice")
-    for file in files:
-        path = folder / file["name"]
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > FILE_MAX_SIZE or describe(path) != file:
-            sys.exit(f"{file['name']} is missing, too large or differs from the file list")
-    print("| File | Bytes | SHA-256 |\n| --- | ---: | --- |")
-    for file in files:
-        print(f"| {file['name']} | {file['size']} | `{file['sha256']}` |")
+def describe(folder, version):
+    print(checksum_line(*read_package(folder, version)), end="")
 
 
 def openssl(arguments, key):
@@ -84,23 +63,56 @@ def raw_signature(der):
     return b"".join(value.to_bytes(COORDINATE_SIZE, "big") for value in values)
 
 
+def der_signature(raw):
+    """The reverse of raw_signature, for OpenSSL. Every length fits in one byte."""
+    numbers = b""
+    for start in (0, COORDINATE_SIZE):
+        value = int.from_bytes(raw[start : start + COORDINATE_SIZE], "big")
+        # One more bit than the value needs, because the numbers are signed.
+        data = value.to_bytes(value.bit_length() // 8 + 1, "big")
+        numbers += bytes([2, len(data)]) + data
+    return bytes([0x30, len(numbers)]) + numbers
+
+
 def trusted_keys():
     data = bytes(int(value, 16) for value in re.findall(r"\b0x([0-9A-Fa-f]{2})\b", KEYS_HEADER.read_text("utf-8")))
-    return [data[start : start + 2 * COORDINATE_SIZE] for start in range(0, len(data), 2 * COORDINATE_SIZE)]
+    return [data[start : start + SIGNATURE_SIZE] for start in range(0, len(data), SIGNATURE_SIZE)]
 
 
-def sign_manifest(manifest_path, signature_path):
+def sign(line_path, signature_path):
     key = os.environ["UPDATE_SIGNING_KEY"].encode("ascii")
-    public_key = openssl(["pkey", "-in", "/dev/stdin", "-pubout", "-outform", "DER"], key)[-2 * COORDINATE_SIZE :]
+    public_key = openssl(["pkey", "-in", "/dev/stdin", "-pubout", "-outform", "DER"], key)[-SIGNATURE_SIZE:]
     if public_key not in trusted_keys():
         sys.exit(f"The app does not trust this key: its public key is not in {KEYS_HEADER.name}")
-    signature = raw_signature(openssl(["dgst", "-sha256", "-sign", "/dev/stdin", manifest_path], key))
+    signature = raw_signature(openssl(["dgst", "-sha256", "-sign", "/dev/stdin", line_path], key))
     pathlib.Path(signature_path).write_bytes(signature)
-    print(f"Signed {manifest_path}")
+    print(f"Signed: {pathlib.Path(line_path).read_text('ascii').strip()}")
+
+
+def is_trusted(line, signature):
+    with tempfile.TemporaryDirectory() as folder:
+        signature_path = pathlib.Path(folder, "signature")
+        signature_path.write_bytes(der_signature(signature))
+        for number, key in enumerate(trusted_keys()):
+            key_path = pathlib.Path(folder, f"key{number}")
+            key_path.write_bytes(PUBLIC_KEY_PREFIX + key)
+            command = ["openssl", "dgst", "-sha256", "-verify", key_path, "-keyform", "DER", "-signature", signature_path]
+            if subprocess.run(command, input=line, capture_output=True, check=False).returncode == 0:
+                return True
+    return False
+
+
+def attach(folder, version, signature_path):
+    path, data = read_package(folder, version)
+    signature = pathlib.Path(signature_path).read_bytes()
+    if len(signature) != SIGNATURE_SIZE or not is_trusted(checksum_line(path, data).encode("ascii"), signature):
+        sys.exit(f"The signature is not valid for {path.name}")
+    path.write_bytes(data[:-2] + SIGNATURE_SIZE.to_bytes(2, "little") + signature)
+    print(f"Signed {path.name}")
 
 
 if __name__ == "__main__":
-    COMMANDS = {"manifest": (make_manifest, 3), "check": (check_manifest, 2), "sign": (sign_manifest, 2)}
+    COMMANDS = {"describe": (describe, 2), "sign": (sign, 2), "attach": (attach, 3)}
     command, argument_count = COMMANDS.get(sys.argv[1] if len(sys.argv) > 1 else "", (None, 0))
     if command is None or len(sys.argv) != argument_count + 2:
         sys.exit(__doc__)
