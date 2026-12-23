@@ -32,33 +32,44 @@ try {
     }
     $folder = $topLevel[0].FullName
 
+    # The launcher is alone at the root. The app's folder is flat, because an update downloads its files one by one.
+    $appFolder = Join-Path $folder 'current'
+    $rootNames = (Get-ChildItem $folder | Sort-Object Name).Name -join ', '
+    if ($rootNames -ne 'capture_viewer.exe, current') {
+        throw "Expected capture_viewer.exe and current at the root, found: $rootNames"
+    }
     foreach ($name in 'capture_viewer.exe', 'SDL3.dll', 'vcruntime140.dll', 'quirks.json', 'LICENSE',
-        'THIRD_PARTY_NOTICES.txt', 'licenses\cimgui.txt', 'licenses\cjson.txt', 'licenses\ffmpeg.txt',
-        'licenses\fsr1.txt', 'licenses\imgui.txt', 'licenses\sdl3.txt') {
-        if (-not (Test-Path (Join-Path $folder $name))) {
+        'THIRD_PARTY_NOTICES.txt', 'license_cimgui.txt', 'license_cjson.txt', 'license_ffmpeg.txt',
+        'license_fsr1.txt', 'license_imgui.txt', 'license_sdl3.txt') {
+        if (-not (Test-Path (Join-Path $appFolder $name))) {
             throw "$name is missing from the package"
         }
+    }
+    if (Get-ChildItem $appFolder -Directory) {
+        throw 'The current folder has a subfolder, which an update cannot download'
     }
     if (Get-ChildItem $folder -Recurse -Filter *.pdb) {
         throw 'The package contains a PDB'
     }
 
     $executable = Join-Path $folder 'capture_viewer.exe'
-    $productVersion = (Get-Item $executable).VersionInfo.ProductVersion
-    if ($productVersion -ne $Version) {
-        throw "capture_viewer.exe has version '$productVersion', expected '$Version'"
+    foreach ($path in $executable, (Join-Path $appFolder 'capture_viewer.exe')) {
+        $productVersion = (Get-Item $path).VersionInfo.ProductVersion
+        if ($productVersion -ne $Version) {
+            throw "$path has version '$productVersion', expected '$Version'"
+        }
     }
 
     # A build machine has the Visual C++ runtime in System32, so finding a DLL there proves nothing for it.
     $system32 = Join-Path $env:SystemRoot 'System32'
-    foreach ($binary in Get-ChildItem $folder -File | Where-Object Extension -in '.exe', '.dll') {
+    foreach ($binary in Get-ChildItem $folder -File -Recurse | Where-Object Extension -in '.exe', '.dll') {
         $imports = & $dumpbin /nologo /dependents $binary.FullName |
             ForEach-Object { if ($_ -match '^\s+(\S+\.dll)\s*$') { $Matches[1] } }
         if ($LASTEXITCODE -ne 0) {
             throw "dumpbin failed on $($binary.Name)"
         }
         foreach ($import in $imports) {
-            $isInPackage = Test-Path (Join-Path $folder $import)
+            $isInPackage = Test-Path (Join-Path $binary.DirectoryName $import)
             $isPartOfWindows = $import -match '^(api|ext)-ms-' -or ((Test-Path (Join-Path $system32 $import)) -and
                 $import -notmatch '^(vcruntime|msvcp|concrt|vccorlib|vcomp)')
             if (-not ($isInPackage -or $isPartOfWindows)) {
@@ -67,6 +78,7 @@ try {
         }
     }
 
+    # Through the launcher, so this also checks that it finds the app and passes on arguments, output and exit code.
     $env:PATH = $system32
     $env:SDL_AUDIO_DRIVER = 'dummy'
     & $cmake "-DAPP=$executable" -DFRAME_RATE=30 -DSECONDS=3 `

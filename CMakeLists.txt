@@ -163,7 +163,18 @@ target_compile_definitions(capture_viewer PRIVATE CAPTURE_VIEWER_VERSION="${PROJ
 if(WIN32)
     # MiniDumpWriteDump for the crash dump in diagnostics.c. Part of Windows, not a third-party dependency.
     target_link_libraries(capture_viewer PRIVATE dbghelp)
-    target_sources(capture_viewer PRIVATE src/app_resources.rc)
+    target_sources(capture_viewer PRIVATE src/app_resources.rc src/install.c src/install.h)
+
+    # The launcher at the root of an install (issue #89). It carries the app's name and icon, so it is built in a
+    # folder of its own. Its C runtime is static, so it runs even when the app's DLLs are damaged.
+    add_executable(capture_viewer_launcher WIN32 src/launcher.c src/app_resources.rc)
+    target_link_libraries(capture_viewer_launcher PRIVATE capture_viewer_options)
+    target_compile_definitions(capture_viewer_launcher PRIVATE CAPTURE_VIEWER_VERSION="${PROJECT_VERSION}"
+        CAPTURE_VIEWER_VERSION_NUMBERS=${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},0)
+    set_target_properties(capture_viewer_launcher PROPERTIES
+        OUTPUT_NAME capture_viewer
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/launcher
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 # The quirks file (ADR 0008) is read from the executable's folder. A target built after the app rather
 # than a post-build step, so an edit to the file alone is copied on the next build.
@@ -191,6 +202,18 @@ if(BUILD_TESTING)
         target_compile_definitions(capture_viewer_tests PRIVATE CAPTURE_VIEWER_REQUIRE_LGPL_FFMPEG=1)
     endif()
     add_test(NAME capture_viewer_tests COMMAND capture_viewer_tests)
+
+    if(WIN32)
+        # The real launcher on installs broken on purpose, with a stand-in for the app.
+        add_executable(launcher_test_app WIN32 tests/launcher_test_app.c)
+        add_executable(launcher_tests tests/test_launcher.c)
+        foreach(target IN ITEMS launcher_test_app launcher_tests)
+            target_link_libraries(${target} PRIVATE capture_viewer_options)
+            target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
+        endforeach()
+        add_test(NAME capture_viewer_launcher_tests
+            COMMAND launcher_tests $<TARGET_FILE:capture_viewer_launcher> $<TARGET_FILE:launcher_test_app>)
+    endif()
 
     # The whole app on a replay file: capture thread, upload, render, present and replay audio through
     # the dummy audio driver. Skipped on machines where SDL finds no GPU device.
@@ -328,25 +351,28 @@ if(WIN32)
     if(POLICY CMP0207)
         cmake_policy(SET CMP0207 NEW)
     endif()
+    # The launcher is alone at the root, the app and everything it needs are in "current" (issue #89). That folder
+    # is flat, because an update downloads its files one by one from the release, where names have no folders.
+    install(TARGETS capture_viewer_launcher RUNTIME DESTINATION .)
     # Every DLL the app loads at startup, found by reading the import tables. An unresolved one fails the install.
     install(TARGETS capture_viewer
         RUNTIME_DEPENDENCIES
             DIRECTORIES $<TARGET_FILE_DIR:capture_viewer>
             PRE_EXCLUDE_REGEXES "^api-ms-" "^ext-ms-"
             POST_EXCLUDE_REGEXES "[/\\\\][Ss][Yy][Ss][Tt][Ee][Mm]32[/\\\\]"
-        RUNTIME DESTINATION .
+        RUNTIME DESTINATION current
     )
     # The Visual C++ runtime goes beside the executable, so the zip runs without the redistributable installed.
-    set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION .)
+    set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION current)
     include(InstallRequiredSystemLibraries)
 
-    install(FILES data/quirks.json LICENSE data/THIRD_PARTY_NOTICES.txt DESTINATION .)
-    install(FILES ${cimgui_SOURCE_DIR}/LICENSE DESTINATION licenses RENAME cimgui.txt)
-    install(FILES ${cimgui_SOURCE_DIR}/imgui/LICENSE.txt DESTINATION licenses RENAME imgui.txt)
-    install(FILES shaders/third_party/ffx/LICENSE.txt DESTINATION licenses RENAME fsr1.txt)
+    install(FILES data/quirks.json LICENSE data/THIRD_PARTY_NOTICES.txt DESTINATION current)
+    install(FILES ${cimgui_SOURCE_DIR}/LICENSE DESTINATION current RENAME license_cimgui.txt)
+    install(FILES ${cimgui_SOURCE_DIR}/imgui/LICENSE.txt DESTINATION current RENAME license_imgui.txt)
+    install(FILES shaders/third_party/ffx/LICENSE.txt DESTINATION current RENAME license_fsr1.txt)
     foreach(port IN ITEMS cjson ffmpeg sdl3)
         install(FILES ${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share/${port}/copyright
-            DESTINATION licenses RENAME ${port}.txt)
+            DESTINATION current RENAME license_${port}.txt)
     endforeach()
 
     set(CPACK_GENERATOR ZIP)

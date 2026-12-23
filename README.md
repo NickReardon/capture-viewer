@@ -27,7 +27,7 @@ Humans and coding agents follow [AGENTS.md](AGENTS.md).
 
 ## Download
 
-Windows 10 or later, 64-bit: get `capture-viewer-<version>-windows-x64.zip` from [Releases](https://github.com/NickReardon/capture-viewer/releases), extract it anywhere and run `capture_viewer.exe`. Nothing else needs installing. The app is not code signed yet ([#15](https://github.com/NickReardon/capture-viewer/issues/15)), so Windows may warn on the first start. When a newer release is out, the overlay says so and links to it (see [Using it](#using-it)). To update, extract the new version, your settings carry over.
+Windows 10 or later, 64-bit: get `capture-viewer-<version>-windows-x64.zip` from [Releases](https://github.com/NickReardon/capture-viewer/releases), extract it anywhere and run `capture_viewer.exe`. That is a small launcher, the app itself is in the `current` folder beside it. Nothing else needs installing. The app is not code signed yet ([#15](https://github.com/NickReardon/capture-viewer/issues/15)), so Windows may warn on the first start. When a newer release is out, the overlay says so and links to it (see [Using it](#using-it)). To update, extract the new version, your settings carry over.
 
 ## Building
 
