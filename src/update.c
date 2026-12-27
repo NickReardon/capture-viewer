@@ -20,7 +20,10 @@
 #endif
 
 #define UPDATE_HOST "api.github.com"
-#define UPDATE_PATH "/repos/NickReardon/capture-viewer/releases/latest" // Leaves out drafts and prereleases.
+#define UPDATE_LATEST_PATH "/repos/NickReardon/capture-viewer/releases/latest" // Leaves out drafts and prereleases.
+// Newest first, without drafts. Holds FFmpeg's source releases too, whose tags are not versions.
+// Ceiling: a version older than the 10 newest releases is not seen. Upgrade: ask for further pages.
+#define UPDATE_LIST_PATH "/repos/NickReardon/capture-viewer/releases?per_page=10"
 #define UPDATE_RELEASE_PAGE "https://github.com/NickReardon/capture-viewer/releases/tag/v"
 #define UPDATE_USER_AGENT "capture-viewer"
 #define UPDATE_ACCEPT "Accept: application/vnd.github+json"
@@ -90,7 +93,8 @@ void update_release_page_url(const ReleaseVersion* version, char* out_url, size_
 
 // Response
 
-void update_read_release_response(int http_status, const char* body, size_t body_length, UpdateCheckResult* out_result)
+void update_read_release_response(int http_status, const char* body, size_t body_length, bool include_prereleases,
+                                  UpdateCheckResult* out_result)
 {
     SDL_zerop(out_result);
     if (http_status == 404)
@@ -105,7 +109,22 @@ void update_read_release_response(int http_status, const char* body, size_t body
     }
     cJSON* root = cJSON_ParseWithLength(body, body_length);
     const cJSON* tag = cJSON_GetObjectItemCaseSensitive(root, "tag_name");
-    if (cJSON_IsString(tag) && update_parse_version(tag->valuestring, &out_result->newest))
+    if (include_prereleases && cJSON_IsArray(root))
+    {
+        out_result->succeeded = true; // Also without any version in the list, then nothing is published yet.
+        const cJSON* release = NULL;
+        cJSON_ArrayForEach(release, root)
+        {
+            ReleaseVersion version;
+            tag = cJSON_GetObjectItemCaseSensitive(release, "tag_name");
+            if (cJSON_IsString(tag) && update_parse_version(tag->valuestring, &version) &&
+                update_compare_versions(&version, &out_result->newest) > 0)
+            {
+                out_result->newest = version;
+            }
+        }
+    }
+    else if (!include_prereleases && cJSON_IsString(tag) && update_parse_version(tag->valuestring, &out_result->newest))
     {
         out_result->succeeded = true;
     }
@@ -226,22 +245,27 @@ cleanup:
     return succeeded;
 }
 
-static bool update_fetch(char** out_body, size_t* out_length, int* out_http_status, char* error, size_t error_size)
+static bool update_fetch(bool include_prereleases, char** out_body, size_t* out_length, int* out_http_status, char* error,
+                         size_t error_size)
 {
-    return update_http_get(L"" UPDATE_HOST, L"" UPDATE_PATH, L"" UPDATE_ACCEPT, UPDATE_RESPONSE_CAPACITY, out_body, out_length,
-                           out_http_status, error, error_size);
+    return update_http_get(L"" UPDATE_HOST, include_prereleases ? L"" UPDATE_LIST_PATH : L"" UPDATE_LATEST_PATH,
+                           L"" UPDATE_ACCEPT, UPDATE_RESPONSE_CAPACITY, out_body, out_length, out_http_status, error,
+                           error_size);
 }
 
 #else
 
 // The curl command rather than a linked library, so the check adds no dependency. Without it there is no notice.
 // popen rather than SDL_Process, whose state SDL_Quit frees while an abandoned check still uses it.
-static bool update_fetch(char** out_body, size_t* out_length, int* out_http_status, char* error, size_t error_size)
+#define UPDATE_CURL_COMMAND(path)                                                                      \
+    "exec curl --silent --location --proto =https --max-time 30 --user-agent " UPDATE_USER_AGENT       \
+    " --header '" UPDATE_ACCEPT "' --write-out '\\n%{http_code}' 'https://" UPDATE_HOST path "' 2>/dev/null"
+
+static bool update_fetch(bool include_prereleases, char** out_body, size_t* out_length, int* out_http_status, char* error,
+                         size_t error_size)
 {
     // Constant text only, since a shell reads it. The HTTP status goes on a line of its own after the body.
-    static const char command[] =
-        "exec curl --silent --location --proto =https --max-time 30 --user-agent " UPDATE_USER_AGENT
-        " --header '" UPDATE_ACCEPT "' --write-out '\\n%{http_code}' https://" UPDATE_HOST UPDATE_PATH " 2>/dev/null";
+    const char* command = include_prereleases ? UPDATE_CURL_COMMAND(UPDATE_LIST_PATH) : UPDATE_CURL_COMMAND(UPDATE_LATEST_PATH);
     bool succeeded = false;
     size_t length = 0;
     int exit_status = 0;
@@ -306,6 +330,7 @@ cleanup:
 
 static SDL_Thread* update_thread;
 static UpdateCheckResult update_thread_result;
+static bool update_thread_include_prereleases; // Written only before the thread starts.
 
 // An abandoned check outlives SDL_Quit, so this thread never logs and calls only SDL functions without state.
 static int SDLCALL update_thread_main(void* data)
@@ -315,9 +340,9 @@ static int SDLCALL update_thread_main(void* data)
     char* body = NULL;
     size_t length = 0;
     int http_status = 0;
-    if (update_fetch(&body, &length, &http_status, error, sizeof(error)))
+    if (update_fetch(update_thread_include_prereleases, &body, &length, &http_status, error, sizeof(error)))
     {
-        update_read_release_response(http_status, body, length, result);
+        update_read_release_response(http_status, body, length, update_thread_include_prereleases, result);
         SDL_free(body);
     }
     else
@@ -328,10 +353,11 @@ static int SDLCALL update_thread_main(void* data)
     return 0;
 }
 
-bool update_check_start(void)
+bool update_check_start(bool include_prereleases)
 {
     if (update_thread == NULL)
     {
+        update_thread_include_prereleases = include_prereleases;
         update_thread = SDL_CreateThread(update_thread_main, "UpdateCheck", &update_thread_result);
     }
     return update_thread != NULL;

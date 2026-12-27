@@ -35,8 +35,10 @@ typedef struct UpdateCheckResult
     char error[256];       // Set when the check failed.
 } UpdateCheckResult;
 
-// Turns GitHub's answer into a result. Exposed for tests.
-void update_read_release_response(int http_status, const char* body, size_t body_length, UpdateCheckResult* out_result);
+// Turns GitHub's answer into a result: the latest release, or with include_prereleases a list of releases, of which
+// the highest version counts. Exposed for tests.
+void update_read_release_response(int http_status, const char* body, size_t body_length, bool include_prereleases,
+                                  UpdateCheckResult* out_result);
 
 #if defined(_WIN32)
 // One blocking HTTPS GET, following redirects to other HTTPS addresses. Fails unless the whole answer arrived and is
@@ -46,7 +48,7 @@ bool update_http_get(const wchar_t* host, const wchar_t* path, const wchar_t* he
 #endif
 
 // One check at a time per process. Main thread only.
-bool update_check_start(void);
+bool update_check_start(bool include_prereleases);
 bool update_check_is_running(void);
 // Returns true once per check, when it has ended.
 bool update_check_take_result(UpdateCheckResult* out_result);

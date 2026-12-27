@@ -1278,6 +1278,7 @@ void settings_store_apply_changes(SettingsStore* store, Settings* settings, cons
         settings->overlay_visible != previous->overlay_visible || settings->fullscreen != previous->fullscreen ||
         settings->exclusive_fullscreen != previous->exclusive_fullscreen || settings->ui_scale != previous->ui_scale ||
         settings->check_for_updates != previous->check_for_updates ||
+        settings->include_prereleases != previous->include_prereleases ||
         !render_scaling_equals(&settings->scaling, &previous->scaling) ||
         SDL_strcmp(settings->screenshot_folder, previous->screenshot_folder) != 0)
     {
@@ -1558,6 +1559,7 @@ static cJSON* settings_store_to_tree(const SettingsStore* store, const Settings*
         cJSON_AddBoolToObject(root, "temporal_denoise", settings->scaling.temporal_denoise) != NULL &&
         cJSON_AddNumberToObject(root, "temporal_strength", (double)settings->scaling.temporal_strength) != NULL &&
         cJSON_AddBoolToObject(root, "check_for_updates", settings->check_for_updates) != NULL &&
+        cJSON_AddBoolToObject(root, "include_prereleases", settings->include_prereleases) != NULL &&
         cJSON_AddStringToObject(root, "newest_release", newest_release) != NULL &&
         cJSON_AddNumberToObject(root, "profile_use_counter", (double)store->use_counter) != NULL;
     cJSON* profiles = built ? cJSON_AddArrayToObject(root, "profiles") : NULL;
@@ -1849,6 +1851,7 @@ static bool settings_store_from_json(SettingsStore* store, Settings* settings, c
         settings->scaling.temporal_strength = (float)temporal_strength;
     }
     settings_json_read_bool(root, "check_for_updates", &settings->check_for_updates);
+    settings_json_read_bool(root, "include_prereleases", &settings->include_prereleases);
     char newest_release[RELEASE_VERSION_TEXT_CAPACITY] = "";
     settings_json_read_string(root, "newest_release", newest_release, sizeof(newest_release));
     if (newest_release[0] != '\0' && !update_parse_version(newest_release, &store->newest_release))
@@ -2918,6 +2921,8 @@ static void overlay_draw_update_controls(Settings* settings, const OverlayStatus
     igCheckbox("Check for updates on launch", &settings->check_for_updates);
     igBeginDisabled(status->is_checking_for_updates || status->update_state == UPDATE_STATE_INSTALLING ||
                     status->update_state == UPDATE_STATE_INSTALLED);
+    // Disabled with the button, so the setting never changes under a running check or install.
+    igCheckbox("Include pre-releases", &settings->include_prereleases);
     if (igButton("Check now", overlay_zero_size))
     {
         settings->check_for_updates_now = true;

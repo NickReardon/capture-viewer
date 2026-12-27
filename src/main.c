@@ -655,7 +655,7 @@ static void app_install_update(App* app)
 
 static void app_start_update_check(App* app)
 {
-    if (!update_check_start())
+    if (!update_check_start(app->settings.include_prereleases))
     {
         LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Update check did not start: %s", SDL_GetError());
         SDL_strlcpy(app->update_check_message, "The check did not start.", sizeof(app->update_check_message));
@@ -713,6 +713,20 @@ static void settings_apply_changes(App* app)
         }
     }
 
+    if (settings->include_prereleases != previous->include_prereleases)
+    {
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Update checks %s pre-releases", settings->include_prereleases ? "include" : "leave out");
+        if (!settings->include_prereleases)
+        {
+            // The version found so far may be a pre-release. The settings store saves this with the setting.
+            app->store.newest_release = (ReleaseVersion){0};
+            app->is_newest_release_bad = false;
+            app->update_error[0] = '\0';
+            settings->update_popup_visible = false;
+        }
+        app->update_check_message[0] = '\0';
+        app->next_update_check_ns = 0; // Asks again right away if checks on launch are on.
+    }
     if (settings->check_for_updates_now)
     {
         settings->check_for_updates_now = false;
