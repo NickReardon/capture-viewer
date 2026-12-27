@@ -58,6 +58,7 @@ typedef struct Settings
     // One-shot from the overlay: the user undid the automatic switch to full range (ADR 0008).
     bool range_switch_undone;
     bool check_for_updates;    // On launch (issue #87).
+    bool include_prereleases;  // The update check offers prereleases too (issue #104).
     bool update_popup_visible; // Opens when a check finds a newer version. Not saved.
     // One-shots from the update controls. The settings diff clears them.
     bool check_for_updates_now; // Works with check_for_updates off too.

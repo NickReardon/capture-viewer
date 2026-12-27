@@ -1029,6 +1029,7 @@ static void test_settings_round_trip(void)
     settings.exclusive_fullscreen = true;
     settings.ui_scale = 1.5f;
     settings.check_for_updates = false;
+    settings.include_prereleases = true;
     store.newest_release = (ReleaseVersion){1, 20, 3};
     SDL_strlcpy(settings.screenshot_folder, "D:/Shots", sizeof(settings.screenshot_folder));
     settings.scaling.filter = RENDER_FILTER_FSR1;
@@ -1087,7 +1088,7 @@ static void test_settings_round_trip(void)
     EXPECT_TRUE(!loaded.audio_input_follows_camera && !loaded.overlay_visible);
     EXPECT_TRUE(loaded.fullscreen && loaded.exclusive_fullscreen);
     EXPECT_NEAR(loaded.ui_scale, 1.5, 1e-6);
-    EXPECT_TRUE(!loaded.check_for_updates);
+    EXPECT_TRUE(!loaded.check_for_updates && loaded.include_prereleases);
     EXPECT_TRUE(update_compare_versions(&loaded_store.newest_release, &(ReleaseVersion){1, 20, 3}) == 0);
     EXPECT_TRUE(SDL_strcmp(loaded.screenshot_folder, "D:/Shots") == 0);
     EXPECT_TRUE(loaded.scaling.filter == RENDER_FILTER_FSR1 && loaded.scaling.fit_mode == RENDER_FIT_MODE_INTEGER);
@@ -1997,13 +1998,18 @@ static void test_log_history(void)
 }
 
 // Reads one answer and returns whether it was accepted.
-static bool read_release(int http_status, const char* body, ReleaseVersion* out_newest)
+static bool read_release_answer(int http_status, const char* body, bool include_prereleases, ReleaseVersion* out_newest)
 {
     UpdateCheckResult result;
-    update_read_release_response(http_status, body, SDL_strlen(body), &result);
+    update_read_release_response(http_status, body, SDL_strlen(body), include_prereleases, &result);
     EXPECT_TRUE(result.succeeded == (result.error[0] == '\0'));
     *out_newest = result.newest;
     return result.succeeded;
+}
+
+static bool read_release(int http_status, const char* body, ReleaseVersion* out_newest)
+{
+    return read_release_answer(http_status, body, false, out_newest);
 }
 
 // The update check's version rules and reading of GitHub's answer (issue #87). No network.
@@ -2040,6 +2046,25 @@ static void test_update_check(void)
     EXPECT_TRUE(!read_release(200, "[]", &newest));
     EXPECT_TRUE(!read_release(200, "{\"tag_name\": 2}", &newest));
     EXPECT_TRUE(!read_release(200, "{\"tag_name\": \"nightly\"}", &newest));
+
+    // With pre-releases (issue #104) the answer is a list. The highest version counts, wherever it stands and whether
+    // it is a pre-release or not. FFmpeg's source and other tags are skipped.
+    EXPECT_TRUE(read_release_answer(200,
+                                    "[{\"tag_name\": \"ffmpeg-9.1-2\", \"prerelease\": true},"
+                                    " {\"tag_name\": \"v0.2.9\", \"prerelease\": false},"
+                                    " {\"tag_name\": \"v0.2.10\", \"prerelease\": true},"
+                                    " {\"tag_name\": 3}, {}, 4, {\"tag_name\": \"v0.2.3\"}]",
+                                    true, &newest));
+    EXPECT_TRUE(update_compare_versions(&newest, &(ReleaseVersion){0, 2, 10}) == 0);
+    EXPECT_TRUE(read_release_answer(200, "[{\"tag_name\": \"v0.3.0\", \"prerelease\": false}, {\"tag_name\": \"v0.2.10\", \"prerelease\": true}]",
+                                    true, &newest));
+    EXPECT_TRUE(update_compare_versions(&newest, &(ReleaseVersion){0, 3, 0}) == 0);
+    EXPECT_TRUE(read_release_answer(200, "[{\"tag_name\": \"ffmpeg-9.1-2\", \"prerelease\": true}]", true, &newest));
+    EXPECT_TRUE(update_compare_versions(&newest, &(ReleaseVersion){0}) == 0);
+    EXPECT_TRUE(read_release_answer(200, "[]", true, &newest));
+    EXPECT_TRUE(!read_release_answer(200, "{\"tag_name\": \"v0.2.0\"}", true, &newest));
+    EXPECT_TRUE(!read_release_answer(200, "[{\"tag_name\": \"v0.2.0\"}", true, &newest)); // Cut off.
+    EXPECT_TRUE(!read_release_answer(403, "[]", true, &newest));
 }
 
 #ifdef CAPTURE_VIEWER_REQUIRE_LGPL_FFMPEG
