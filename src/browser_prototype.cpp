@@ -671,6 +671,21 @@ extern "C" bool browser_prototype_init(SDL_Window* viewer)
     QueryPerformanceFrequency(&frequency);
     ticks_per_ms = (double)frequency.QuadPart / 1000.0;
     viewer_window = (HWND)SDL_GetPointerProperty(SDL_GetWindowProperties(viewer), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+    // CAPTURE_VIEWER_BROWSER_DISPLAY=<n> starts the viewer on that display, counted from 0.
+    if (const char* wanted = SDL_getenv("CAPTURE_VIEWER_BROWSER_DISPLAY"))
+    {
+        int display_count = 0;
+        SDL_DisplayID* displays = SDL_GetDisplays(&display_count);
+        const int index = SDL_atoi(wanted);
+        if (displays != nullptr && index >= 0 && index < display_count)
+        {
+            const int position = (int)SDL_WINDOWPOS_CENTERED_DISPLAY(displays[index]);
+            SDL_SetWindowPosition(viewer, position, position);
+            SDL_SyncWindow(viewer);
+            LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "TEST display %d: %s", index, SDL_GetDisplayName(displays[index]));
+        }
+        SDL_free(displays);
+    }
     const HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (viewer_window == nullptr || ready == nullptr)
     {
