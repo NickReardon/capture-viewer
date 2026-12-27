@@ -14,11 +14,11 @@ extern "C" {
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <objbase.h> // Before WebView2.h, which needs its interface macro.
 
 #include <WebView2.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
-#include <objbase.h>
 #include <wrl.h>
 
 #include <atomic>
