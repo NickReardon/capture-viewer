@@ -258,8 +258,8 @@ if(WIN32)
     if(CAPTURE_VIEWER_OFFICIAL_RELEASE)
         target_compile_definitions(capture_viewer PRIVATE CAPTURE_VIEWER_CAN_UPDATE=1)
     endif()
-    target_sources(capture_viewer PRIVATE src/app_resources.rc src/install.c src/install.h src/update_keys.h)
-
+    target_sources(capture_viewer PRIVATE src/app_resources.rc src/install.c src/install.h src/taskbar.c src/taskbar.h
+        src/update_keys.h)
 endif()
 # A windowed app in every configuration: the log shows in the app's log panel and log file. Started from a
 # terminal, log_init attaches to that terminal's console instead.
