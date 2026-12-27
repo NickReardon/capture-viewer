@@ -1,6 +1,9 @@
 // Capture Viewer entry point: window, main loop, settings diff and diagnostics.
 // The main thread owns events, UI, settings, GPU upload, render and present (ADR 0004).
 
+#if defined(_WIN32)
+#include "browser_prototype.h"
+#endif
 #include "audio.h"
 #include "capture.h"
 #include "diagnostics.h"
@@ -1421,6 +1424,12 @@ static void app_handle_key(App* app, const SDL_KeyboardEvent* key)
     {
         return;
     }
+#if defined(_WIN32)
+    if (browser_prototype_handle_key(key->key))
+    {
+        return;
+    }
+#endif
     if (key->key == SDLK_ESCAPE && app->settings.eyedropper_active)
     {
         app->settings.eyedropper_active = false;
@@ -1515,6 +1524,9 @@ static void app_update_taskbar(App* app)
 
 static void app_handle_event(App* app, const SDL_Event* event)
 {
+#if defined(_WIN32)
+    browser_test_count_viewer_event(event);
+#endif
     if (app->imgui_ready && app_is_ui_interactive(app))
     {
         ui_backend_process_event(event);
@@ -2048,6 +2060,9 @@ static void app_shutdown(App* app)
         SDL_DestroyCursor(app->eyedropper_cursor);
         app->eyedropper_cursor = NULL;
     }
+#if defined(_WIN32)
+    browser_prototype_shutdown(); // Before the viewer window, which owns the browser window.
+#endif
     if (app->window != NULL)
     {
         SDL_DestroyWindow(app->window);
@@ -2083,6 +2098,12 @@ static bool app_init(App* app)
         goto failed;
     }
     app_set_window_icon(app->window);
+#if defined(_WIN32)
+    if (!browser_prototype_init(app->window))
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Browser prototype did not start");
+    }
+#endif
     if (!render_init(&app->render, app->window))
     {
         goto failed;
@@ -2567,6 +2588,19 @@ static void app_run(App* app)
         app_update_cursor(app);
 #if defined(_WIN32)
         app_update_taskbar(app);
+        if (browser_test_is_enabled())
+        {
+            BrowserTestStep step = {.presented_count = app->statistics.total_presented,
+                                    .skipped_count = app->statistics.skipped_frame_count,
+                                    .latency_sum_ms = app->statistics.total_latency_sum_ms};
+            browser_test_advance(&step);
+            app->settings.fullscreen = step.wants_fullscreen;
+            app->settings.exclusive_fullscreen = step.wants_exclusive;
+            if (step.is_finished)
+            {
+                app->running = false;
+            }
+        }
 #endif
 
         if (is_minimized)
