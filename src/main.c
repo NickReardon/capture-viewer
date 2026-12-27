@@ -12,6 +12,9 @@
 #include "profile.h"
 #include "render.h"
 #include "settings.h"
+#if defined(_WIN32)
+#include "taskbar.h"
+#endif
 #include "ui_backend.h"
 #include "update.h"
 
@@ -162,6 +165,9 @@ typedef struct App
     // Hover controls (issue #49): shown while the mouse moves, until then.
     Uint64 hover_controls_until_ns; // 0 = hidden.
     HoverControlsAction hover_controls_action;
+#if defined(_WIN32)
+    TaskbarMode taskbar_mode;
+#endif
     UpdateState update_state;
     // UI scale (issue #63). The style before scaling, since ScaleAllSizes multiplies what is there.
     float ui_scale;      // Applied scale, 0 before the first apply.
@@ -1475,6 +1481,38 @@ static void app_update_cursor(App* app)
     }
 }
 
+#if defined(_WIN32)
+// The taskbar shows over borderless fullscreen together with the hover controls (issue #106).
+// Ceiling: Windows only. Upgrade: a Linux desktop's own way to raise its panel, if one turns up.
+static void app_update_taskbar(App* app)
+{
+    const SDL_WindowFlags flags = SDL_GetWindowFlags(app->window);
+    TaskbarMode mode = app->taskbar_mode;
+    if ((flags & SDL_WINDOW_FULLSCREEN) == 0 || app->settings.exclusive_fullscreen)
+    {
+        mode = TASKBAR_MODE_AUTOMATIC;
+    }
+    else if ((flags & SDL_WINDOW_INPUT_FOCUS) == 0)
+    {
+        // Another window or the taskbar itself has focus. Windows would not cover the taskbar now, and covering it
+        // would be wrong over another app, so the mode waits for focus.
+    }
+    else if (app->hover_controls_until_ns != 0)
+    {
+        mode = TASKBAR_MODE_SHOWN;
+    }
+    else if (mode == TASKBAR_MODE_SHOWN)
+    {
+        mode = TASKBAR_MODE_COVERED;
+    }
+    if (mode != app->taskbar_mode)
+    {
+        app->taskbar_mode = mode; // Also after a failure, which would otherwise repeat every loop.
+        taskbar_set_mode(app->window, mode);
+    }
+}
+#endif
+
 static void app_handle_event(App* app, const SDL_Event* event)
 {
     if (app->imgui_ready && app_is_ui_interactive(app))
@@ -2017,6 +2055,7 @@ static void app_shutdown(App* app)
     }
     update_check_abandon();
 #if defined(_WIN32)
+    taskbar_shutdown();
     install_abandon();
 #endif
     SDL_Quit();
@@ -2512,6 +2551,13 @@ static void app_run(App* app)
             app->window_needs_redraw = true;
         }
 
+#if defined(_WIN32)
+        if (app->hover_controls_until_ns != 0 && SDL_GetTicksNS() >= app->hover_controls_until_ns &&
+            app->taskbar_mode == TASKBAR_MODE_SHOWN && taskbar_is_mouse_over(app->window))
+        {
+            app->hover_controls_until_ns = SDL_GetTicksNS() + HOVER_CONTROLS_NS;
+        }
+#endif
         if (app->hover_controls_until_ns != 0 && SDL_GetTicksNS() >= app->hover_controls_until_ns)
         {
             // One more draw takes the controls off, even when no frames arrive.
@@ -2519,6 +2565,9 @@ static void app_run(App* app)
             app->window_needs_redraw = true;
         }
         app_update_cursor(app);
+#if defined(_WIN32)
+        app_update_taskbar(app);
+#endif
 
         if (is_minimized)
         {
