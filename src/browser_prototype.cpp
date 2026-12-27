@@ -479,7 +479,7 @@ void run_browser_thread(HANDLE ready)
     window_class.cbSize = sizeof(window_class);
     window_class.lpfnWndProc = browser_window_procedure;
     window_class.hInstance = GetModuleHandleW(nullptr);
-    window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    window_class.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); // IDC_ARROW
     window_class.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     window_class.lpszClassName = L"CaptureViewerBrowserPrototype";
     RegisterClassExW(&window_class);
