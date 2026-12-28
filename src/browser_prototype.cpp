@@ -663,6 +663,82 @@ void report_measurement(const Phase& phase, const BrowserTestStep& totals)
              phase.animated && phase.visible ? page_frame_rate.load() : 0);
 }
 
+// Short run for an outside frame-timing tool (PresentMon). No clicks, no key presses and no Present hook, so the
+// viewer presents as it always does. Logs the performance counter around each step, to match the tool's rows to it.
+
+struct LatencyStep
+{
+    WindowMode mode;
+    bool visible;
+    bool pinned;
+};
+
+// Borderless and exclusive come back once more at the end, so drift over time does not look like a difference.
+constexpr LatencyStep latency_steps[] = {
+    {WindowMode::Borderless, false, false}, {WindowMode::Borderless, true, false}, {WindowMode::Borderless, true, true},
+    {WindowMode::Exclusive, false, false},  {WindowMode::Exclusive, true, false},  {WindowMode::Exclusive, true, true},
+    {WindowMode::Borderless, false, false}, {WindowMode::Exclusive, false, false}, {WindowMode::Windowed, false, false},
+};
+constexpr Uint64 LATENCY_SETTLE_NS = 4 * SDL_NS_PER_SECOND; // Longer than the hover controls stay up.
+constexpr Uint64 LATENCY_MEASURE_NS = 8 * SDL_NS_PER_SECOND;
+
+size_t latency_index;
+int latency_stage = -1; // -1 = not started, 0 settling, 1 measuring.
+Uint64 latency_stage_started_ns;
+LONGLONG latency_start_ticks;
+
+bool is_latency_test()
+{
+    const char* value = SDL_getenv("CAPTURE_VIEWER_BROWSER_TEST");
+    return value != nullptr && SDL_strcmp(value, "latency") == 0;
+}
+
+void advance_latency_test(BrowserTestStep* step)
+{
+    const Uint64 now_ns = SDL_GetTicksNS();
+    if (latency_index >= SDL_arraysize(latency_steps))
+    {
+        step->is_finished = true;
+        return;
+    }
+    const LatencyStep& current = latency_steps[latency_index];
+    step->wants_fullscreen = current.mode != WindowMode::Windowed;
+    step->wants_exclusive = current.mode == WindowMode::Exclusive;
+    if (latency_stage < 0)
+    {
+        PostMessageW(browser_window, MESSAGE_CENTER, 0, 0);
+        opacity_percent = current.pinned ? 60 : 100;
+        wants_animation = true;
+        request_state(current.visible, current.pinned);
+        latency_stage_started_ns = now_ns;
+        latency_stage = 0;
+    }
+    else if (latency_stage == 0 && now_ns - latency_stage_started_ns >= LATENCY_SETTLE_NS &&
+             (!current.visible || page_is_ready || now_ns - latency_stage_started_ns >= PAGE_TIMEOUT_NS))
+    {
+        // Again, because the window mode has settled by now.
+        PostMessageW(browser_window, MESSAGE_CENTER, 0, 0);
+        totals_before = *step;
+        latency_start_ticks = ticks_now();
+        latency_stage_started_ns = now_ns;
+        latency_stage = 1;
+    }
+    else if (latency_stage == 1 && now_ns - latency_stage_started_ns >= LATENCY_MEASURE_NS)
+    {
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS,
+                 "TEST latency | %d | %s | %s | qpc %lld %lld | %llu presented, %llu skipped | foreground=%s "
+                 "browser visible=%d page_ready=%d viewer minimized=%d",
+                 (int)latency_index, mode_names[(int)current.mode],
+                 !current.visible ? "closed" : current.pinned ? "pinned 60%" : "open", latency_start_ticks, ticks_now(),
+                 (unsigned long long)(step->presented_count - totals_before.presented_count),
+                 (unsigned long long)(step->skipped_count - totals_before.skipped_count),
+                 describe_window(GetForegroundWindow()), IsWindowVisible(browser_window) != 0, page_is_ready.load(),
+                 IsIconic(viewer_window) != 0);
+        latency_stage = -1;
+        ++latency_index;
+    }
+}
+
 } // namespace
 
 extern "C" bool browser_prototype_init(SDL_Window* viewer)
@@ -695,7 +771,14 @@ extern "C" bool browser_prototype_init(SDL_Window* viewer)
         }
         return false;
     }
-    hook_present();
+    if (is_latency_test())
+    {
+        LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "TEST latency run, %lld ticks per second", frequency.QuadPart);
+    }
+    else
+    {
+        hook_present();
+    }
     browser_thread = std::thread(run_browser_thread, ready);
     // Creating an owned window sends messages to its owner's thread, so keep answering them while waiting.
     while (MsgWaitForMultipleObjects(1, &ready, FALSE, INFINITE, QS_SENDMESSAGE) != WAIT_OBJECT_0)
@@ -756,6 +839,11 @@ extern "C" void browser_test_count_viewer_event(const SDL_Event* event)
 
 extern "C" void browser_test_advance(BrowserTestStep* step)
 {
+    if (is_latency_test())
+    {
+        advance_latency_test(step);
+        return;
+    }
     const Uint64 now_ns = SDL_GetTicksNS();
     const WindowMode mode = (WindowMode)mode_index;
     step->wants_fullscreen = mode != WindowMode::Windowed;

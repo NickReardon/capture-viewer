@@ -4,6 +4,7 @@
 // F2 shows or hides the browser, F3 pins it (stays visible, mouse and keys go to the viewer), F4 cycles the opacity.
 // CAPTURE_VIEWER_BROWSER_TEST=1 runs the scripted checks instead, about 7 minutes, and exits. The script sends a few
 // clicks and key presses, only while the viewer or the browser has focus.
+// CAPTURE_VIEWER_BROWSER_TEST=latency runs about 2 minutes of borderless and exclusive for PresentMon, with no input.
 #pragma once
 
 #include <SDL3/SDL_events.h>
