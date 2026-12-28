@@ -543,6 +543,10 @@ bool browser_prototype_handle_event(const SDL_Event* event, bool overlay_has_inp
     "<option>second<option>third</select><script>setInterval(()=>n.textContent=performance.now()|0,50)</script>"
 #define PAGE_VIDEO "https://www.youtube.com/watch?v=aqz-KE-bpKQ" // Big Buck Bunny, 60 fps, from its makers.
 
+// Stands for the page CAPTURE_VIEWER_BROWSER_CLIP_PAGE names. It keeps its own decoded frame rate in "report".
+#define PAGE_CLIP "clip"
+#define READY_CLIP "report?'ok '+report:'wait'"
+
 #define READY_PAGE "document.readyState=='complete'?'ok':'loading'"
 #define READY_VIDEO                                                                                                    \
     "(v=>(v.currentTime>2&&v.webkitVideoDecodedByteCount>0&&v.webkitAudioDecodedByteCount>0?'ok':'wait')+"             \
@@ -863,6 +867,7 @@ static const LatencyCase latency_cases[] = {
     {"D scrolling page 1280x720", PAGE_SCROLLING, READY_PAGE, 1280, 720, false},
     {"E YouTube 1280x720", PAGE_VIDEO, READY_VIDEO, 1280, 720, false},
     {"F YouTube 1280x1440", PAGE_VIDEO, READY_VIDEO, 1280, 1440, false},
+    {"G local 1080p60 clip 1280x1440", PAGE_CLIP, READY_CLIP, 1280, 1440, false},
     {"A2 viewer alone again", NULL, NULL, 0, 0, false},
 };
 #define LATENCY_SETTLE_NS (5 * SDL_NS_PER_SECOND) // Longer than the hover controls stay up.
@@ -895,7 +900,18 @@ static void advance_latency_test(BrowserTestStep* totals)
     const Uint64 measure_ns = (is_rehearsal ? 4 : 20) * SDL_NS_PER_SECOND;
     if (latency_stage == 0)
     {
-        if (current->page == NULL)
+        const char* page = current->page;
+        if (page != NULL && SDL_strcmp(page, PAGE_CLIP) == 0)
+        {
+            page = SDL_getenv("CAPTURE_VIEWER_BROWSER_CLIP_PAGE");
+            if (page == NULL)
+            {
+                LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "TEST case %d skipped, no clip page given", (int)latency_index);
+                ++latency_index;
+                return;
+            }
+        }
+        if (page == NULL)
         {
             stop_helper();
         }
@@ -904,7 +920,7 @@ static void advance_latency_test(BrowserTestStep* totals)
             set_visibility(BROWSER_PINNED); // Stray input stays out of the page.
             browser.discards_frames = current->discards_frames;
             set_page_size(current->width, current->height);
-            send_text(BROWSER_EVENT_NAVIGATE, current->page);
+            send_text(BROWSER_EVENT_NAVIGATE, page);
             start_question();
         }
         latency_page_is_ready = current->page == NULL;

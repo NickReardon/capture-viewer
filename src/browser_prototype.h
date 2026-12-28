@@ -6,6 +6,7 @@
 // CAPTURE_VIEWER_BROWSER_TEST=latency runs the PresentMon cases in borderless fullscreen, about 4 minutes.
 // CAPTURE_VIEWER_BROWSER_TEST=rehearsal runs the same cases shortened, in a small window.
 // CAPTURE_VIEWER_BROWSER_DISPLAY=<n> picks the display of a test, counted from 0.
+// CAPTURE_VIEWER_BROWSER_CLIP_PAGE=<address> is the page of the local clip case, which is skipped without it.
 // CAPTURE_VIEWER_BROWSER_OUTPUT=<folder> gets the helper's logs and the screenshots.
 #pragma once
 
