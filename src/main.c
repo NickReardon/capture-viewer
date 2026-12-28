@@ -2,6 +2,9 @@
 // The main thread owns events, UI, settings, GPU upload, render and present (ADR 0004).
 
 #include "audio.h"
+#if CAPTURE_VIEWER_CEF_PROTOTYPE
+#include "browser_prototype.h"
+#endif
 #include "capture.h"
 #include "diagnostics.h"
 #include "embedded_files.h"
@@ -1449,7 +1452,10 @@ static void app_handle_key(App* app, const SDL_KeyboardEvent* key)
 // The cursor shows only with the overlay or the hover controls, so it does not sit over the game.
 static void app_update_cursor(App* app)
 {
-    const bool wants_cursor = app_is_ui_interactive(app);
+    bool wants_cursor = app_is_ui_interactive(app);
+#if CAPTURE_VIEWER_CEF_PROTOTYPE
+    wants_cursor |= browser_prototype_is_interactive();
+#endif
     if (wants_cursor && !SDL_CursorVisible())
     {
         SDL_ShowCursor();
@@ -1519,6 +1525,13 @@ static void app_handle_event(App* app, const SDL_Event* event)
     {
         ui_backend_process_event(event);
     }
+#if CAPTURE_VIEWER_CEF_PROTOTYPE
+    const ImGuiIO* browser_io = app->imgui_ready && app_is_ui_interactive(app) ? igGetIO_Nil() : NULL;
+    if (browser_prototype_handle_event(event, browser_io != NULL && (browser_io->WantCaptureMouse || browser_io->WantTextInput)))
+    {
+        return;
+    }
+#endif
     if (event->type == app->capture.wake_event_type)
     {
         app_handle_capture_event(app, event->user.code);
@@ -1739,6 +1752,9 @@ static void app_record_presented_frame(App* app, const CaptureFrame* frame)
 
 static void app_overlay_prepare(SDL_GPUCommandBuffer* command_buffer)
 {
+#if CAPTURE_VIEWER_CEF_PROTOTYPE
+    browser_prototype_upload(command_buffer);
+#endif
     ui_backend_prepare_draw_data(command_buffer);
 }
 
@@ -1871,13 +1887,19 @@ static bool app_draw(App* app)
     }
     const bool draw_no_signal = app->is_signal_lost || app->recovery.is_active;
     const bool draw_hover_controls = app->hover_controls_until_ns != 0;
-    const bool draw_overlay = app->settings.overlay_visible || app->settings.log_panel_visible || draw_range_hint ||
+    bool draw_overlay = app->settings.overlay_visible || app->settings.log_panel_visible || draw_range_hint ||
                               draw_screenshot_notice || app->settings.update_popup_visible || draw_mode_notice || draw_no_signal || draw_hover_controls;
+#if CAPTURE_VIEWER_CEF_PROTOTYPE
+    draw_overlay |= browser_prototype_is_visible();
+#endif
     PROFILE_ZONE_BEGIN(overlay_zone, "Build overlay");
     if (draw_overlay)
     {
         ui_backend_new_frame();
         igNewFrame();
+#if CAPTURE_VIEWER_CEF_PROTOTYPE
+        browser_prototype_draw();
+#endif
     }
     if (draw_no_signal)
     {
@@ -2035,6 +2057,9 @@ static void app_shutdown(App* app)
     // After audio_close and capture_stop, so neither thread still uses its audio stream.
     capture_replay_source_free(&app->replay_source);
     app->has_replay_source = false;
+#if CAPTURE_VIEWER_CEF_PROTOTYPE
+    browser_prototype_shutdown();
+#endif
     if (app->imgui_ready)
     {
         ui_backend_shutdown();
@@ -2076,17 +2101,30 @@ static bool app_init(App* app)
     LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "SDL %d.%d.%d, video driver %s", SDL_VERSIONNUM_MAJOR(SDL_GetVersion()),
              SDL_VERSIONNUM_MINOR(SDL_GetVersion()), SDL_VERSIONNUM_MICRO(SDL_GetVersion()), SDL_GetCurrentVideoDriver());
 
-    app->window = SDL_CreateWindow("Capture Viewer", 1280, 720, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    SDL_WindowFlags window_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#if CAPTURE_VIEWER_CEF_PROTOTYPE
+    window_flags |= browser_test_is_enabled() ? SDL_WINDOW_HIDDEN : 0;
+#endif
+    app->window = SDL_CreateWindow("Capture Viewer", 1280, 720, window_flags);
     if (app->window == NULL)
     {
         LOG_ERROR(LOG_CHANNEL_RENDER, "SDL_CreateWindow failed: %s", SDL_GetError());
         goto failed;
     }
     app_set_window_icon(app->window);
+#if CAPTURE_VIEWER_CEF_PROTOTYPE
+    if (browser_test_is_enabled())
+    {
+        browser_test_show_window(app->window);
+    }
+#endif
     if (!render_init(&app->render, app->window))
     {
         goto failed;
     }
+#if CAPTURE_VIEWER_CEF_PROTOTYPE
+    browser_prototype_init(app->window, app->render.device);
+#endif
     if (!app_init_imgui(app))
     {
         goto failed;
@@ -2476,6 +2514,12 @@ static void app_run(App* app)
         {
             timeout_ms = 16;
         }
+#if CAPTURE_VIEWER_CEF_PROTOTYPE
+        else if (browser_prototype_is_visible() && !is_minimized)
+        {
+            timeout_ms = 16;
+        }
+#endif
 
         SDL_Event event;
         PROFILE_ZONE_BEGIN(wait_zone, "Wait for events");
@@ -2568,6 +2612,25 @@ static void app_run(App* app)
 #if defined(_WIN32)
         app_update_taskbar(app);
 #endif
+#if CAPTURE_VIEWER_CEF_PROTOTYPE
+        if (browser_test_is_enabled())
+        {
+            BrowserTestStep step = {.presented_count = app->statistics.total_presented,
+                                    .skipped_count = app->statistics.skipped_frame_count,
+                                    .latency_sum_ms = app->statistics.total_latency_sum_ms};
+            browser_test_advance(&step);
+            app->settings.fullscreen = step.wants_fullscreen;
+            if (step.screenshot_path != NULL && render_request_window_screenshot(&app->render, step.screenshot_path))
+            {
+                app->window_needs_redraw = true;
+            }
+            if (step.is_finished)
+            {
+                app->exit_code = step.has_failed ? 1 : 0;
+                app->running = false;
+            }
+        }
+#endif
 
         if (is_minimized)
         {
@@ -2588,6 +2651,14 @@ static void app_run(App* app)
                 presented_frame = drawn_frame;
             }
         }
+#if CAPTURE_VIEWER_CEF_PROTOTYPE
+        // After a presented frame, so the copy never delays one. Without video, whenever the page has something new.
+        const bool is_video_idle = SDL_GetTicksNS() - app->last_frame_ns > SDL_MS_TO_NS(50);
+        if ((presented_frame != NULL || is_video_idle) && browser_prototype_take_frame() && is_video_idle)
+        {
+            app->window_needs_redraw = true;
+        }
+#endif
         app_run_hover_controls_action(app);
         if (app->is_test_run)
         {
