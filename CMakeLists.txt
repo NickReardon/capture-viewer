@@ -259,7 +259,18 @@ if(WIN32)
         target_compile_definitions(capture_viewer PRIVATE CAPTURE_VIEWER_CAN_UPDATE=1)
     endif()
     target_sources(capture_viewer PRIVATE src/app_resources.rc src/install.c src/install.h src/taskbar.c src/taskbar.h
-        src/update_keys.h)
+        src/update_keys.h src/browser_prototype.cpp src/browser_prototype.h)
+    # THROWAWAY PROTOTYPE: Microsoft's WebView2 SDK, for src/browser_prototype.cpp. The runtime is part of Windows 11.
+    FetchContent_Declare(webview2
+        URL https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.4443.33/microsoft.web.webview2.1.0.4443.33.nupkg
+        URL_HASH SHA256=a570cb0767db31c525040c4f889aa32cedbd71ff92d5fc2e0e98b85f9530d44b
+        DOWNLOAD_NAME webview2.zip
+        SOURCE_SUBDIR do-not-add-subdirectory
+    )
+    FetchContent_MakeAvailable(webview2)
+    target_include_directories(capture_viewer SYSTEM PRIVATE ${webview2_SOURCE_DIR}/build/native/include)
+    target_link_libraries(capture_viewer PRIVATE ${webview2_SOURCE_DIR}/build/native/x64/WebView2LoaderStatic.lib
+        d3d12 dxgi version)
 endif()
 # A windowed app in every configuration: the log shows in the app's log panel and log file. Started from a
 # terminal, log_init attaches to that terminal's console instead.
