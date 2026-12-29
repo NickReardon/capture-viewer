@@ -4364,9 +4364,8 @@ static void notes_panel_draw_checklist(Notes* notes)
                 }
                 igPushID_Int((int)position);
                 bool is_done = task.is_done;
-                bool is_toggled = igCheckbox("##Done", &is_done);
-                igSameLine(0.0f, style->ItemInnerSpacing.x);
-                igAlignTextToFramePadding();
+                bool is_toggled = ui_checkbox("##Done", &is_done);
+                igSameLine(0.0f, style->ItemInnerSpacing.x); // The checkbox sets the height the text lines up with.
                 igPushStyleColor_Vec4(ImGuiCol_Text, style->Colors[task.is_done ? ImGuiCol_TextDisabled : ImGuiCol_Text]);
                 igTextWrapped("%.*s", (int)(length - task.text_offset), line + task.text_offset);
                 igPopStyleColor(1);
@@ -4483,7 +4482,9 @@ bool settings_draw_notes_panel(Settings* settings, Notes* notes, bool controls_a
         if (notes->text != NULL)
         {
             igSameLine(0.0f, -1.0f);
-            igCheckbox("Checklist", &notes->is_checklist);
+            const float checkbox_size = igGetFontSize() + 6.0f * scale;
+            igSetCursorPosY(igGetCursorPosY() + (igGetFrameHeight() - checkbox_size) * 0.5f);
+            ui_checkbox("Checklist", &notes->is_checklist);
             if (igIsItemHovered(0))
             {
                 igSetTooltip("Shows lines like \"- [ ] item\" as checkboxes. Turn it off to edit the text.");
