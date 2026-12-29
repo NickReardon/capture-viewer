@@ -20,7 +20,7 @@ typedef enum UiColor
     UI_COLOR_COUNT
 } UiColor;
 
-// Line drawings beside the pages of the settings panel.
+// Line drawings beside the sections of the settings and in window headers.
 typedef enum UiGlyph
 {
     UI_GLYPH_VIDEO = 0,
@@ -31,6 +31,7 @@ typedef enum UiGlyph
     UI_GLYPH_SCREENSHOTS,
     UI_GLYPH_UPDATES,
     UI_GLYPH_STATUS,
+    UI_GLYPH_PIN,
     UI_GLYPH_CLOSE
 } UiGlyph;
 
@@ -80,7 +81,7 @@ bool ui_row_combo_begin(const char* label, const char* preview);
 // Controls without a row. Widths are scaled.
 bool ui_slider_int(const char* id, int* value, int minimum, int maximum, const char* format, float width);
 bool ui_checkbox(const char* label, bool* value);
-bool ui_close_button(void);
+bool ui_glyph_button(const char* id, UiGlyph glyph, bool is_on); // Accent color while it is on.
 bool ui_navigation_item(const char* label, UiGlyph glyph, bool is_selected, bool has_mark);
 // A clickable app icon with a dot beside it while is_open. size is scaled.
 bool ui_app_icon_button(const char* id, UiAppIcon icon, float size, bool is_open);
