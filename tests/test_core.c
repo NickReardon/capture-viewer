@@ -1033,6 +1033,12 @@ static void test_settings_round_trip(void)
     settings.include_panels_in_screenshots = true;
     settings.panels[PANEL_LOG] = (PanelLayout){true, 45, true, 1.0f, 0.25f, 640.0f, 300.0f};
     settings.log_panel_visible = true;
+    settings.notes_panel_visible = true; // Not kept, so it does not come back.
+    store.notes_marks.pins[0] = (NotesKey){"Zelda", ""};
+    store.notes_marks.pins[1] = (NotesKey){"Zelda", "Shrines"};
+    store.notes_marks.pin_count = 2;
+    store.notes_marks.recents[0] = (NotesKey){"Zelda", "Shrines"};
+    store.notes_marks.recent_count = 1;
     store.newest_release = (ReleaseVersion){1, 20, 3};
     SDL_strlcpy(settings.screenshot_folder, "D:/Shots", sizeof(settings.screenshot_folder));
     settings.scaling.filter = RENDER_FILTER_FSR1;
@@ -1098,6 +1104,10 @@ static void test_settings_round_trip(void)
     EXPECT_TRUE(log_layout->has_place && log_layout->anchor_x == 1.0f && log_layout->anchor_y == 0.25f);
     EXPECT_TRUE(log_layout->width == 640.0f && log_layout->height == 300.0f);
     EXPECT_TRUE(!loaded.panels[PANEL_SETTINGS].is_kept_on_screen && !loaded.panels[PANEL_SETTINGS].has_place);
+    const NotesMarks* marks = &loaded_store.notes_marks;
+    EXPECT_TRUE(!loaded.notes_panel_visible && marks->pin_count == 2 && marks->recent_count == 1);
+    EXPECT_TRUE(SDL_strcmp(marks->pins[0].section, "Zelda") == 0 && marks->pins[0].page[0] == '\0');
+    EXPECT_TRUE(SDL_strcmp(marks->pins[1].page, "Shrines") == 0 && SDL_strcmp(marks->recents[0].page, "Shrines") == 0);
     EXPECT_TRUE(!settings_has_unkept_panel_open(&loaded)); // The log is kept and the settings window is closed.
     loaded.panels[PANEL_LOG].is_kept_on_screen = false;
     EXPECT_TRUE(settings_has_unkept_panel_open(&loaded));
@@ -1138,6 +1148,207 @@ static void test_settings_round_trip(void)
     EXPECT_TRUE(applied.active_profile_index == 1);
     EXPECT_TRUE(SDL_memcmp(&applied.manual_mode, &modes[1], sizeof(SDL_CameraSpec)) == 0);
     settings_store_free(&loaded_store);
+}
+
+// Removes what a failed earlier run left. Only for folders the tests made.
+static void remove_test_folder(const char* folder)
+{
+    int count = 0;
+    char** names = SDL_GlobDirectory(folder, NULL, 0, &count);
+    // Contents come after their folder, so backwards.
+    for (int index = count - 1; index >= 0; --index)
+    {
+        char path[2048];
+        SDL_snprintf(path, sizeof(path), "%s/%s", folder, names[index]);
+        SDL_RemovePath(path);
+    }
+    SDL_free(names);
+    SDL_RemovePath(folder);
+}
+
+static bool is_note_text(const char* folder, const char* relative_path, const char* expected)
+{
+    char path[2048];
+    SDL_snprintf(path, sizeof(path), "%s/%s", folder, relative_path);
+    char* text = (char*)SDL_LoadFile(path, NULL);
+    const bool is_equal = text != NULL && SDL_strcmp(text, expected) == 0;
+    SDL_free(text);
+    return is_equal;
+}
+
+// Stands in for typing in the text field.
+static void type_note(Notes* notes, const char* text)
+{
+    SDL_free(notes->text);
+    notes->text = SDL_strdup(text);
+    notes->text_capacity = SDL_strlen(text) + 1;
+    notes_mark_edited(notes, 0);
+}
+
+static void notes_test_folder(const char* name, char* folder, size_t folder_size)
+{
+    const char* base = SDL_GetBasePath();
+    SDL_snprintf(folder, folder_size, "%snotes_test_%s", base != NULL ? base : "./", name);
+    remove_test_folder(folder);
+}
+
+static void test_notes_pages(void)
+{
+    char folder[512];
+    notes_test_folder("pages", folder, sizeof(folder));
+    static NotesMarks marks;
+    Notes notes;
+    notes_init(&notes, folder, &marks);
+    notes_poll(&notes, 1);
+    EXPECT_TRUE(notes.section_count == 0 && notes.text == NULL);
+
+    EXPECT_TRUE(notes_add_section(&notes, "  Zelda "));
+    EXPECT_TRUE(notes_add_section(&notes, "Metroid"));
+    const char* const bad_names[] = {"", "  ", "a/b", "a\\b", "..", ".x", "x.", "a:b", "nul", "Com1.x", "deleted", "zelda", "tab\t"};
+    for (size_t index = 0; index < SDL_arraysize(bad_names); ++index)
+    {
+        EXPECT_TRUE(!notes_add_section(&notes, bad_names[index]) && notes.message[0] != '\0');
+    }
+    EXPECT_TRUE(notes.section_count == 2 && SDL_strcmp(notes.sections[0].name, "Metroid") == 0);
+
+    EXPECT_TRUE(notes_add_page(&notes, "Zelda", "Shrines"));
+    EXPECT_TRUE(notes_add_page(&notes, "Zelda", "Armor ## 2"));
+    EXPECT_TRUE(!notes_add_page(&notes, "Zelda", "shrines"));
+    EXPECT_TRUE(!notes_add_page(&notes, "Gone", "Page"));
+    EXPECT_TRUE(notes.text != NULL && SDL_strcmp(notes.open.page, "Armor ## 2") == 0);
+
+    // A page switch saves, and the delay holds without one.
+    type_note(&notes, "Pok\xC3\xA9mon\nline 2");
+    notes_save_if_due(&notes, NOTES_SAVE_DELAY_NS - 1, false);
+    EXPECT_TRUE(notes.is_dirty);
+    const NotesKey shrines = {"Zelda", "Shrines"};
+    EXPECT_TRUE(notes_open_page(&notes, &shrines) && !notes.is_dirty);
+    EXPECT_TRUE(is_note_text(folder, "Zelda/Armor ## 2.txt", "Pok\xC3\xA9mon\nline 2"));
+    type_note(&notes, "one");
+    notes_save_if_due(&notes, NOTES_SAVE_DELAY_NS, false);
+    EXPECT_TRUE(is_note_text(folder, "Zelda/Shrines.txt", "one"));
+    type_note(&notes, "two");
+    notes_save_if_due(&notes, 0, true); // The panel closed.
+    EXPECT_TRUE(is_note_text(folder, "Zelda/Shrines.txt", "two"));
+
+    // Pins go first, then names. Recents hold the last opened first.
+    EXPECT_TRUE(SDL_strcmp(notes.sections[1].pages[0], "Armor ## 2") == 0);
+    const NotesKey zelda = {"Zelda", ""};
+    notes_set_pinned(&notes, &zelda, true);
+    notes_set_pinned(&notes, &shrines, true);
+    EXPECT_TRUE(SDL_strcmp(notes.sections[0].name, "Zelda") == 0 && SDL_strcmp(notes.sections[0].pages[0], "Shrines") == 0);
+    EXPECT_TRUE(marks.pin_count == 2 && marks.recent_count == 2 && notes.marks_changed);
+    EXPECT_TRUE(SDL_strcmp(marks.recents[0].page, "Shrines") == 0 && SDL_strcmp(marks.recents[1].page, "Armor ## 2") == 0);
+
+    // Renames keep the open page, its unsaved text, pins and recents in step, also when only the case changes.
+    type_note(&notes, "three");
+    EXPECT_TRUE(!notes_rename(&notes, &shrines, "ARMOR ## 2"));
+    EXPECT_TRUE(notes_rename(&notes, &shrines, "shrines"));
+    EXPECT_TRUE(notes_rename(&notes, &zelda, "Zelda TotK"));
+    EXPECT_TRUE(SDL_strcmp(notes.open.section, "Zelda TotK") == 0 && SDL_strcmp(notes.open.page, "shrines") == 0);
+    EXPECT_TRUE(is_note_text(folder, "Zelda TotK/shrines.txt", "three"));
+    EXPECT_TRUE(notes_is_pinned(&notes, &notes.open) && SDL_strcmp(marks.recents[1].section, "Zelda TotK") == 0);
+
+    // Deleting keeps the files, and does not replace ones deleted before.
+    const NotesKey page = notes.open;
+    type_note(&notes, "four");
+    EXPECT_TRUE(notes_delete(&notes, &page));
+    EXPECT_TRUE(notes.text == NULL && marks.pin_count == 1 && marks.recent_count == 1);
+    EXPECT_TRUE(is_note_text(folder, "Deleted/Zelda TotK - shrines.txt", "four"));
+    EXPECT_TRUE(notes_add_page(&notes, "Zelda TotK", "shrines") && notes_delete(&notes, &page));
+    EXPECT_TRUE(is_note_text(folder, "Deleted/Zelda TotK - shrines (2).txt", ""));
+    const NotesKey section = {"Zelda TotK", ""};
+    EXPECT_TRUE(notes_delete(&notes, &section));
+    EXPECT_TRUE(marks.pin_count == 0 && marks.recent_count == 0 && notes.section_count == 1);
+    EXPECT_TRUE(is_note_text(folder, "Deleted/Zelda TotK/Armor ## 2.txt", "Pok\xC3\xA9mon\nline 2"));
+
+    // Recents keep the newest NOTES_RECENT_CAPACITY.
+    for (int number = 0; number < NOTES_RECENT_CAPACITY + 2; ++number)
+    {
+        char name[16];
+        SDL_snprintf(name, sizeof(name), "Page %d", number);
+        EXPECT_TRUE(notes_add_page(&notes, "Metroid", name));
+    }
+    EXPECT_TRUE(marks.recent_count == NOTES_RECENT_CAPACITY && SDL_strcmp(marks.recents[0].page, "Page 6") == 0);
+    EXPECT_TRUE(SDL_strcmp(marks.recents[NOTES_RECENT_CAPACITY - 1].page, "Page 2") == 0);
+    notes_free(&notes);
+    remove_test_folder(folder);
+}
+
+static void test_notes_changed_elsewhere(void)
+{
+    char folder[512];
+    notes_test_folder("elsewhere", folder, sizeof(folder));
+    static NotesMarks first_marks;
+    static NotesMarks second_marks;
+    Notes first;
+    Notes second;
+    notes_init(&first, folder, &first_marks);
+    EXPECT_TRUE(notes_add_section(&first, "Games") && notes_add_page(&first, "Games", "Page"));
+    type_note(&first, "start");
+    EXPECT_TRUE(notes_save(&first));
+
+    // The first poll opens the last page that still exists.
+    second_marks.recents[0] = (NotesKey){"Games", "Gone"};
+    second_marks.recents[1] = (NotesKey){"Games", "Page"};
+    second_marks.recent_count = 2;
+    notes_init(&second, folder, &second_marks);
+    Uint64 now_ns = 1;
+    notes_poll(&second, now_ns);
+    EXPECT_TRUE(second.text != NULL && SDL_strcmp(second.text, "start") == 0);
+
+    // Unedited, a page follows its file.
+    type_note(&first, "from first");
+    EXPECT_TRUE(notes_save(&first));
+    now_ns += NOTES_POLL_INTERVAL_NS;
+    notes_poll(&second, now_ns);
+    EXPECT_TRUE(SDL_strcmp(second.text, "from first") == 0 && !second.is_dirty);
+
+    // Edited in both: the first save stands, and the second goes to a copy, which stays open.
+    type_note(&first, "first again");
+    type_note(&second, "second");
+    EXPECT_TRUE(notes_save(&first) && notes_save(&second));
+    EXPECT_TRUE(is_note_text(folder, "Games/Page.txt", "first again") && is_note_text(folder, "Games/Page (copy).txt", "second"));
+    EXPECT_TRUE(SDL_strcmp(second.open.page, "Page (copy)") == 0 && second.message[0] != '\0');
+    type_note(&second, "second more");
+    EXPECT_TRUE(notes_save(&second) && is_note_text(folder, "Games/Page (copy).txt", "second more"));
+
+    // Deleted elsewhere: an unedited page closes, an edited one is written again.
+    const NotesKey section = {"Games", ""};
+    type_note(&first, "kept");
+    EXPECT_TRUE(notes_delete(&second, &section));
+    EXPECT_TRUE(notes_save(&first) && is_note_text(folder, "Games/Page.txt", "kept"));
+    EXPECT_TRUE(notes_delete(&second, &section));
+    notes_poll(&first, 1);
+    notes_poll(&first, 1 + NOTES_POLL_INTERVAL_NS);
+    EXPECT_TRUE(first.text == NULL && first.message[0] != '\0');
+
+    // Other editors: a byte order mark and CRLF are read, other encodings are refused and left alone.
+    EXPECT_TRUE(notes_add_section(&first, "Games"));
+    char path[1024];
+    SDL_snprintf(path, sizeof(path), "%s/Games/Notepad.txt", folder);
+    EXPECT_TRUE(write_text_file(path, "\xEF\xBB\xBF" "a\r\nb\rc \xEF\xBF\xBD"));
+    const NotesKey notepad = {"Games", "Notepad"};
+    EXPECT_TRUE(notes_open_page(&first, &notepad) && SDL_strcmp(first.text, "a\nb\nc \xEF\xBF\xBD") == 0);
+    SDL_snprintf(path, sizeof(path), "%s/Games/Ansi.txt", folder);
+    EXPECT_TRUE(write_text_file(path, "caf\xE9"));
+    const NotesKey ansi = {"Games", "Ansi"};
+    EXPECT_TRUE(!notes_open_page(&first, &ansi) && SDL_strcmp(first.open.page, "Notepad") == 0);
+
+    // A save that fails keeps the text, refuses to leave the page, and works once the cause is gone.
+    SDL_snprintf(path, sizeof(path), "%s/Games/Notepad.txt", folder);
+    EXPECT_TRUE(SDL_RemovePath(path) && SDL_CreateDirectory(path));
+    type_note(&first, "typed");
+    notes_save_if_due(&first, 0, true);
+    EXPECT_TRUE(first.is_dirty && first.save_error[0] != '\0' && first.next_save_ns > 0);
+    EXPECT_TRUE(!notes_add_section(&first, "Other") && SDL_strcmp(first.text, "typed") == 0);
+    EXPECT_TRUE(SDL_RemovePath(path));
+    notes_save_if_due(&first, first.next_save_ns, false);
+    EXPECT_TRUE(!first.is_dirty && first.save_error[0] == '\0' && is_note_text(folder, "Games/Notepad.txt", "typed"));
+
+    notes_free(&first);
+    notes_free(&second);
+    remove_test_folder(folder);
 }
 
 static void test_settings_corrupt_and_interrupted_files(void)
@@ -2122,6 +2333,8 @@ int main(int argc, char* argv[])
     test_device_claims();
     test_settings_round_trip();
     test_settings_corrupt_and_interrupted_files();
+    test_notes_pages();
+    test_notes_changed_elsewhere();
     test_settings_two_instances();
     test_settings_profiles();
     test_device_quirks();

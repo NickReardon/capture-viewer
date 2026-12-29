@@ -5,6 +5,7 @@
 #pragma once
 
 #include "capture.h"
+#include "notes.h"
 #include "render.h"
 #include "update.h"
 
@@ -35,6 +36,7 @@ typedef enum PanelId
 {
     PANEL_SETTINGS,
     PANEL_LOG,
+    PANEL_NOTES,
     PANEL_COUNT
 } PanelId;
 
@@ -69,6 +71,7 @@ typedef struct Settings
     ColorMatrix matrix_override;        // UNKNOWN = automatic (ADR 0008).
     bool overlay_visible;
     bool log_panel_visible;             // Grave key (left of 1) or the overlay's Log button. Saved while the panel is kept.
+    bool notes_panel_visible;           // Saved while the panel is kept.
     PanelLayout panels[PANEL_COUNT];
     bool fullscreen;                    // F11 and Alt+Enter toggle this.
     bool exclusive_fullscreen;          // Kind used when fullscreen: false = borderless, true = exclusive.
@@ -222,6 +225,7 @@ struct SettingsStore
     int slow_mode_capacity;
     // Kept so the overlay offers an update without a connection too (issue #87). Unknown until a check finds one.
     ReleaseVersion newest_release;
+    NotesMarks notes_marks; // Pinned and recent notes (issue #115). Notes.marks points here.
     bool is_dirty;
     Uint64 last_change_ns;
     // The file contents as this instance last loaded or saved them, the base of the merge on save.
@@ -232,13 +236,16 @@ struct SettingsStore
 // Changes are written this long after the last one, so dragging a slider does not write every frame.
 #define SETTINGS_SAVE_DELAY_NS ((Uint64)SDL_NS_PER_SECOND)
 
+// Writes a temporary file in the same directory, flushes it to disk, then renames it over path, so a crash at any
+// point leaves either the old file or the new one. Logs nothing. Returns false with an SDL error.
+bool settings_write_file(const char* path, const char* text, size_t length);
+
 void settings_store_init(SettingsStore* store, const char* path);
 void settings_store_free(SettingsStore* store);
 // Reads the file into store and settings. A missing file leaves defaults. A corrupt or unreadable file
 // logs a warning, is renamed to <path>.bak, and leaves defaults. Returns true when the file was read.
 bool settings_store_load(SettingsStore* store, Settings* settings);
-// Writes a temporary file in the same directory, flushes it to disk, then renames it over the
-// original, so a crash at any point leaves either the old file or the new one. Several instances may
+// Saves through settings_write_file. Several instances may
 // share the file, so the save first merges with what is on disk, per item: a top-level field, a profile
 // by name or a slow mode by device and mode. Items this instance changed since its last load or save
 // take its values, and all other items keep the values on disk, so one instance does not undo another's
@@ -419,7 +426,7 @@ typedef struct OverlayStatus
 } OverlayStatus;
 
 // store is NULL when persistence is off for this launch.
-// The two panels take controls_are_shown, whether the hover controls show. A kept panel fades and ignores input
+// The panels take controls_are_shown, whether the hover controls show. A kept panel fades and ignores input
 // without them. They return true while a kept panel is in use (pointed at, typed in or with a menu open), so the
 // caller keeps the controls up.
 bool settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
@@ -427,6 +434,9 @@ bool settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
 // The log panel (issue #79): the newest lines from every channel, with level and text filters. Its close
 // button clears settings->log_panel_visible.
 bool settings_draw_log_panel(Settings* settings, bool controls_are_shown);
+// The notes panel (issue #115): recent pages, sections and their pages on the left, the open page's text on the right.
+// Its close button clears settings->notes_panel_visible.
+bool settings_draw_notes_panel(Settings* settings, Notes* notes, bool controls_are_shown);
 // Offers the newer version, with the overlay hidden too. Closing it clears settings->update_popup_visible.
 void settings_draw_update_popup(Settings* settings, const OverlayStatus* status);
 // Shown for a few seconds after range detection switches to full range while the overlay is hidden.

@@ -112,6 +112,7 @@ typedef struct App
     Settings settings;
     Settings settings_previous;
     SettingsStore store;          // store.path is empty when persistence is off for this launch.
+    Notes notes;                  // Keeps its pins and recents in store.
     bool persistence_enabled;
     bool device_changed_by_app;   // Set when app_select_default_devices changed a device this frame.
     bool capture_reconfigure_pending;
@@ -1519,7 +1520,10 @@ static void app_update_taskbar(App* app)
 
 static void app_handle_event(App* app, const SDL_Event* event)
 {
-    if (app->imgui_ready && app_is_ui_interactive(app))
+    // Alt+Enter toggles fullscreen, and a text field would take it as a new line.
+    const bool is_fullscreen_key =
+        event->type == SDL_EVENT_KEY_DOWN && event->key.key == SDLK_RETURN && (event->key.mod & SDL_KMOD_ALT) != 0;
+    if (app->imgui_ready && app_is_ui_interactive(app) && !is_fullscreen_key)
     {
         ui_backend_process_event(event);
     }
@@ -1877,7 +1881,8 @@ static bool app_draw(App* app)
     const bool draw_no_signal = app->is_signal_lost || app->recovery.is_active;
     const bool draw_hover_controls = app->hover_controls_until_ns != 0;
     bool is_kept_panel_in_use = false;
-    const bool draw_overlay = app->settings.overlay_visible || app->settings.log_panel_visible || draw_range_hint ||
+    const bool draw_overlay = app->settings.overlay_visible || app->settings.log_panel_visible ||
+                              app->settings.notes_panel_visible || draw_range_hint ||
                               draw_screenshot_notice || app->settings.update_popup_visible || draw_mode_notice || draw_no_signal || draw_hover_controls;
     app->last_draw_ns = SDL_GetTicksNS();
     PROFILE_ZONE_BEGIN(overlay_zone, "Build overlay");
@@ -1945,6 +1950,10 @@ static bool app_draw(App* app)
     if (app->settings.log_panel_visible)
     {
         is_kept_panel_in_use = settings_draw_log_panel(&app->settings, draw_hover_controls) || is_kept_panel_in_use;
+    }
+    if (app->settings.notes_panel_visible)
+    {
+        is_kept_panel_in_use = settings_draw_notes_panel(&app->settings, &app->notes, draw_hover_controls) || is_kept_panel_in_use;
     }
     if (is_kept_panel_in_use && draw_hover_controls)
     {
@@ -2032,9 +2041,35 @@ static bool app_init_imgui(App* app)
     return true;
 }
 
+static void app_apply_notes_marks(App* app)
+{
+    if (app->notes.marks_changed)
+    {
+        app->notes.marks_changed = false;
+        settings_store_mark_dirty(&app->store, SDL_GetTicksNS());
+    }
+}
+
+// Reads and saves notes (issue #115). Closing the panel saves at once.
+static void app_advance_notes(App* app)
+{
+    const Uint64 now_ns = SDL_GetTicksNS();
+    const bool is_visible = app->settings.notes_panel_visible;
+    // A kept panel polls only while it is usable, so notes cause no disk access during play. The first poll fills it.
+    if (is_visible && (app->notes.next_poll_ns == 0 || app_is_ui_interactive(app)))
+    {
+        notes_poll(&app->notes, now_ns);
+    }
+    notes_save_if_due(&app->notes, now_ns, !is_visible);
+    app_apply_notes_marks(app);
+}
+
 static void app_shutdown(App* app)
 {
     LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Shutting down");
+    notes_save(&app->notes); // Logs a failure. Before the settings, because it can change the recent notes.
+    app_apply_notes_marks(app);
+    notes_free(&app->notes);
     if (app->store.path[0] != '\0' && app->store.is_dirty)
     {
         settings_store_save(&app->store, &app->settings);
@@ -2139,6 +2174,12 @@ static bool app_init(App* app)
             settings_store_load(&app->store, &app->settings);
         }
     }
+    char notes_folder[NOTES_PATH_CAPACITY];
+    if (!notes_default_folder(notes_folder, sizeof(notes_folder)))
+    {
+        LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "No folder for notes: %s", SDL_GetError());
+    }
+    notes_init(&app->notes, notes_folder, &app->store.notes_marks);
     app_check_newest_release(app);
     if (app->settings.fullscreen)
     {
@@ -2541,6 +2582,7 @@ static void app_run(App* app)
         app_advance_recovery(app, SDL_GetTicksNS());
         PROFILE_ZONE_BEGIN(settings_zone, "Apply settings");
         settings_apply_changes(app);
+        app_advance_notes(app);
         settings_store_save_if_due(&app->store, &app->settings, SDL_GetTicksNS());
         PROFILE_ZONE_END(settings_zone);
         app_poll_window_screenshot(app);
@@ -2591,7 +2633,7 @@ static void app_run(App* app)
             continue;
         }
         // Keeps an idle panel's text current when no frames arrive to draw it with.
-        if ((app->settings.overlay_visible || app->settings.log_panel_visible) &&
+        if ((app->settings.overlay_visible || app->settings.log_panel_visible || app->settings.notes_panel_visible) &&
             SDL_GetTicksNS() - app->last_draw_ns >= IDLE_PANEL_REDRAW_NS)
         {
             app->window_needs_redraw = true;
