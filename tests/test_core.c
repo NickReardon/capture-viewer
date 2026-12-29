@@ -1031,6 +1031,8 @@ static void test_settings_round_trip(void)
     settings.check_for_updates = false;
     settings.include_prereleases = true;
     settings.include_panels_in_screenshots = true;
+    settings.panels[PANEL_LOG] = (PanelLayout){true, 45, true, 1.0f, 0.25f, 640.0f, 300.0f};
+    settings.log_panel_visible = true;
     store.newest_release = (ReleaseVersion){1, 20, 3};
     SDL_strlcpy(settings.screenshot_folder, "D:/Shots", sizeof(settings.screenshot_folder));
     settings.scaling.filter = RENDER_FILTER_FSR1;
@@ -1091,6 +1093,14 @@ static void test_settings_round_trip(void)
     EXPECT_NEAR(loaded.ui_scale, 1.5, 1e-6);
     EXPECT_TRUE(!loaded.check_for_updates && loaded.include_prereleases);
     EXPECT_TRUE(loaded.include_panels_in_screenshots);
+    const PanelLayout* log_layout = &loaded.panels[PANEL_LOG];
+    EXPECT_TRUE(loaded.log_panel_visible && log_layout->is_kept_on_screen && log_layout->opacity_percent == 45);
+    EXPECT_TRUE(log_layout->has_place && log_layout->anchor_x == 1.0f && log_layout->anchor_y == 0.25f);
+    EXPECT_TRUE(log_layout->width == 640.0f && log_layout->height == 300.0f);
+    EXPECT_TRUE(!loaded.panels[PANEL_SETTINGS].is_kept_on_screen && !loaded.panels[PANEL_SETTINGS].has_place);
+    EXPECT_TRUE(!settings_has_unkept_panel_open(&loaded)); // The log is kept and the settings window is closed.
+    loaded.panels[PANEL_LOG].is_kept_on_screen = false;
+    EXPECT_TRUE(settings_has_unkept_panel_open(&loaded));
     EXPECT_TRUE(update_compare_versions(&loaded_store.newest_release, &(ReleaseVersion){1, 20, 3}) == 0);
     EXPECT_TRUE(SDL_strcmp(loaded.screenshot_folder, "D:/Shots") == 0);
     EXPECT_TRUE(loaded.scaling.filter == RENDER_FILTER_FSR1 && loaded.scaling.fit_mode == RENDER_FIT_MODE_INTEGER);

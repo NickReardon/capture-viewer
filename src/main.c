@@ -164,6 +164,7 @@ typedef struct App
     Uint64 next_update_check_ns; // SDL_MAX_UINT64 once a check got an answer.
     // Hover controls (issue #49): shown while the mouse moves, until then.
     Uint64 hover_controls_until_ns; // 0 = hidden.
+    Uint64 last_draw_ns;
     HoverControlsAction hover_controls_action;
 #if defined(_WIN32)
     TaskbarMode taskbar_mode;
@@ -1408,10 +1409,11 @@ static void app_poll_window_screenshot(App* app)
     }
 }
 
-// Whether ImGui windows that take input are showing: the overlay, the log panel or the hover controls.
+// Whether ImGui windows that take input are showing: a panel, the update popup or the hover controls. Panels kept
+// on screen take input only together with the hover controls, so the cursor hides over them (issue #112).
 static bool app_is_ui_interactive(const App* app)
 {
-    return app->settings.overlay_visible || app->settings.log_panel_visible || app->settings.update_popup_visible ||
+    return settings_has_unkept_panel_open(&app->settings) || app->settings.update_popup_visible ||
            app->hover_controls_until_ns != 0;
 }
 
@@ -1444,6 +1446,7 @@ static void app_handle_key(App* app, const SDL_KeyboardEvent* key)
     }
 }
 
+#define IDLE_PANEL_REDRAW_NS ((Uint64)250 * SDL_NS_PER_MS)
 #define HOVER_CONTROLS_NS ((Uint64)2500 * SDL_NS_PER_MS)
 
 // The cursor shows only with the overlay or the hover controls, so it does not sit over the game.
@@ -1466,17 +1469,18 @@ static void app_update_cursor(App* app)
     {
         app->eyedropper_cursor_shown = wants_crosshair;
         SDL_SetCursor(wants_crosshair ? app->eyedropper_cursor : SDL_GetDefaultCursor());
-        if (app->imgui_ready)
+    }
+    if (app->imgui_ready)
+    {
+        // The backend shows the cursor on every ImGui frame, also over an idle panel that is kept on screen.
+        ImGuiIO* io = igGetIO_Nil();
+        if (wants_crosshair || !wants_cursor)
         {
-            ImGuiIO* io = igGetIO_Nil();
-            if (wants_crosshair)
-            {
-                io->ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
-            }
-            else
-            {
-                io->ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
-            }
+            io->ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+        }
+        else
+        {
+            io->ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
         }
     }
 }
@@ -1562,7 +1566,8 @@ static void app_handle_event(App* app, const SDL_Event* event)
         app->hover_controls_until_ns = SDL_GetTicksNS() + HOVER_CONTROLS_NS;
         break;
     case SDL_EVENT_WINDOW_MOUSE_LEAVE:
-        if (app->hover_controls_until_ns != 0)
+        // A text field in a panel kept on screen would stop taking keys, so typing holds the controls.
+        if (app->hover_controls_until_ns != 0 && !(app->imgui_ready && igGetIO_Nil()->WantTextInput))
         {
             app->hover_controls_until_ns = 1; // Expires on the next check.
         }
@@ -1871,8 +1876,10 @@ static bool app_draw(App* app)
     }
     const bool draw_no_signal = app->is_signal_lost || app->recovery.is_active;
     const bool draw_hover_controls = app->hover_controls_until_ns != 0;
+    bool is_kept_panel_in_use = false;
     const bool draw_overlay = app->settings.overlay_visible || app->settings.log_panel_visible || draw_range_hint ||
                               draw_screenshot_notice || app->settings.update_popup_visible || draw_mode_notice || draw_no_signal || draw_hover_controls;
+    app->last_draw_ns = SDL_GetTicksNS();
     PROFILE_ZONE_BEGIN(overlay_zone, "Build overlay");
     if (draw_overlay)
     {
@@ -1927,7 +1934,8 @@ static bool app_draw(App* app)
         status.update_check_message = app->update_check_message;
         if (app->settings.overlay_visible)
         {
-            settings_draw_overlay(&app->settings, &app->catalog, app->store.path[0] != '\0' ? &app->store : NULL, &status);
+            is_kept_panel_in_use = settings_draw_overlay(&app->settings, &app->catalog, app->store.path[0] != '\0' ? &app->store : NULL,
+                                                         &status, draw_hover_controls);
         }
         if (app->settings.update_popup_visible)
         {
@@ -1936,7 +1944,11 @@ static bool app_draw(App* app)
     }
     if (app->settings.log_panel_visible)
     {
-        settings_draw_log_panel(&app->settings);
+        is_kept_panel_in_use = settings_draw_log_panel(&app->settings, draw_hover_controls) || is_kept_panel_in_use;
+    }
+    if (is_kept_panel_in_use && draw_hover_controls)
+    {
+        app->hover_controls_until_ns = SDL_GetTicksNS() + HOVER_CONTROLS_NS;
     }
     if (draw_range_hint)
     {
@@ -2577,6 +2589,12 @@ static void app_run(App* app)
             app->pending_frame = NULL;
             retry_soon = false;
             continue;
+        }
+        // Keeps an idle panel's text current when no frames arrive to draw it with.
+        if ((app->settings.overlay_visible || app->settings.log_panel_visible) &&
+            SDL_GetTicksNS() - app->last_draw_ns >= IDLE_PANEL_REDRAW_NS)
+        {
+            app->window_needs_redraw = true;
         }
         const CaptureFrame* presented_frame = NULL;
         if (app->pending_frame != NULL || app->window_needs_redraw || app_is_ui_interactive(app) || retry_soon)

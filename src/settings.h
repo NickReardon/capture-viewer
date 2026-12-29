@@ -30,6 +30,31 @@ typedef enum ProfileRequest
     PROFILE_REQUEST_DELETE
 } ProfileRequest;
 
+// Windows that can stay on screen over the video (issue #112). Each has an icon beside the hover controls.
+typedef enum PanelId
+{
+    PANEL_SETTINGS,
+    PANEL_LOG,
+    PANEL_COUNT
+} PanelId;
+
+#define PANEL_OPACITY_MIN_PERCENT 20
+
+// A kept panel stays over the video while the hover controls are hidden, faded and without input.
+typedef struct PanelLayout
+{
+    bool is_kept_on_screen;
+    int opacity_percent; // While kept and idle. PANEL_OPACITY_MIN_PERCENT to 100.
+    // Where the user put it. False = the panel's default place.
+    bool has_place;
+    // Share of the free space left of and above the panel, 0 to 1, so it stays in view and in its corner when
+    // the window size changes.
+    float anchor_x;
+    float anchor_y;
+    float width; // Before UI scaling. 0 = the default size. Unused by panels that fit their content.
+    float height;
+} PanelLayout;
+
 typedef struct Settings
 {
     SDL_CameraID camera_id;             // 0 = none.
@@ -43,7 +68,8 @@ typedef struct Settings
     ColorRange range_override;          // UNKNOWN = automatic (ADR 0008).
     ColorMatrix matrix_override;        // UNKNOWN = automatic (ADR 0008).
     bool overlay_visible;
-    bool log_panel_visible;             // Grave key (left of 1) or the overlay's Log button. Not saved.
+    bool log_panel_visible;             // Grave key (left of 1) or the overlay's Log button. Saved while the panel is kept.
+    PanelLayout panels[PANEL_COUNT];
     bool fullscreen;                    // F11 and Alt+Enter toggle this.
     bool exclusive_fullscreen;          // Kind used when fullscreen: false = borderless, true = exclusive.
     RenderScaling scaling;              // Upscale filter and FSR 1 sharpness (ADR 0007). Global, not per profile.
@@ -69,6 +95,9 @@ typedef struct Settings
 } Settings;
 
 void settings_set_defaults(Settings* settings);
+bool settings_is_panel_open(const Settings* settings, PanelId panel);
+// Whether an open panel takes input by itself. Kept panels do so only while the hover controls show.
+bool settings_has_unkept_panel_open(const Settings* settings);
 
 // Scale for ImGui sizes and fonts, in window coordinates. display_scale and pixel_density are SDL's for
 // the window: on Windows and X11 the density is 1 and the display scale carries the OS setting, on macOS
@@ -390,11 +419,14 @@ typedef struct OverlayStatus
 } OverlayStatus;
 
 // store is NULL when persistence is off for this launch.
-void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
-                           const OverlayStatus* status);
+// The two panels take controls_are_shown, whether the hover controls show. A kept panel fades and ignores input
+// without them. They return true while a kept panel is in use (pointed at, typed in or with a menu open), so the
+// caller keeps the controls up.
+bool settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
+                           const OverlayStatus* status, bool controls_are_shown);
 // The log panel (issue #79): the newest lines from every channel, with level and text filters. Its close
 // button clears settings->log_panel_visible.
-void settings_draw_log_panel(Settings* settings);
+bool settings_draw_log_panel(Settings* settings, bool controls_are_shown);
 // Offers the newer version, with the overlay hidden too. Closing it clears settings->update_popup_visible.
 void settings_draw_update_popup(Settings* settings, const OverlayStatus* status);
 // Shown for a few seconds after range detection switches to full range while the overlay is hidden.
