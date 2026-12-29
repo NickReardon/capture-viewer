@@ -2154,12 +2154,26 @@ static bool embedded_licenses_contain(const char* text)
 }
 
 // What the licenses ask to ship with the software, without the source code vcpkg adds to SDL's (issue #101).
+// Fonts go from data/fonts through CMakeLists.txt into the executable byte by byte.
+static void test_embedded_fonts(void)
+{
+    const EmbeddedFont* const fonts[] = {&embedded_font_text, &embedded_font_title, &embedded_font_monospace};
+    const char true_type_start[] = {0, 1, 0, 0};
+    for (size_t font_index = 0; font_index < SDL_arraysize(fonts); ++font_index)
+    {
+        EXPECT_TRUE(fonts[font_index]->size > 100000);
+        EXPECT_TRUE(SDL_memcmp(fonts[font_index]->data, true_type_start, sizeof(true_type_start)) == 0);
+    }
+}
+
 static void test_embedded_licenses(void)
 {
     EXPECT_TRUE(embedded_license_count >= 2);
     EXPECT_TRUE(SDL_strcmp(embedded_licenses[0].name, "Capture Viewer") == 0);
     EXPECT_TRUE(embedded_licenses_contain("Permission is hereby granted"));
     EXPECT_TRUE(embedded_licenses_contain("releases/tag/ffmpeg-"));
+    EXPECT_TRUE(embedded_licenses_contain("The Inter Project Authors"));
+    EXPECT_TRUE(embedded_licenses_contain("The JetBrains Mono Project Authors"));
     EXPECT_TRUE(!embedded_licenses_contain("#ifndef"));
     EXPECT_TRUE(!embedded_licenses_contain("#define"));
     for (int index = 0; index < embedded_license_count; ++index)
@@ -2339,6 +2353,7 @@ int main(int argc, char* argv[])
     test_settings_profiles();
     test_device_quirks();
     test_embedded_licenses();
+    test_embedded_fonts();
     test_replay_still();
     test_jpeg_quantization();
     test_replay_timing_helpers();

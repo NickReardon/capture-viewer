@@ -15,6 +15,7 @@
 #if defined(_WIN32)
 #include "taskbar.h"
 #endif
+#include "ui.h"
 #include "ui_backend.h"
 #include "update.h"
 
@@ -26,10 +27,6 @@
 #include <SDL3/SDL_main.h>
 
 #include <stdio.h>
-
-
-#define CIMGUI_DEFINE_ENUMS_AND_STRUCTS
-#include "cimgui.h"
 
 typedef struct FrameStatistics
 {
@@ -174,8 +171,6 @@ typedef struct App
     // UI scale (issue #63). The style before scaling, since ScaleAllSizes multiplies what is there.
     float ui_scale;      // Applied scale, 0 before the first apply.
     ImGuiStyle base_style;
-    ImFont* bitmap_font; // Loaded on first use. Pixel-clean at 13 px only.
-    ImFont* vector_font; // Loaded on first use. Sharp at larger sizes.
 
     // Command line test run.
     const CommandLineOptions* options;
@@ -586,7 +581,7 @@ static void app_apply_window_mode(App* app)
     }
 }
 
-// Sizes and fonts follow the display's content scale times the user's multiplier. Runs between frames
+// Sizes and text follow the display's content scale times the user's multiplier. Runs between frames
 // only: at startup, on a settings change and on SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED.
 static void app_apply_ui_scale(App* app)
 {
@@ -606,28 +601,8 @@ static void app_apply_ui_scale(App* app)
     ImGuiStyle_ScaleAllSizes(style, scale);
     style->FontScaleDpi = scale;
 
-    // Font size in framebuffer pixels decides the font, with the threshold ImGui's AddFontDefault uses.
-    ImGuiIO* io = igGetIO_Nil();
-    const float font_pixels = 13.0f * scale * (pixel_density > 0.0f ? pixel_density : 1.0f);
-    const bool wants_vector = font_pixels >= 15.0f;
-    ImFont** font_slot = wants_vector ? &app->vector_font : &app->bitmap_font;
-    if (*font_slot == NULL)
-    {
-        *font_slot = wants_vector ? ImFontAtlas_AddFontDefaultVector(io->Fonts, NULL)
-                                  : ImFontAtlas_AddFontDefaultBitmap(io->Fonts, NULL);
-    }
-    if (*font_slot != NULL)
-    {
-        io->FontDefault = *font_slot;
-    }
-    else
-    {
-        LOG_WARNING(LOG_CHANNEL_RENDER, "Default %s font failed to load, keeping the current font",
-                    wants_vector ? "vector" : "bitmap");
-    }
-
-    LOG_INFO(LOG_CHANNEL_RENDER, "UI scale %.2f (display %.2f, pixel density %.2f, user %.2f), %s font", scale,
-             display_scale, pixel_density, app->settings.ui_scale, wants_vector ? "vector" : "bitmap");
+    LOG_INFO(LOG_CHANNEL_RENDER, "UI scale %.2f (display %.2f, pixel density %.2f, user %.2f)", scale, display_scale,
+             pixel_density, app->settings.ui_scale);
     app->ui_scale = scale;
     app->window_needs_redraw = true;
 }
@@ -2025,12 +2000,9 @@ static bool app_init_imgui(App* app)
     ImGuiIO* io = igGetIO_Nil();
     io->IniFilename = NULL;
     io->ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    igStyleColorsDark(NULL);
-    ImGuiStyle* style = igGetStyle();
-    style->WindowRounding = 6.0f;
-    style->FrameRounding = 4.0f;
-    style->WindowBorderSize = 0.0f;
-    app->base_style = *style;
+    ui_apply_theme(igGetStyle());
+    app->base_style = *igGetStyle();
+    ui_load_fonts();
     if (!ui_backend_init(app->window, app->render.device, render_swapchain_format(&app->render)))
     {
         LOG_ERROR(LOG_CHANNEL_RENDER, "ImGui backend init failed");

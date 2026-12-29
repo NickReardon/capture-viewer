@@ -12,3 +12,15 @@ typedef struct EmbeddedLicense
 // Capture Viewer's own license, data/THIRD_PARTY_NOTICES.txt, then the license of every library.
 extern const EmbeddedLicense embedded_licenses[];
 extern const int embedded_license_count;
+
+// A TrueType file from data/fonts.
+typedef struct EmbeddedFont
+{
+    const char* name;
+    const char* data;
+    int size;
+} EmbeddedFont;
+
+extern const EmbeddedFont embedded_font_text;
+extern const EmbeddedFont embedded_font_title;
+extern const EmbeddedFont embedded_font_monospace;

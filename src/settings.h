@@ -53,7 +53,7 @@ typedef struct PanelLayout
     // the window size changes.
     float anchor_x;
     float anchor_y;
-    float width; // Before UI scaling. 0 = the default size. Unused by panels that fit their content.
+    float width; // Before UI scaling. 0 = the default size.
     float height;
 } PanelLayout;
 
