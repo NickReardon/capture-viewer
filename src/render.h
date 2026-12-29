@@ -241,11 +241,11 @@ typedef enum RenderScreenshotStatus
     RENDER_SCREENSHOT_FAILED
 } RenderScreenshotStatus;
 
-// Saves what the window shows, video and overlay, on the next presented frame. That frame draws
+// Saves what the window shows, the video and with include_overlay the UI over it, on the next presented frame. That frame draws
 // everything a second time into an offscreen texture and downloads it, because swapchain textures
 // cannot be read back. No step waits: render_poll_window_screenshot checks the download fence on
 // later frames and a worker thread writes the PNG (ADR 0003). Returns false while another is in progress.
-bool render_request_window_screenshot(RenderContext* context, const char* path);
+bool render_request_window_screenshot(RenderContext* context, const char* path, bool include_overlay);
 // Call once per loop iteration. Returns SAVED or FAILED exactly once per request, with its path in
 // out_path, IN_PROGRESS until then, and IDLE when nothing was requested.
 RenderScreenshotStatus render_poll_window_screenshot(RenderContext* context, char* out_path, size_t out_path_size);

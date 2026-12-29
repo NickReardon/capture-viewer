@@ -32,6 +32,7 @@ struct RenderWindowScreenshot
 {
     RenderWindowScreenshotPhase phase;
     char path[RENDER_SCREENSHOT_PATH_CAPACITY];
+    bool include_overlay;
     SDL_GPUFence* fence;
     Uint32 width;
     Uint32 height;
@@ -1931,7 +1932,8 @@ RenderResult render_frame(RenderContext* context, const CaptureFrame* new_frame,
     RenderWindowScreenshot* screenshot = context->window_screenshot;
     const bool is_capturing = screenshot != NULL && screenshot->phase == RENDER_WINDOW_SCREENSHOT_REQUESTED;
     if (is_capturing &&
-        !render_record_window_capture(context, command_buffer, swapchain_width, swapchain_height, color, scaling, overlay))
+        !render_record_window_capture(context, command_buffer, swapchain_width, swapchain_height, color, scaling,
+                                      screenshot->include_overlay ? overlay : NULL))
     {
         screenshot->phase = RENDER_WINDOW_SCREENSHOT_FAILED;
     }
@@ -2131,7 +2133,7 @@ static int SDLCALL render_window_screenshot_save(void* user_data)
     return 0;
 }
 
-bool render_request_window_screenshot(RenderContext* context, const char* path)
+bool render_request_window_screenshot(RenderContext* context, const char* path, bool include_overlay)
 {
     if (context->window_screenshot != NULL)
     {
@@ -2149,6 +2151,7 @@ bool render_request_window_screenshot(RenderContext* context, const char* path)
         SDL_free(screenshot);
         return false;
     }
+    screenshot->include_overlay = include_overlay;
     screenshot->phase = RENDER_WINDOW_SCREENSHOT_REQUESTED;
     atomic_init(&screenshot->is_done, false);
     context->window_screenshot = screenshot;
