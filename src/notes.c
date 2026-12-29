@@ -9,7 +9,8 @@
 #include <strings.h> // SDL maps SDL_strcasecmp to strcasecmp for static analyzers.
 #endif
 
-#define NOTES_PAGE_EXTENSION ".txt"
+#define NOTES_PAGE_EXTENSION ".md"
+#define NOTES_OLD_PAGE_EXTENSION ".txt"
 #define NOTES_DELETED_FOLDER "Deleted"
 #define NOTES_SAVE_RETRY_NS (5 * (Uint64)SDL_NS_PER_SECOND)
 
@@ -157,6 +158,7 @@ typedef struct NotesListing
 {
     Notes* notes;
     NotesSection* section; // NULL while listing sections.
+    bool has_old_pages;    // Saw a .txt file.
 } NotesListing;
 
 static bool notes_grow(void** items, int* capacity, int count, size_t item_size)
@@ -205,6 +207,13 @@ static SDL_EnumerationResult SDLCALL notes_list_entry(void* user_data, const cha
         return SDL_ENUM_CONTINUE;
     }
 
+    const size_t old_extension_length = SDL_strlen(NOTES_OLD_PAGE_EXTENSION);
+    if (info.type == SDL_PATHTYPE_FILE && name_length > old_extension_length &&
+        SDL_strcasecmp(file_name + name_length - old_extension_length, NOTES_OLD_PAGE_EXTENSION) == 0)
+    {
+        listing->has_old_pages = true;
+        return SDL_ENUM_CONTINUE;
+    }
     const size_t extension_length = SDL_strlen(NOTES_PAGE_EXTENSION);
     if (info.type != SDL_PATHTYPE_FILE || name_length <= extension_length ||
         SDL_strcasecmp(file_name + name_length - extension_length, NOTES_PAGE_EXTENSION) != 0)
@@ -265,7 +274,7 @@ static int SDLCALL notes_compare_pages(void* user_data, const void* first, const
 
 static void notes_sort(Notes* notes)
 {
-    NotesListing listing = {notes, NULL};
+    NotesListing listing = {notes, NULL, false};
     if (notes->section_count > 1)
     {
         SDL_qsort_r(notes->sections, (size_t)notes->section_count, sizeof(NotesSection), notes_compare_sections, &listing);
@@ -281,6 +290,47 @@ static void notes_sort(Notes* notes)
     }
 }
 
+static bool notes_find_copy_key(const Notes* notes, const NotesKey* key, NotesKey* out_key);
+
+// Renames the section's .txt files to .md, beside a page that has the name already.
+static void notes_convert_old_pages(Notes* notes, const char* section_name, const char* section_path)
+{
+    int count = 0;
+    char** file_names = SDL_GlobDirectory(section_path, "*" NOTES_OLD_PAGE_EXTENSION, SDL_GLOB_CASEINSENSITIVE, &count);
+    for (int index = 0; file_names != NULL && index < count; ++index)
+    {
+        const size_t name_length = SDL_strlen(file_names[index]) - SDL_strlen(NOTES_OLD_PAGE_EXTENSION);
+        char old_path[NOTES_PATH_CAPACITY];
+        char new_path[NOTES_PATH_CAPACITY];
+        const int old_length = SDL_snprintf(old_path, sizeof(old_path), "%s/%s", section_path, file_names[index]);
+        if (file_names[index][0] == '.' || name_length >= NOTES_NAME_CAPACITY || old_length <= 0 || (size_t)old_length >= sizeof(old_path))
+        {
+            continue;
+        }
+        NotesKey key = notes_key(section_name, "");
+        SDL_strlcpy(key.page, file_names[index], name_length + 1);
+        bool is_converted = notes_path(notes, &key, new_path, sizeof(new_path));
+        if (is_converted && notes_path_exists(new_path))
+        {
+            const NotesKey taken_key = key;
+            is_converted = notes_find_copy_key(notes, &taken_key, &key) && notes_path(notes, &key, new_path, sizeof(new_path));
+        }
+        is_converted = is_converted && SDL_RenamePath(old_path, new_path);
+        if (is_converted)
+        {
+            LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Renamed the note %s to %s", old_path, new_path);
+        }
+        else if (!notes->has_conversion_failed)
+        {
+            notes->has_conversion_failed = true;
+            LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Renaming the note %s to .md failed: %s", old_path, SDL_GetError());
+            SDL_snprintf(notes->message, sizeof(notes->message), "\"%s\" can't be shown, renaming it to .md failed: %s",
+                         file_names[index], SDL_GetError());
+        }
+    }
+    SDL_free((void*)file_names);
+}
+
 // Ceiling: reads the whole folder on the main thread, well under a millisecond for dozens of pages on a local disk.
 // Upgrade: list on a worker thread if someone keeps thousands of pages or a network folder.
 static void notes_list(Notes* notes)
@@ -290,7 +340,7 @@ static void notes_list(Notes* notes)
     {
         return; // Created with the first section.
     }
-    NotesListing listing = {notes, NULL};
+    NotesListing listing = {notes, NULL, false};
     if (!SDL_EnumerateDirectory(notes->folder, notes_list_entry, &listing))
     {
         LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Listing notes in %s failed: %s", notes->folder, SDL_GetError());
@@ -300,7 +350,19 @@ static void notes_list(Notes* notes)
         listing.section = &notes->sections[section_index];
         char path[NOTES_PATH_CAPACITY];
         const NotesKey key = notes_key(listing.section->name, "");
-        if (notes_path(notes, &key, path, sizeof(path)) && !SDL_EnumerateDirectory(path, notes_list_entry, &listing))
+        if (!notes_path(notes, &key, path, sizeof(path)))
+        {
+            continue;
+        }
+        listing.has_old_pages = false;
+        bool is_listed = SDL_EnumerateDirectory(path, notes_list_entry, &listing);
+        if (is_listed && listing.has_old_pages)
+        {
+            notes_convert_old_pages(notes, listing.section->name, path);
+            listing.section->page_count = 0;
+            is_listed = SDL_EnumerateDirectory(path, notes_list_entry, &listing);
+        }
+        if (!is_listed)
         {
             LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Listing notes in %s failed: %s", path, SDL_GetError());
         }
@@ -560,6 +622,123 @@ void notes_mark_edited(Notes* notes, Uint64 now_ns)
     notes->next_save_ns = now_ns + NOTES_SAVE_DELAY_NS;
 }
 
+// Checklists
+
+// Moves *position past the line that starts there. Returns its length without the line end.
+static size_t notes_next_line(const char* text, size_t* position)
+{
+    const char* start = text + *position;
+    const char* end = SDL_strchr(start, '\n');
+    const size_t length = end != NULL ? (size_t)(end - start) : SDL_strlen(start);
+    *position += length + (end != NULL ? 1 : 0);
+    return length;
+}
+
+bool notes_parse_task(const char* line, size_t length, NotesTask* out_task)
+{
+    SDL_zerop(out_task);
+    size_t index = 0;
+    while (index < length && (line[index] == ' ' || line[index] == '\t'))
+    {
+        out_task->indentation += line[index] == '\t' ? 4 : 1;
+        ++index;
+    }
+    // A bullet, or a number of up to nine digits with a dot or parenthesis.
+    const size_t marker_start = index;
+    while (index < length && index - marker_start < 9 && line[index] >= '0' && line[index] <= '9')
+    {
+        ++index;
+    }
+    const char* marker_ends = index > marker_start ? ".)" : "-*+";
+    if (index >= length || SDL_strchr(marker_ends, line[index]) == NULL)
+    {
+        return false;
+    }
+    ++index;
+    const size_t space_start = index;
+    while (index < length && line[index] == ' ')
+    {
+        ++index;
+    }
+    if (index == space_start || length - index < 3 || line[index] != '[' || line[index + 2] != ']' ||
+        (line[index + 1] != ' ' && line[index + 1] != 'x' && line[index + 1] != 'X') || (length - index > 3 && line[index + 3] != ' '))
+    {
+        return false;
+    }
+    out_task->mark_offset = index + 1;
+    out_task->is_done = line[index + 1] != ' ';
+    out_task->text_offset = SDL_min(index + 4, length);
+    return true;
+}
+
+static bool notes_text_has_tasks(const char* text)
+{
+    size_t position = 0;
+    while (text[position] != '\0')
+    {
+        const char* line = text + position;
+        NotesTask task;
+        if (notes_parse_task(line, notes_next_line(text, &position), &task))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void notes_toggle_task(Notes* notes, size_t mark_position, Uint64 now_ns)
+{
+    char* mark = &notes->text[mark_position];
+    *mark = *mark == ' ' ? 'x' : ' ';
+    ++notes->text_revision;
+    notes_mark_edited(notes, now_ns);
+}
+
+bool notes_add_task(Notes* notes, const char* text, Uint64 now_ns)
+{
+    while (*text == ' ')
+    {
+        ++text;
+    }
+    if (*text == '\0' || notes->text == NULL)
+    {
+        return false;
+    }
+    notes->message[0] = '\0';
+    // After the last task, so text below the list stays below it.
+    const size_t length = SDL_strlen(notes->text);
+    size_t insert_position = length;
+    size_t position = 0;
+    while (position < length)
+    {
+        const char* line = notes->text + position;
+        NotesTask task;
+        if (notes_parse_task(line, notes_next_line(notes->text, &position), &task))
+        {
+            insert_position = position;
+        }
+    }
+    const bool needs_line_end_before = insert_position > 0 && notes->text[insert_position - 1] != '\n';
+    const bool needs_line_end_after = insert_position < length;
+    const char* before = needs_line_end_before ? "\n- [ ] " : "- [ ] ";
+    const size_t capacity = length + SDL_strlen(before) + SDL_strlen(text) + (needs_line_end_after ? 1 : 0) + 1;
+    char* new_text = (char*)SDL_malloc(capacity);
+    if (new_text == NULL)
+    {
+        SDL_strlcpy(notes->message, "Out of memory, the item was not added.", sizeof(notes->message));
+        return false;
+    }
+    SDL_memcpy(new_text, notes->text, insert_position);
+    SDL_snprintf(new_text + insert_position, capacity - insert_position, "%s%s%s%s", before, text, needs_line_end_after ? "\n" : "",
+                 notes->text + insert_position);
+    SDL_free(notes->text);
+    notes->text = new_text;
+    notes->text_capacity = capacity;
+    ++notes->text_revision;
+    notes_mark_edited(notes, now_ns);
+    return true;
+}
+
 // Ceiling: flushes to disk on the main thread, which can delay a video frame just after typing stops. Upgrade: write
 // on a worker thread, which then has to finish before a rename, a delete or quitting.
 bool notes_save(Notes* notes)
@@ -702,6 +881,7 @@ bool notes_open_page(Notes* notes, const NotesKey* requested_key)
         return notes_fail(notes, "Opening the page");
     }
     notes->open = key;
+    notes->is_checklist = notes_text_has_tasks(notes->text);
     notes_add_recent(notes, &key);
     return true;
 }

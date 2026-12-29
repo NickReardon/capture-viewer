@@ -4068,6 +4068,7 @@ typedef struct NotesPanelSession
     NotesKey dialog_key;      // What it acts on. For a new page, its section.
     char dialog_name[NOTES_NAME_CAPACITY];
     bool is_name_refused; // Puts the cursor back in the name field.
+    char task_text[1024]; // What is typed in "Add an item".
     char section[NOTES_NAME_CAPACITY]; // Where "New page" adds one: the section used last.
 } NotesPanelSession;
 
@@ -4338,6 +4339,72 @@ static int notes_panel_resize_text(ImGuiInputTextCallbackData* data)
     return 0;
 }
 
+// The open page with its task lines as checkboxes and all other lines as plain text.
+// Ceiling: lays out every line on every draw. Upgrade: skip the lines out of view, once someone has thousands.
+static void notes_panel_draw_checklist(Notes* notes)
+{
+    const ImGuiStyle* style = igGetStyle();
+    const ImVec2_c list_size = {0.0f, -(igGetFrameHeight() + style->ItemSpacing.y)};
+    if (igBeginChild_Str("Checklist", list_size, 0, 0))
+    {
+        size_t toggled_position = 0; // The bracket before a mark means 0 is never one.
+        const char* line = notes->text;
+        while (*line != '\0')
+        {
+            const char* line_end = SDL_strchr(line, '\n');
+            const size_t length = line_end != NULL ? (size_t)(line_end - line) : SDL_strlen(line);
+            const size_t position = (size_t)(line - notes->text);
+            NotesTask task;
+            if (notes_parse_task(line, length, &task))
+            {
+                const float indentation = (float)task.indentation * igGetFontSize() * 0.5f;
+                if (task.indentation > 0) // igIndent takes 0 as its default width.
+                {
+                    igIndent(indentation);
+                }
+                igPushID_Int((int)position);
+                bool is_done = task.is_done;
+                bool is_toggled = igCheckbox("##Done", &is_done);
+                igSameLine(0.0f, style->ItemInnerSpacing.x);
+                igAlignTextToFramePadding();
+                igPushStyleColor_Vec4(ImGuiCol_Text, style->Colors[task.is_done ? ImGuiCol_TextDisabled : ImGuiCol_Text]);
+                igTextWrapped("%.*s", (int)(length - task.text_offset), line + task.text_offset);
+                igPopStyleColor(1);
+                is_toggled = igIsItemClicked(ImGuiMouseButton_Left) || is_toggled;
+                igPopID();
+                if (task.indentation > 0)
+                {
+                    igUnindent(indentation);
+                }
+                if (is_toggled)
+                {
+                    toggled_position = position + task.mark_offset;
+                }
+            }
+            else
+            {
+                igTextWrapped("%.*s", (int)length, line);
+            }
+            line += length + (line_end != NULL ? 1 : 0);
+        }
+        if (toggled_position > 0)
+        {
+            notes_toggle_task(notes, toggled_position, SDL_GetTicksNS());
+        }
+    }
+    igEndChild();
+    igSetNextItemWidth(-1.0f);
+    if (igInputTextWithHint("##Add an item", "Add an item", notes_session.task_text, sizeof(notes_session.task_text),
+                            ImGuiInputTextFlags_EnterReturnsTrue, NULL, NULL))
+    {
+        if (notes_add_task(notes, notes_session.task_text, SDL_GetTicksNS()))
+        {
+            notes_session.task_text[0] = '\0';
+        }
+        igSetKeyboardFocusHere(-1); // Enter ends typing. Most lists get more than one item.
+    }
+}
+
 static void notes_panel_draw_page(Notes* notes)
 {
     if (notes->save_error[0] != '\0')
@@ -4358,6 +4425,11 @@ static void notes_panel_draw_page(Notes* notes)
     igText("%s", notes->open.page);
     igSameLine(0.0f, -1.0f);
     igTextDisabled("in %s", notes->open.section);
+    if (notes->is_checklist)
+    {
+        notes_panel_draw_checklist(notes);
+        return;
+    }
     // Escape makes the text field drop everything typed since it was clicked. A new ID ends the typing instead and
     // keeps the text.
     if (igIsKeyPressed_Bool(ImGuiKey_Escape, false))
@@ -4408,6 +4480,15 @@ bool settings_draw_notes_panel(Settings* settings, Notes* notes, bool controls_a
             notes_panel_request_dialog(NOTES_DIALOG_ADD_PAGE, &key);
         }
         igEndDisabled();
+        if (notes->text != NULL)
+        {
+            igSameLine(0.0f, -1.0f);
+            igCheckbox("Checklist", &notes->is_checklist);
+            if (igIsItemHovered(0))
+            {
+                igSetTooltip("Shows lines like \"- [ ] item\" as checkboxes. Turn it off to edit the text.");
+            }
+        }
 
         const ImVec2_c lists_size = {size.x * 0.32f, 0.0f};
         const ImVec2_c minimum_size = {120.0f * scale, 0.0f};

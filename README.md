@@ -76,7 +76,7 @@ The settings open on start as one page, and the list on the left jumps to a sect
 
 **F12** or **Screenshot** saves the picture as a PNG, without the settings window or any other panel. **Include panels in screenshots** under **Screenshots** adds them.
 
-**Notes** holds text pages in sections you name. Right-click a section or page, or use its **...** button, to pin it to the top of its list, rename it or delete it. Text saves by itself a second after you stop typing. Each section is a folder and each page a `.txt` file in `Documents/Capture Viewer/Notes`, so other editors can open them too. Deleted notes move to the `Deleted` folder there. If a page changes somewhere else while you edit it, your version is saved beside it as a copy.
+**Notes** holds Markdown pages in sections you name. **Checklist** shows lines like `- [ ] item` as checkboxes and adds new ones. Other Markdown shows as typed. Right-click a section or page, or use its **...** button, to pin it to the top of its list, rename it or delete it. Text saves by itself a second after you stop typing. Each section is a folder and each page a `.md` file in `Documents/Capture Viewer/Notes`, so other editors can open them too. Deleted notes move to the `Deleted` folder there. If a page changes somewhere else while you edit it, your version is saved beside it as a copy.
 
 The key left of **1** (or the **Log** icon) opens the log panel, with a level and text filter. The log is also written to `capture_viewer.log` beside `settings.json`, and the previous run's log is kept as `capture_viewer.previous.log`. Launches with command line options write no log file. Started from a terminal, the app prints its log there too.
 
