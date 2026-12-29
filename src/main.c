@@ -1978,6 +1978,20 @@ static bool app_draw(App* app)
         }
         top_right_offset = result.height;
     }
+#if CAPTURE_VIEWER_CEF_PROTOTYPE
+    if (draw_hover_controls || app->settings.overlay_visible)
+    {
+        const AppsBarResult bar = browser_prototype_draw_apps_bar(&app->settings, app->ui_scale);
+        if (bar.is_hovered)
+        {
+            app->hover_controls_until_ns = SDL_GetTicksNS() + HOVER_CONTROLS_NS;
+        }
+        if (bar.wants_screenshot)
+        {
+            app->hover_controls_action = HOVER_CONTROLS_ACTION_SCREENSHOT;
+        }
+    }
+#endif
     if (draw_mode_notice)
     {
         settings_draw_corner_notice("Mode notice", app->mode_notice, false, top_right_offset);
