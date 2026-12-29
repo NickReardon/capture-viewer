@@ -10,8 +10,6 @@
 // CAPTURE_VIEWER_BROWSER_OUTPUT=<folder> gets the helper's logs and the screenshots.
 #pragma once
 
-#include "settings.h"
-
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_gpu.h>
 #include <SDL3/SDL_video.h>
@@ -47,12 +45,5 @@ bool browser_prototype_handle_event(const SDL_Event* event, bool overlay_has_inp
 bool browser_prototype_take_frame(void);
 // Adds the page to the current ImGui frame, below every ImGui window.
 void browser_prototype_draw(void);
-typedef struct AppsBarResult
-{
-    bool is_hovered;
-    bool wants_screenshot;
-} AppsBarResult;
-// A column of icons at the right edge: settings, browser, log and screenshot, and the pin while the browser shows.
-AppsBarResult browser_prototype_draw_apps_bar(Settings* settings, float scale);
 // Outside a render pass, before the draw data is rendered.
 void browser_prototype_upload(SDL_GPUCommandBuffer* command_buffer);

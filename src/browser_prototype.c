@@ -45,7 +45,6 @@ typedef struct Browser
     Uint32 held_buttons; // BROWSER_MODIFIER_*_BUTTON
     bool mouse_is_inside;
     Uint32 dropped_event_count;
-    float bar_width; // Kept free at the right edge, so the page does not jump when the bar shows.
 } Browser;
 
 static Browser browser;
@@ -272,7 +271,6 @@ void browser_prototype_init(SDL_Window* window, SDL_GPUDevice* device)
     browser.device = device;
     browser.page_width = 1280;
     browser.page_height = 720;
-    browser.bar_width = 64.0f;
 
     SDL_GPUTransferBufferCreateInfo buffer_info;
     SDL_zero(buffer_info);
@@ -392,9 +390,8 @@ static SDL_FRect page_rect(void)
     SDL_GetWindowSize(browser.window, &window_width, &window_height);
     const float width = (float)browser.page_width;
     const float height = (float)browser.page_height;
-    const float free_width = SDL_max((float)window_width - browser.bar_width, 1.0f);
-    const float scale = SDL_min(1.0f, SDL_min(free_width / width, (float)window_height / height));
-    const SDL_FRect rect = {SDL_floorf(free_width - width * scale),
+    const float scale = SDL_min(1.0f, SDL_min((float)window_width / width, (float)window_height / height));
+    const SDL_FRect rect = {SDL_floorf((float)window_width - width * scale),
                             SDL_floorf(((float)window_height - height * scale) / 2.0f), width * scale, height * scale};
     return rect;
 }
@@ -414,151 +411,6 @@ void browser_prototype_draw(void)
     const ImVec2_c uv_last = {((float)browser.frame.width - 0.5f) / BROWSER_MAX_WIDTH,
                               ((float)browser.frame.height - 0.5f) / BROWSER_MAX_HEIGHT};
     ImDrawList_AddImage(igGetBackgroundDrawList_Nil(), texture, first, last, uv_first, uv_last, 0xFFFFFFFFu);
-}
-
-// Apps bar
-
-typedef enum BarIcon
-{
-    BAR_ICON_SETTINGS,
-    BAR_ICON_BROWSER,
-    BAR_ICON_PIN,
-    BAR_ICON_LOG,
-    BAR_ICON_SCREENSHOT,
-    BAR_ICON_COUNT,
-} BarIcon;
-
-static SDL_FPoint bar_icon_centers[BAR_ICON_COUNT]; // Of the last draw, for the scripted checks.
-
-static ImVec2_c offset_point(ImVec2_c center, float x, float y)
-{
-    const ImVec2_c point = {center.x + x, center.y + y};
-    return point;
-}
-
-// Drawn from lines, because the fonts have no icons. unit is about half the icon's size.
-static void draw_bar_icon(ImDrawList* list, BarIcon icon, ImVec2_c center, float unit, ImU32 color)
-{
-    const float line = SDL_max(unit * 0.18f, 1.0f);
-    switch (icon)
-    {
-    case BAR_ICON_SETTINGS:
-        for (int tooth = 0; tooth < 8; ++tooth)
-        {
-            const float angle = (float)tooth * SDL_PI_F / 4.0f;
-            const float x = SDL_cosf(angle) * unit;
-            const float y = SDL_sinf(angle) * unit;
-            ImDrawList_AddLine(list, offset_point(center, x * 0.7f, y * 0.7f), offset_point(center, x, y), color, unit * 0.36f, 0);
-        }
-        ImDrawList_AddCircle(list, center, unit * 0.62f, color, 0, unit * 0.32f, 0);
-        break;
-    case BAR_ICON_BROWSER:
-    {
-        const ImVec2_c meridian = {unit * 0.42f, unit * 0.95f};
-        ImDrawList_AddCircle(list, center, unit * 0.95f, color, 0, line, 0);
-        ImDrawList_AddEllipse(list, center, meridian, color, 0.0f, 0, line, 0);
-        ImDrawList_AddLine(list, offset_point(center, -unit * 0.95f, 0.0f), offset_point(center, unit * 0.95f, 0.0f), color, line, 0);
-        break;
-    }
-    case BAR_ICON_PIN:
-        ImDrawList_AddCircleFilled(list, offset_point(center, 0.0f, -unit * 0.4f), unit * 0.5f, color, 0);
-        ImDrawList_AddLine(list, center, offset_point(center, 0.0f, unit * 0.95f), color, line, 0);
-        break;
-    case BAR_ICON_LOG:
-        for (int row = 0; row < 4; ++row)
-        {
-            const float y = ((float)row - 1.5f) * unit * 0.5f;
-            ImDrawList_AddLine(list, offset_point(center, -unit * 0.85f, y),
-                               offset_point(center, unit * (row % 2 == 0 ? 0.85f : 0.4f), y), color, line, 0);
-        }
-        break;
-    case BAR_ICON_SCREENSHOT:
-        ImDrawList_AddRect(list, offset_point(center, -unit * 0.95f, -unit * 0.55f), offset_point(center, unit * 0.95f, unit * 0.75f),
-                           color, unit * 0.2f, line, 0);
-        ImDrawList_AddCircle(list, offset_point(center, 0.0f, unit * 0.1f), unit * 0.38f, color, 0, line, 0);
-        ImDrawList_AddLine(list, offset_point(center, -unit * 0.35f, -unit * 0.75f), offset_point(center, unit * 0.35f, -unit * 0.75f),
-                           color, unit * 0.3f, 0);
-        break;
-    case BAR_ICON_COUNT:
-        break;
-    }
-}
-
-AppsBarResult browser_prototype_draw_apps_bar(Settings* settings, float scale)
-{
-    static const char* const names[BAR_ICON_COUNT] = {"Settings (F1)", "Browser (F2)", "Pin the browser (F3)", "Log (key left of 1)",
-                                                      "Screenshot (F12)"};
-    AppsBarResult result = {false, false};
-    const ImGuiIO* io = igGetIO_Nil();
-    const float button = 40.0f * scale;
-    browser.bar_width = 64.0f * scale;
-    const ImVec2_c position = {io->DisplaySize.x - 4.0f * scale, io->DisplaySize.y * 0.5f};
-    const ImVec2_c pivot = {1.0f, 0.5f};
-    const ImVec2_c button_size = {button, button};
-    igSetNextWindowPos(position, ImGuiCond_Always, pivot);
-    igSetNextWindowBgAlpha(0.75f);
-    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
-                                   ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings |
-                                   ImGuiWindowFlags_NoNav;
-    if (igBegin("Apps", NULL, flags))
-    {
-        for (int index = 0; index < BAR_ICON_COUNT; ++index)
-        {
-            const BarIcon icon = (BarIcon)index;
-            if (icon == BAR_ICON_PIN && browser.visibility == BROWSER_HIDDEN)
-            {
-                continue;
-            }
-            const bool is_open = (icon == BAR_ICON_SETTINGS && settings->overlay_visible) ||
-                                 (icon == BAR_ICON_BROWSER && browser.visibility != BROWSER_HIDDEN) ||
-                                 (icon == BAR_ICON_PIN && browser.visibility == BROWSER_PINNED) ||
-                                 (icon == BAR_ICON_LOG && settings->log_panel_visible);
-            const bool is_clicked = igInvisibleButton(names[index], button_size, 0);
-            const bool is_hovered = igIsItemHovered(0);
-            const ImVec2_c first = igGetItemRectMin();
-            const ImVec2_c last = igGetItemRectMax();
-            const ImVec2_c center = {(first.x + last.x) * 0.5f, (first.y + last.y) * 0.5f};
-            bar_icon_centers[index] = (SDL_FPoint){center.x, center.y};
-            ImDrawList* list = igGetWindowDrawList();
-            if (is_open || is_hovered)
-            {
-                ImDrawList_AddRectFilled(list, first, last, igGetColorU32_Col(is_hovered ? ImGuiCol_ButtonHovered : ImGuiCol_Button, 1.0f),
-                                         6.0f * scale, 0);
-            }
-            draw_bar_icon(list, icon, center, button * 0.28f, igGetColorU32_Col(ImGuiCol_Text, 1.0f));
-            if (is_hovered)
-            {
-                igSetTooltip("%s", names[index]);
-            }
-            if (!is_clicked)
-            {
-                continue;
-            }
-            switch (icon)
-            {
-            case BAR_ICON_SETTINGS:
-                settings->overlay_visible = !settings->overlay_visible;
-                break;
-            case BAR_ICON_BROWSER:
-                set_visibility(browser.visibility == BROWSER_HIDDEN ? BROWSER_INTERACTIVE : BROWSER_HIDDEN);
-                break;
-            case BAR_ICON_PIN:
-                set_visibility(browser.visibility == BROWSER_PINNED ? BROWSER_INTERACTIVE : BROWSER_PINNED);
-                break;
-            case BAR_ICON_LOG:
-                settings->log_panel_visible = !settings->log_panel_visible;
-                break;
-            case BAR_ICON_SCREENSHOT:
-                result.wants_screenshot = true;
-                break;
-            case BAR_ICON_COUNT:
-                break;
-            }
-        }
-        result.is_hovered = igIsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows);
-    }
-    igEnd();
-    return result;
 }
 
 // Input
@@ -748,8 +600,11 @@ static bool poll_question(const char* expression, const char* expected, Uint64 n
     return false;
 }
 
-static void push_window_mouse(Uint32 type, float x, float y, float wheel_y)
+static void push_mouse(Uint32 type, int page_x, int page_y, float wheel_y)
 {
+    const SDL_FRect rect = page_rect();
+    const float x = rect.x + ((float)page_x + 0.5f) * rect.w / (float)browser.page_width;
+    const float y = rect.y + ((float)page_y + 0.5f) * rect.h / (float)browser.page_height;
     SDL_Event event;
     SDL_zero(event);
     event.type = type;
@@ -779,13 +634,6 @@ static void push_window_mouse(Uint32 type, float x, float y, float wheel_y)
     SDL_PushEvent(&event);
 }
 
-static void push_mouse(Uint32 type, int page_x, int page_y, float wheel_y)
-{
-    const SDL_FRect rect = page_rect();
-    push_window_mouse(type, rect.x + ((float)page_x + 0.5f) * rect.w / (float)browser.page_width,
-                      rect.y + ((float)page_y + 0.5f) * rect.h / (float)browser.page_height, wheel_y);
-}
-
 static void push_key(SDL_Keycode key, Uint16 raw)
 {
     SDL_Event event;
@@ -807,10 +655,6 @@ typedef enum SmokeAction
     SMOKE_NAVIGATE,
     SMOKE_ASK,        // Waits for an answer that starts with expected.
     SMOKE_CLICK,      // Where the last "point x y" answer said.
-    SMOKE_MOVE, // Mouse to the asked point, without a click.
-    SMOKE_BAR_MOVE,   // Mouse over icon number value of the apps bar.
-    SMOKE_BAR_PRESS,
-    SMOKE_BAR_RELEASE,
     SMOKE_WHEEL,
     SMOKE_TYPE,
     SMOKE_KEY,
@@ -834,19 +678,10 @@ typedef struct SmokeStep
 #define KEY(code, scancode) {.action = SMOKE_KEY, .key = code, .value = scancode}
 #define PAUSE(milliseconds) {.action = SMOKE_WAIT, .value = milliseconds}
 
-// The parts of a click in different frames, as from a person.
-#define CLICK_BAR(icon)                                                                                                \
-    {.action = SMOKE_BAR_MOVE, .value = icon}, PAUSE(150), {.action = SMOKE_BAR_MOVE, .value = icon}, PAUSE(150),       \
-        {.action = SMOKE_BAR_PRESS, .value = icon}, PAUSE(100), {.action = SMOKE_BAR_RELEASE, .value = icon}, PAUSE(300)
-
 static const SmokeStep smoke_steps[] = {
-    {.action = SMOKE_BAR_MOVE, .value = BAR_ICON_SETTINGS},
-    PAUSE(300),
-    CLICK_BAR(BAR_ICON_BROWSER), // Opens the browser, so every later check fails if the icon does not work.
+    KEY(SDLK_F2, 0x3C),
     {.action = SMOKE_NAVIGATE, .text = PAGE_CONTROLS},
     ASK("page draws and updates", "n.textContent>500?" POINT_OF("s") ":'wait'", "point"),
-    {.action = SMOKE_MOVE}, // ImGui releases the mouse one frame after it leaves the bar.
-    PAUSE(200),
     {.action = SMOKE_CLICK},
     PAUSE(1000),
     {.action = SMOKE_SCREENSHOT, .text = "dropdown.png"},
@@ -891,11 +726,6 @@ static const SmokeStep smoke_steps[] = {
     ASK("YouTube still plays", READY_VIDEO, "ok"),
     {.action = SMOKE_SCREENSHOT, .text = "youtube.png"},
     PAUSE(1000),
-    CLICK_BAR(BAR_ICON_PIN),
-    CLICK_BAR(BAR_ICON_SETTINGS),
-    {.action = SMOKE_SCREENSHOT, .text = "apps-bar.png"},
-    PAUSE(1000),
-    CLICK_BAR(BAR_ICON_SETTINGS),
     {.action = SMOKE_KILL},
     {.action = SMOKE_VIDEO_RUNS, .name = "capture video runs after the helper was killed", .value = 4000},
 };
@@ -958,21 +788,10 @@ static void advance_smoke_test(BrowserTestStep* totals)
             is_done = false;
         }
         break;
-    case SMOKE_MOVE:
-        push_mouse(SDL_EVENT_MOUSE_MOTION, smoke_point_x, smoke_point_y, 0.0f);
-        break;
     case SMOKE_CLICK:
         push_mouse(SDL_EVENT_MOUSE_MOTION, smoke_point_x, smoke_point_y, 0.0f);
         push_mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, smoke_point_x, smoke_point_y, 0.0f);
         push_mouse(SDL_EVENT_MOUSE_BUTTON_UP, smoke_point_x, smoke_point_y, 0.0f);
-        break;
-    case SMOKE_BAR_MOVE:
-    case SMOKE_BAR_PRESS:
-    case SMOKE_BAR_RELEASE:
-        push_window_mouse(step->action == SMOKE_BAR_MOVE    ? SDL_EVENT_MOUSE_MOTION
-                          : step->action == SMOKE_BAR_PRESS ? SDL_EVENT_MOUSE_BUTTON_DOWN
-                                                            : SDL_EVENT_MOUSE_BUTTON_UP,
-                          bar_icon_centers[step->value].x, bar_icon_centers[step->value].y, 0.0f);
         break;
     case SMOKE_WHEEL:
         push_mouse(SDL_EVENT_MOUSE_WHEEL, smoke_point_x, smoke_point_y, (float)step->value);
@@ -1174,7 +993,7 @@ void browser_test_show_window(SDL_Window* window)
     {
         if (test_mode() != TEST_LATENCY)
         {
-            SDL_SetWindowSize(window, 960, 540);
+            SDL_SetWindowSize(window, 640, 360);
         }
         SDL_SetWindowPosition(window, bounds.x + 40, bounds.y + bounds.h - 760);
         LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "TEST display %d: %s", index, SDL_GetDisplayName(displays[index]));
