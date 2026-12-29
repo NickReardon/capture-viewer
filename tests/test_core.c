@@ -1223,13 +1223,13 @@ static void test_notes_pages(void)
     EXPECT_TRUE(notes.is_dirty);
     const NotesKey shrines = {"Zelda", "Shrines"};
     EXPECT_TRUE(notes_open_page(&notes, &shrines) && !notes.is_dirty);
-    EXPECT_TRUE(is_note_text(folder, "Zelda/Armor ## 2.txt", "Pok\xC3\xA9mon\nline 2"));
+    EXPECT_TRUE(is_note_text(folder, "Zelda/Armor ## 2.md", "Pok\xC3\xA9mon\nline 2"));
     type_note(&notes, "one");
     notes_save_if_due(&notes, NOTES_SAVE_DELAY_NS, false);
-    EXPECT_TRUE(is_note_text(folder, "Zelda/Shrines.txt", "one"));
+    EXPECT_TRUE(is_note_text(folder, "Zelda/Shrines.md", "one"));
     type_note(&notes, "two");
     notes_save_if_due(&notes, 0, true); // The panel closed.
-    EXPECT_TRUE(is_note_text(folder, "Zelda/Shrines.txt", "two"));
+    EXPECT_TRUE(is_note_text(folder, "Zelda/Shrines.md", "two"));
 
     // Pins go first, then names. Recents hold the last opened first.
     EXPECT_TRUE(SDL_strcmp(notes.sections[1].pages[0], "Armor ## 2") == 0);
@@ -1246,7 +1246,7 @@ static void test_notes_pages(void)
     EXPECT_TRUE(notes_rename(&notes, &shrines, "shrines"));
     EXPECT_TRUE(notes_rename(&notes, &zelda, "Zelda TotK"));
     EXPECT_TRUE(SDL_strcmp(notes.open.section, "Zelda TotK") == 0 && SDL_strcmp(notes.open.page, "shrines") == 0);
-    EXPECT_TRUE(is_note_text(folder, "Zelda TotK/shrines.txt", "three"));
+    EXPECT_TRUE(is_note_text(folder, "Zelda TotK/shrines.md", "three"));
     EXPECT_TRUE(notes_is_pinned(&notes, &notes.open) && SDL_strcmp(marks.recents[1].section, "Zelda TotK") == 0);
 
     // Deleting keeps the files, and does not replace ones deleted before.
@@ -1254,13 +1254,13 @@ static void test_notes_pages(void)
     type_note(&notes, "four");
     EXPECT_TRUE(notes_delete(&notes, &page));
     EXPECT_TRUE(notes.text == NULL && marks.pin_count == 1 && marks.recent_count == 1);
-    EXPECT_TRUE(is_note_text(folder, "Deleted/Zelda TotK - shrines.txt", "four"));
+    EXPECT_TRUE(is_note_text(folder, "Deleted/Zelda TotK - shrines.md", "four"));
     EXPECT_TRUE(notes_add_page(&notes, "Zelda TotK", "shrines") && notes_delete(&notes, &page));
-    EXPECT_TRUE(is_note_text(folder, "Deleted/Zelda TotK - shrines (2).txt", ""));
+    EXPECT_TRUE(is_note_text(folder, "Deleted/Zelda TotK - shrines (2).md", ""));
     const NotesKey section = {"Zelda TotK", ""};
     EXPECT_TRUE(notes_delete(&notes, &section));
     EXPECT_TRUE(marks.pin_count == 0 && marks.recent_count == 0 && notes.section_count == 1);
-    EXPECT_TRUE(is_note_text(folder, "Deleted/Zelda TotK/Armor ## 2.txt", "Pok\xC3\xA9mon\nline 2"));
+    EXPECT_TRUE(is_note_text(folder, "Deleted/Zelda TotK/Armor ## 2.md", "Pok\xC3\xA9mon\nline 2"));
 
     // Recents keep the newest NOTES_RECENT_CAPACITY.
     for (int number = 0; number < NOTES_RECENT_CAPACITY + 2; ++number)
@@ -1308,16 +1308,16 @@ static void test_notes_changed_elsewhere(void)
     type_note(&first, "first again");
     type_note(&second, "second");
     EXPECT_TRUE(notes_save(&first) && notes_save(&second));
-    EXPECT_TRUE(is_note_text(folder, "Games/Page.txt", "first again") && is_note_text(folder, "Games/Page (copy).txt", "second"));
+    EXPECT_TRUE(is_note_text(folder, "Games/Page.md", "first again") && is_note_text(folder, "Games/Page (copy).md", "second"));
     EXPECT_TRUE(SDL_strcmp(second.open.page, "Page (copy)") == 0 && second.message[0] != '\0');
     type_note(&second, "second more");
-    EXPECT_TRUE(notes_save(&second) && is_note_text(folder, "Games/Page (copy).txt", "second more"));
+    EXPECT_TRUE(notes_save(&second) && is_note_text(folder, "Games/Page (copy).md", "second more"));
 
     // Deleted elsewhere: an unedited page closes, an edited one is written again.
     const NotesKey section = {"Games", ""};
     type_note(&first, "kept");
     EXPECT_TRUE(notes_delete(&second, &section));
-    EXPECT_TRUE(notes_save(&first) && is_note_text(folder, "Games/Page.txt", "kept"));
+    EXPECT_TRUE(notes_save(&first) && is_note_text(folder, "Games/Page.md", "kept"));
     EXPECT_TRUE(notes_delete(&second, &section));
     notes_poll(&first, 1);
     notes_poll(&first, 1 + NOTES_POLL_INTERVAL_NS);
@@ -1326,17 +1326,31 @@ static void test_notes_changed_elsewhere(void)
     // Other editors: a byte order mark and CRLF are read, other encodings are refused and left alone.
     EXPECT_TRUE(notes_add_section(&first, "Games"));
     char path[1024];
-    SDL_snprintf(path, sizeof(path), "%s/Games/Notepad.txt", folder);
+    SDL_snprintf(path, sizeof(path), "%s/Games/Notepad.md", folder);
     EXPECT_TRUE(write_text_file(path, "\xEF\xBB\xBF" "a\r\nb\rc \xEF\xBF\xBD"));
     const NotesKey notepad = {"Games", "Notepad"};
     EXPECT_TRUE(notes_open_page(&first, &notepad) && SDL_strcmp(first.text, "a\nb\nc \xEF\xBF\xBD") == 0);
-    SDL_snprintf(path, sizeof(path), "%s/Games/Ansi.txt", folder);
+    SDL_snprintf(path, sizeof(path), "%s/Games/Ansi.md", folder);
     EXPECT_TRUE(write_text_file(path, "caf\xE9"));
     const NotesKey ansi = {"Games", "Ansi"};
     EXPECT_TRUE(!notes_open_page(&first, &ansi) && SDL_strcmp(first.open.page, "Notepad") == 0);
 
+    // Tasks of other editors, and lines that only look like one.
+    const char* const open_tasks[] = {"- [ ] a", "* [ ]", "  + [ ] b", "12. [ ] c", "3) [ ] d", "\t- [ ] e"};
+    for (size_t index = 0; index < SDL_arraysize(open_tasks); ++index)
+    {
+        NotesTask task;
+        EXPECT_TRUE(notes_parse_task(open_tasks[index], SDL_strlen(open_tasks[index]), &task) && !task.is_done);
+    }
+    const char* const other_lines[] = {"", "-", "- a", "-[ ] a", "- [] a", "- [y] a", "- [ ]a", "[ ] a", "- [x", "1 [ ] a", "a - [ ] b"};
+    for (size_t index = 0; index < SDL_arraysize(other_lines); ++index)
+    {
+        NotesTask task;
+        EXPECT_TRUE(!notes_parse_task(other_lines[index], SDL_strlen(other_lines[index]), &task));
+    }
+
     // A save that fails keeps the text, refuses to leave the page, and works once the cause is gone.
-    SDL_snprintf(path, sizeof(path), "%s/Games/Notepad.txt", folder);
+    SDL_snprintf(path, sizeof(path), "%s/Games/Notepad.md", folder);
     EXPECT_TRUE(SDL_RemovePath(path) && SDL_CreateDirectory(path));
     type_note(&first, "typed");
     notes_save_if_due(&first, 0, true);
@@ -1344,10 +1358,54 @@ static void test_notes_changed_elsewhere(void)
     EXPECT_TRUE(!notes_add_section(&first, "Other") && SDL_strcmp(first.text, "typed") == 0);
     EXPECT_TRUE(SDL_RemovePath(path));
     notes_save_if_due(&first, first.next_save_ns, false);
-    EXPECT_TRUE(!first.is_dirty && first.save_error[0] == '\0' && is_note_text(folder, "Games/Notepad.txt", "typed"));
+    EXPECT_TRUE(!first.is_dirty && first.save_error[0] == '\0' && is_note_text(folder, "Games/Notepad.md", "typed"));
 
     notes_free(&first);
     notes_free(&second);
+    remove_test_folder(folder);
+}
+
+static void test_notes_checklist(void)
+{
+    char folder[512];
+    notes_test_folder("checklist", folder, sizeof(folder));
+    static NotesMarks marks;
+    Notes notes;
+    notes_init(&notes, folder, &marks);
+    EXPECT_TRUE(notes_add_section(&notes, "Games") && notes_add_page(&notes, "Games", "Todo") && !notes.is_checklist);
+
+    EXPECT_TRUE(!notes_add_task(&notes, "   ", 0) && !notes.is_dirty);
+    EXPECT_TRUE(notes_add_task(&notes, "first", 0) && notes_add_task(&notes, " second", 0));
+    EXPECT_TRUE(SDL_strcmp(notes.text, "- [ ] first\n- [ ] second") == 0 && notes.is_dirty);
+    notes_toggle_task(&notes, 3, 0);
+    EXPECT_TRUE(notes_save(&notes) && is_note_text(folder, "Games/Todo.md", "- [x] first\n- [ ] second"));
+    notes_toggle_task(&notes, 3, 0);
+    EXPECT_TRUE(SDL_strcmp(notes.text, "- [ ] first\n- [ ] second") == 0);
+
+    // New items stay in the list when text follows it.
+    type_note(&notes, "Head\n- [X] a\n\nafter");
+    EXPECT_TRUE(notes_add_task(&notes, "b", 0) && SDL_strcmp(notes.text, "Head\n- [X] a\n- [ ] b\n\nafter") == 0);
+    type_note(&notes, "Only text");
+    EXPECT_TRUE(notes_add_task(&notes, "b", 0) && SDL_strcmp(notes.text, "Only text\n- [ ] b") == 0);
+
+    // A page with tasks opens as a checklist, one without opens as text.
+    const NotesKey todo = {"Games", "Todo"};
+    EXPECT_TRUE(notes_add_page(&notes, "Games", "Text") && !notes.is_checklist);
+    EXPECT_TRUE(notes_open_page(&notes, &todo) && notes.is_checklist);
+
+    // Pages of the first test builds are renamed, and never over a page that exists.
+    char path[1024];
+    SDL_snprintf(path, sizeof(path), "%s/Games/Old.txt", folder);
+    EXPECT_TRUE(write_text_file(path, "old"));
+    SDL_snprintf(path, sizeof(path), "%s/Games/Text.TXT", folder);
+    EXPECT_TRUE(write_text_file(path, "other"));
+    notes_poll(&notes, 1);
+    const NotesKey old_page = {"Games", "Old"};
+    EXPECT_TRUE(notes_has_page(&notes, &old_page) && notes.sections[0].page_count == 4);
+    EXPECT_TRUE(is_note_text(folder, "Games/Old.md", "old") && is_note_text(folder, "Games/Text.md", ""));
+    EXPECT_TRUE(is_note_text(folder, "Games/Text (copy).md", "other") && !SDL_GetPathInfo(path, NULL));
+
+    notes_free(&notes);
     remove_test_folder(folder);
 }
 
@@ -2349,6 +2407,7 @@ int main(int argc, char* argv[])
     test_settings_corrupt_and_interrupted_files();
     test_notes_pages();
     test_notes_changed_elsewhere();
+    test_notes_checklist();
     test_settings_two_instances();
     test_settings_profiles();
     test_device_quirks();

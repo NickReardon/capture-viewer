@@ -1,4 +1,6 @@
-// Notes (issue #115): named sections of plain text pages, stored as folders of .txt files.
+// Notes (issue #115): named sections of Markdown pages, stored as folders of .md files.
+//
+// The first test builds stored pages as .txt. Listing a section renames those to .md.
 //
 // Main thread only. Nothing here draws, settings_draw_notes_panel does. Several viewer instances and other editors
 // may use the same folder, so a save never overwrites text this instance has not seen: when the file changed since it
@@ -56,6 +58,8 @@ typedef struct Notes
     Sint64 file_modify_time;
     Uint64 file_size;
     int text_revision; // Goes up when text is replaced by anything but typing.
+    bool is_checklist; // Show the open page as a checklist. Set on opening when it has tasks, then up to the user.
+    bool has_conversion_failed; // Logged already.
     bool is_dirty;
     Uint64 next_save_ns;
     Uint64 next_poll_ns; // 0 = never polled.
@@ -87,6 +91,24 @@ bool notes_delete(Notes* notes, const NotesKey* key);
 bool notes_is_pinned(const Notes* notes, const NotesKey* key);
 void notes_set_pinned(Notes* notes, const NotesKey* key, bool is_pinned);
 bool notes_has_page(const Notes* notes, const NotesKey* key);
+
+// A Markdown task line, "- [ ] text" or "- [x] text". Offsets are from the start of the line.
+typedef struct NotesTask
+{
+    size_t mark_offset; // The character between the brackets.
+    size_t text_offset; // length when there is no text.
+    int indentation;    // Spaces before the list marker. A tab counts as 4.
+    bool is_done;
+} NotesTask;
+
+// length excludes the line end. Returns false for any other line.
+// Ceiling: a task inside a fenced code block counts too. Upgrade: a Markdown parser, if pages ever show formatted.
+bool notes_parse_task(const char* line, size_t length, NotesTask* out_task);
+// Ticks or unticks the task whose mark is at this offset in notes->text.
+void notes_toggle_task(Notes* notes, size_t mark_position, Uint64 now_ns);
+// Adds an open task after the last one, or at the end of a page without any. Returns false for blank text, or with the
+// reason in notes->message.
+bool notes_add_task(Notes* notes, const char* text, Uint64 now_ns);
 
 // Call after typing changed notes->text.
 void notes_mark_edited(Notes* notes, Uint64 now_ns);

@@ -313,6 +313,14 @@ static void ui_draw_glyph(ImDrawList* draw_list, UiGlyph glyph, ImVec2_c origin,
         pen_polyline(&pen, pulse, (int)SDL_arraysize(pulse), false);
         break;
     }
+    case UI_GLYPH_PIN: // A pushpin.
+    {
+        static const float head[][2] = {{9.0f, 3.5f},   {15.0f, 3.5f}, {14.5f, 10.0f},
+                                        {18.0f, 14.5f}, {6.0f, 14.5f}, {9.5f, 10.0f}};
+        pen_polyline(&pen, head, (int)SDL_arraysize(head), true);
+        pen_line(&pen, 12.0f, 14.5f, 12.0f, 21.5f);
+        break;
+    }
     case UI_GLYPH_CLOSE:
         pen_line(&pen, 6.0f, 6.0f, 18.0f, 18.0f);
         pen_line(&pen, 18.0f, 6.0f, 6.0f, 18.0f);
@@ -406,17 +414,17 @@ bool ui_checkbox(const char* label, bool* value)
     return has_changed;
 }
 
-bool ui_close_button(void)
+bool ui_glyph_button(const char* id, UiGlyph glyph, bool is_on)
 {
     const float size = igGetFrameHeight();
     const ImVec2_c button_size = {size, size};
-    igPushStyleColor_Vec4(ImGuiCol_Button, ui_clear);
-    const bool is_clicked = igButton("##Close", button_size);
+    igPushStyleColor_Vec4(ImGuiCol_Button, is_on ? ui_selection : ui_clear);
+    const bool is_clicked = igButton(id, button_size);
     igPopStyleColor(1);
     const ImVec2_c corner = igGetItemRectMin();
     const float glyph_size = 18.0f * ui_scale();
     const ImVec2_c origin = {corner.x + (size - glyph_size) * 0.5f, corner.y + (size - glyph_size) * 0.5f};
-    ui_draw_glyph(igGetWindowDrawList(), UI_GLYPH_CLOSE, origin, glyph_size, ui_pack(ui_text_dim));
+    ui_draw_glyph(igGetWindowDrawList(), glyph, origin, glyph_size, ui_pack(is_on ? ui_colors[UI_COLOR_NOTICE] : ui_text_dim));
     return is_clicked;
 }
 
