@@ -22,6 +22,7 @@
 // The user's UI scale multiplier, on top of the display's content scale.
 #define UI_SCALE_MIN 0.5f
 #define UI_SCALE_MAX 3.0f
+#define HIDE_BUTTON_IGNORES_MOUSE_MAX_SECONDS 60.0f
 
 // One-shot profile actions from the overlay. settings_store_apply_changes performs and clears them.
 typedef enum ProfileRequest
@@ -77,6 +78,7 @@ typedef struct Settings
     bool exclusive_fullscreen;          // Kind used when fullscreen: false = borderless, true = exclusive.
     RenderScaling scaling;              // Upscale filter and FSR 1 sharpness (ADR 0007). Global, not per profile.
     float ui_scale;                     // Multiplier on the display's content scale. 1 = follow the OS.
+    float hide_button_ignores_mouse_seconds; // How long mouse movement does nothing after "Hide". Only in settings.json.
     char screenshot_folder[SCREENSHOT_FOLDER_CAPACITY]; // Empty = settings_default_screenshot_folder.
     bool include_panels_in_screenshots; // Off: F12 saves only the picture, without any ImGui window.
     // Profiles (issue #11). manual_mode, the two overrides, audio_delay_ms and picture above are the live copy
@@ -465,6 +467,7 @@ typedef enum HoverControlsAction
 {
     HOVER_CONTROLS_ACTION_NONE,
     HOVER_CONTROLS_ACTION_SCREENSHOT,
+    HOVER_CONTROLS_ACTION_HIDE,
     HOVER_CONTROLS_ACTION_MINIMIZE,
     HOVER_CONTROLS_ACTION_QUIT
 } HoverControlsAction;

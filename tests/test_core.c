@@ -1028,6 +1028,7 @@ static void test_settings_round_trip(void)
     settings.fullscreen = true;
     settings.exclusive_fullscreen = true;
     settings.ui_scale = 1.5f;
+    settings.hide_button_ignores_mouse_seconds = 1.25f;
     settings.check_for_updates = false;
     settings.include_prereleases = true;
     settings.include_panels_in_screenshots = true;
@@ -1097,6 +1098,7 @@ static void test_settings_round_trip(void)
     EXPECT_TRUE(!loaded.audio_input_follows_camera && !loaded.overlay_visible);
     EXPECT_TRUE(loaded.fullscreen && loaded.exclusive_fullscreen);
     EXPECT_NEAR(loaded.ui_scale, 1.5, 1e-6);
+    EXPECT_NEAR(loaded.hide_button_ignores_mouse_seconds, 1.25, 1e-6);
     EXPECT_TRUE(!loaded.check_for_updates && loaded.include_prereleases);
     EXPECT_TRUE(loaded.include_panels_in_screenshots);
     const PanelLayout* log_layout = &loaded.panels[PANEL_LOG];
@@ -1454,7 +1456,8 @@ static void test_settings_corrupt_and_interrupted_files(void)
     settings_store_free(&store);
 
     // Valid JSON with bad fields: those fields keep defaults, the rest loads, the file is not moved.
-    EXPECT_TRUE(write_text_file(path, "{\"video_device\": 5, \"overlay_visible\": false, \"profiles\": ["
+    EXPECT_TRUE(write_text_file(path, "{\"video_device\": 5, \"overlay_visible\": false, "
+                                      "\"hide_button_ignores_mouse_seconds\": -1, \"profiles\": ["
                                       "{\"name\": \"A\", \"device\": \"Dev\", \"range\": \"sideways\", \"matrix\": \"709\","
                                       " \"audio_delay_ms\": 9000, \"mode\": {\"width\": 1920}},"
                                       " 42]}"));
@@ -1462,6 +1465,7 @@ static void test_settings_corrupt_and_interrupted_files(void)
     settings_store_init(&store, path);
     settings_set_defaults(&settings);
     EXPECT_TRUE(settings_store_load(&store, &settings));
+    EXPECT_NEAR(settings.hide_button_ignores_mouse_seconds, 3.5, 1e-6);
     EXPECT_TRUE(!path_exists(backup_path));
     EXPECT_TRUE(store.video_device_name[0] == '\0' && !settings.overlay_visible);
     EXPECT_TRUE(store.profile_count == 1);

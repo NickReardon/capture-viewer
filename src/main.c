@@ -163,6 +163,7 @@ typedef struct App
     Uint64 next_update_check_ns; // SDL_MAX_UINT64 once a check got an answer.
     // Hover controls (issue #49): shown while the mouse moves, until then.
     Uint64 hover_controls_until_ns; // 0 = hidden.
+    Uint64 mouse_ignored_until_ns;  // After "Hide", because the mouse is still moving then. Clicks and keys still work.
     Uint64 last_draw_ns;
     HoverControlsAction hover_controls_action;
 #if defined(_WIN32)
@@ -1401,8 +1402,17 @@ static void app_show_hover_controls(App* app)
     if (app->hover_controls_until_ns == 0)
     {
         app->window_needs_redraw = true;
+        if (app->imgui_ready && SDL_GetMouseFocus() == app->window)
+        {
+            // ImGui gets no events while hidden. With its old position, a click would press what the mouse was on before.
+            float x = 0.0f;
+            float y = 0.0f;
+            SDL_GetMouseState(&x, &y);
+            ImGuiIO_AddMousePosEvent(igGetIO_Nil(), x, y);
+        }
     }
     app->hover_controls_until_ns = SDL_GetTicksNS() + HOVER_CONTROLS_NS;
+    app->mouse_ignored_until_ns = 0;
 }
 
 // For a hotkey. A panel that is open but hidden shows, instead of closing unseen.
@@ -1553,6 +1563,7 @@ static void app_handle_event(App* app, const SDL_Event* event)
         app_handle_key(app, &event->key);
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        app_show_hover_controls(app);
         if (app->settings.eyedropper_active && event->button.button == SDL_BUTTON_LEFT)
         {
             const bool imgui_has_input = app->imgui_ready && app_is_ui_interactive(app);
@@ -1563,7 +1574,10 @@ static void app_handle_event(App* app, const SDL_Event* event)
         }
         break;
     case SDL_EVENT_MOUSE_MOTION:
-        app_show_hover_controls(app);
+        if (SDL_GetTicksNS() >= app->mouse_ignored_until_ns)
+        {
+            app_show_hover_controls(app);
+        }
         break;
     case SDL_EVENT_WINDOW_MOUSE_LEAVE:
         // The windows go with the controls, but not from under someone who types or drags.
@@ -2496,6 +2510,12 @@ static void app_run_hover_controls_action(App* app)
         app->keeps_windows_for_screenshot = app->settings.include_panels_in_screenshots;
         app->window_needs_redraw = true;
         app_request_hotkey_screenshot(app);
+        break;
+    case HOVER_CONTROLS_ACTION_HIDE:
+        app->hover_controls_until_ns = 0;
+        app->mouse_ignored_until_ns =
+            SDL_GetTicksNS() + (Uint64)((double)app->settings.hide_button_ignores_mouse_seconds * (double)SDL_NS_PER_SECOND);
+        app->window_needs_redraw = true;
         break;
     case HOVER_CONTROLS_ACTION_MINIMIZE:
         app->hover_controls_until_ns = 0;

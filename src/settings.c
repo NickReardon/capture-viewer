@@ -29,6 +29,7 @@ void settings_set_defaults(Settings* settings)
         settings->panels[panel_index].opacity_percent = 70;
     }
     settings->ui_scale = 1.0f;
+    settings->hide_button_ignores_mouse_seconds = 3.5f;
     settings->check_for_updates = true;
     picture_adjustments_set_defaults(&settings->picture);
     settings->active_profile_index = -1;
@@ -1644,6 +1645,8 @@ static cJSON* settings_store_to_tree(const SettingsStore* store, const Settings*
         cJSON_AddBoolToObject(root, "fullscreen", settings->fullscreen) != NULL &&
         cJSON_AddBoolToObject(root, "exclusive_fullscreen", settings->exclusive_fullscreen) != NULL &&
         cJSON_AddNumberToObject(root, "ui_scale", (double)settings->ui_scale) != NULL &&
+        cJSON_AddNumberToObject(root, "hide_button_ignores_mouse_seconds", (double)settings->hide_button_ignores_mouse_seconds) !=
+            NULL &&
         cJSON_AddStringToObject(root, "screenshot_folder", settings->screenshot_folder) != NULL &&
         cJSON_AddBoolToObject(root, "include_panels_in_screenshots", settings->include_panels_in_screenshots) != NULL &&
         cJSON_AddStringToObject(root, "fit_mode", settings_fit_mode_token(settings->scaling.fit_mode)) != NULL &&
@@ -1973,6 +1976,12 @@ static bool settings_store_from_json(SettingsStore* store, Settings* settings, c
     if (settings_json_read_number(root, "ui_scale", (double)UI_SCALE_MIN, (double)UI_SCALE_MAX, &ui_scale))
     {
         settings->ui_scale = (float)ui_scale;
+    }
+    double ignored_seconds = 0.0;
+    if (settings_json_read_number(root, "hide_button_ignores_mouse_seconds", 0.0, (double)HIDE_BUTTON_IGNORES_MOUSE_MAX_SECONDS,
+                                  &ignored_seconds))
+    {
+        settings->hide_button_ignores_mouse_seconds = (float)ignored_seconds;
     }
     settings_json_read_string(root, "screenshot_folder", settings->screenshot_folder, sizeof(settings->screenshot_folder));
     settings_json_read_bool(root, "include_panels_in_screenshots", &settings->include_panels_in_screenshots);
@@ -3599,6 +3608,10 @@ HoverControlsResult settings_draw_hover_controls(Settings* settings)
         if (hover_controls_button(settings->fullscreen ? "Windowed" : "Fullscreen", "F11 or Alt+Enter"))
         {
             settings->fullscreen = !settings->fullscreen;
+        }
+        if (hover_controls_button("Hide", "Hide these buttons and every window that is not pinned"))
+        {
+            result.action = HOVER_CONTROLS_ACTION_HIDE;
         }
         if (settings->fullscreen && hover_controls_button("Minimize", "Minimize the window"))
         {
