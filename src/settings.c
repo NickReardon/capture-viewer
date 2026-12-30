@@ -49,16 +49,9 @@ bool settings_is_panel_open(const Settings* settings, PanelId panel)
     }
 }
 
-bool settings_has_unkept_panel_open(const Settings* settings)
+bool settings_is_panel_shown(const Settings* settings, PanelId panel, bool controls_are_shown)
 {
-    for (int panel_index = 0; panel_index < PANEL_COUNT; ++panel_index)
-    {
-        if (settings_is_panel_open(settings, (PanelId)panel_index) && !settings->panels[panel_index].is_kept_on_screen)
-        {
-            return true;
-        }
-    }
-    return false;
+    return settings_is_panel_open(settings, panel) && (settings->panels[panel].is_kept_on_screen || controls_are_shown);
 }
 
 static bool settings_panels_equal(const Settings* first, const Settings* second)
@@ -3152,6 +3145,10 @@ typedef struct WindowOrder
 
 static WindowOrder window_order = {0, 0, -1, NULL, -1, false};
 
+// Open in the last draw, or hidden since. They come back without taking the front. UI thread only.
+static bool update_popup_was_open;
+static bool licenses_were_open;
+
 // Records the current window for settings_end_windows. Returns whether another one is in front of it.
 static bool window_note_order(bool* is_open, bool is_kept_on_screen)
 {
@@ -3168,22 +3165,6 @@ static bool window_note_order(bool* is_open, bool is_kept_on_screen)
         window_order.closable_is_open = is_open;
     }
     return window_order.front_id != 0 && window_order.front_id != window->ID;
-}
-
-void settings_end_windows(const Settings* settings)
-{
-    if (igIsKeyPressed_Bool(ImGuiKey_Escape, false) && !window_order.is_escape_taken && window_order.closable_is_open != NULL)
-    {
-        *window_order.closable_is_open = false;
-    }
-    // Recorded for the next draw, because by then ImGui has already used the key to close a list or end the typing.
-    window_order.is_escape_taken =
-        settings->eyedropper_active || igIsAnyItemActive() || igIsPopupOpen_Str(NULL, ImGuiPopupFlags_AnyPopup);
-    window_order.front_id = window_order.top_id;
-    window_order.top_id = 0;
-    window_order.top_index = -1;
-    window_order.closable_is_open = NULL;
-    window_order.closable_index = -1;
 }
 
 // The top of every window: pin, title, opacity while pinned, close button, and a line below. The window has no title bar
@@ -3282,7 +3263,10 @@ void settings_draw_update_popup(Settings* settings, const OverlayStatus* status)
     const ImVec2_c position = {viewport->WorkPos.x + viewport->WorkSize.x - margin,
                                viewport->WorkPos.y + viewport->WorkSize.y - margin};
     const ImVec2_c pivot = {1.0f, 1.0f};
-    igSetNextWindowPos(position, ImGuiCond_Appearing, pivot);
+    if (!update_popup_was_open)
+    {
+        igSetNextWindowPos(position, ImGuiCond_Always, pivot);
+    }
     igSetNextWindowBgAlpha(0.88f);
     // No focus on appearing, so keys and an open text field stay where they were.
     const ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar |
@@ -3556,9 +3540,8 @@ static void panel_icon_button(const char* id, UiAppIcon icon, float size, const 
     }
 }
 
-// Centered on the right edge, but never above minimum_top, and smaller in a window too low for all of them. Returns
-// whether the mouse is over it.
-static bool settings_draw_panel_icons(Settings* settings, float minimum_top)
+// Centered on the right edge, but never above minimum_top, and smaller in a window too low for all of them.
+static void settings_draw_panel_icons(Settings* settings, float minimum_top)
 {
     const ImGuiIO* io = igGetIO_Nil();
     const float scale = ui_scale();
@@ -3580,22 +3563,19 @@ static bool settings_draw_panel_icons(Settings* settings, float minimum_top)
     const bool is_shown = igBegin("Panel icons", NULL, flags);
     igPopStyleVar(2); // Only for the column, not for the tooltips.
     igPushStyleVar_Vec2(ImGuiStyleVar_ItemSpacing, spacing_vector);
-    bool is_hovered = false;
     if (is_shown)
     {
         panel_icon_button("##Settings", UI_APP_ICON_SETTINGS, size, "Settings (F1)", &settings->overlay_visible);
         panel_icon_button("##Log", UI_APP_ICON_LOG, size, "Log (the key left of 1)", &settings->log_panel_visible);
         panel_icon_button("##Notes", UI_APP_ICON_NOTES, size, "Notes", &settings->notes_panel_visible);
-        is_hovered = igIsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows);
     }
     igPopStyleVar(1);
     igEnd();
-    return is_hovered;
 }
 
 HoverControlsResult settings_draw_hover_controls(Settings* settings)
 {
-    HoverControlsResult result = {HOVER_CONTROLS_ACTION_NONE, false, 0.0f};
+    HoverControlsResult result = {HOVER_CONTROLS_ACTION_NONE, 0.0f};
     const ImGuiIO* io = igGetIO_Nil();
     const float margin = OVERLAY_EDGE_MARGIN * ui_scale();
     const ImVec2_c position = {io->DisplaySize.x - margin, margin};
@@ -3628,15 +3608,11 @@ HoverControlsResult settings_draw_hover_controls(Settings* settings)
         {
             result.action = HOVER_CONTROLS_ACTION_QUIT;
         }
-        result.is_hovered = igIsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows);
         const ImVec2_c size = igGetWindowSize();
         result.height = size.y + 6.0f * ui_scale();
     }
     igEnd();
-    if (settings_draw_panel_icons(settings, margin + result.height))
-    {
-        result.is_hovered = true;
-    }
+    settings_draw_panel_icons(settings, margin + result.height);
     return result;
 }
 
@@ -3651,7 +3627,8 @@ static void overlay_draw_licenses(void)
                                viewport->WorkPos.y + (viewport->WorkSize.y - size.y) * 0.5f};
     igSetNextWindowPos(position, ImGuiCond_FirstUseEver, overlay_zero_size);
     igSetNextWindowSize(size, ImGuiCond_FirstUseEver);
-    if (igBegin("Licenses", NULL, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse))
+    if (igBegin("Licenses", NULL, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse |
+                                      (licenses_were_open ? ImGuiWindowFlags_NoFocusOnAppearing : 0)))
     {
         window_draw_header("Licenses", &licenses_are_visible, NULL);
         igBeginChild_Str("Texts", overlay_zero_size, ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
@@ -3679,6 +3656,7 @@ typedef struct PanelSession
     ImVec2_c position;
     ImVec2_c size;
     bool is_see_through; // In this draw.
+    bool was_open;       // In the last draw, or hidden since.
 } PanelSession;
 
 static PanelSession panel_sessions[PANEL_COUNT];
@@ -3740,9 +3718,11 @@ static bool panel_begin(const Settings* settings, PanelId panel, const char* tit
         igSetNextWindowBgAlpha(opacity);
         ui_begin_see_through(opacity);
     }
-    // A panel that comes back at launch must not take the focus either.
-    return igBegin(title, NULL, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse |
-                                    (is_idle ? ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing : 0));
+    ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse;
+    flags |= is_idle ? ImGuiWindowFlags_NoInputs : 0;
+    // Only a panel that was just opened comes to the front, not one that was hidden or that comes back at launch.
+    flags |= is_idle || session->was_open ? ImGuiWindowFlags_NoFocusOnAppearing : 0;
+    return igBegin(title, NULL, flags);
 }
 
 static void panel_draw_header(Settings* settings, PanelId panel, const char* title, bool* is_open)
@@ -3750,8 +3730,8 @@ static void panel_draw_header(Settings* settings, PanelId panel, const char* tit
     window_draw_header(title, is_open, &settings->panels[panel]);
 }
 
-// Ends the panel's window and records where the user dragged it. Returns whether it is kept and in use.
-static bool panel_end(Settings* settings, PanelId panel)
+// Ends the panel's window and records where the user dragged it.
+static void panel_end(Settings* settings, PanelId panel)
 {
     PanelLayout* layout = &settings->panels[panel];
     PanelSession* session = &panel_sessions[panel];
@@ -3772,16 +3752,11 @@ static bool panel_end(Settings* settings, PanelId panel)
         layout->width = size.x / session->scale;
         layout->height = size.y / session->scale;
     }
-    const bool is_in_use =
-        layout->is_kept_on_screen &&
-        (igIsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) ||
-         (is_focused && igIsAnyItemActive()) || igIsPopupOpen_Str(NULL, ImGuiPopupFlags_AnyPopup));
     igEnd();
     if (session->is_see_through)
     {
         ui_end_see_through();
     }
-    return is_in_use;
 }
 
 // Sections of the settings panel, in the order of the sidebar.
@@ -3865,7 +3840,7 @@ static void overlay_draw_section(Settings* settings, const DeviceCatalog* catalo
         ui_row_text("Fullscreen", "F11 or Alt+Enter");
         ui_row_text("Screenshot", "F12");
         ui_row_text("Close the front window", "Esc");
-        ui_hint("Move the mouse over the video for the buttons and icons.");
+        ui_hint("Move the mouse over the video for the buttons, icons and open windows. Pinned windows stay.");
         break;
     case OVERLAY_SECTION_SCREENSHOTS:
         overlay_draw_screenshot_controls(settings);
@@ -3933,7 +3908,7 @@ static void overlay_draw_page(Settings* settings, const DeviceCatalog* catalog, 
     }
 }
 
-bool settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
+void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
                            const OverlayStatus* status, bool controls_are_shown)
 {
     const float scale = ui_scale();
@@ -4007,15 +3982,12 @@ bool settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
         igEndChild();
         igEndGroup();
     }
-    bool is_in_use = panel_end(settings, PANEL_SETTINGS);
+    panel_end(settings, PANEL_SETTINGS);
     igPopStyleVar(2);
-    if (licenses_are_visible)
+    if (licenses_are_visible && controls_are_shown) // It has no pin of its own.
     {
         overlay_draw_licenses();
-        // It takes input like an open menu of the panel, so the controls stay up until it is closed.
-        is_in_use = is_in_use || settings->panels[PANEL_SETTINGS].is_kept_on_screen;
     }
-    return is_in_use;
 }
 
 // Log panel filters. UI thread only, kept for the session.
@@ -4064,7 +4036,7 @@ static void log_panel_draw_line(const LogEntry* entry)
     igPopStyleColor(1);
 }
 
-bool settings_draw_log_panel(Settings* settings, bool controls_are_shown)
+void settings_draw_log_panel(Settings* settings, bool controls_are_shown)
 {
     const float scale = ui_scale();
     const float margin = OVERLAY_EDGE_MARGIN * scale;
@@ -4140,7 +4112,7 @@ bool settings_draw_log_panel(Settings* settings, bool controls_are_shown)
         }
         igEndChild();
     }
-    return panel_end(settings, PANEL_LOG);
+    panel_end(settings, PANEL_LOG);
 }
 
 // Notes panel (issue #115)
@@ -4539,7 +4511,7 @@ static void notes_panel_draw_page(Notes* notes)
     igPopID();
 }
 
-bool settings_draw_notes_panel(Settings* settings, Notes* notes, bool controls_are_shown)
+void settings_draw_notes_panel(Settings* settings, Notes* notes, bool controls_are_shown)
 {
     const float scale = ui_scale();
     const ImGuiViewport* viewport = igGetMainViewport();
@@ -4608,7 +4580,35 @@ bool settings_draw_notes_panel(Settings* settings, Notes* notes, bool controls_a
             notes->message[0] = '\0';
         }
     }
-    return panel_end(settings, PANEL_NOTES);
+    panel_end(settings, PANEL_NOTES);
+}
+
+bool settings_is_ui_busy(const Settings* settings)
+{
+    return settings->eyedropper_active || igIsAnyItemActive() || igIsPopupOpen_Str(NULL, ImGuiPopupFlags_AnyPopup);
+}
+
+bool settings_end_windows(const Settings* settings)
+{
+    if (igIsKeyPressed_Bool(ImGuiKey_Escape, false) && !window_order.is_escape_taken && window_order.closable_is_open != NULL)
+    {
+        *window_order.closable_is_open = false;
+    }
+    // Recorded for the next draw, because by then ImGui has already used the key to close a list or end the typing.
+    const bool is_busy = settings_is_ui_busy(settings);
+    window_order.is_escape_taken = is_busy;
+    window_order.front_id = window_order.top_id;
+    window_order.top_id = 0;
+    window_order.top_index = -1;
+    window_order.closable_is_open = NULL;
+    window_order.closable_index = -1;
+    for (int panel_index = 0; panel_index < PANEL_COUNT; ++panel_index)
+    {
+        panel_sessions[panel_index].was_open = settings_is_panel_open(settings, (PanelId)panel_index);
+    }
+    update_popup_was_open = settings->update_popup_visible;
+    licenses_were_open = licenses_are_visible;
+    return is_busy || igIsWindowHovered(ImGuiHoveredFlags_AnyWindow);
 }
 
 void settings_draw_range_hint(void)

@@ -1108,9 +1108,10 @@ static void test_settings_round_trip(void)
     EXPECT_TRUE(!loaded.notes_panel_visible && marks->pin_count == 2 && marks->recent_count == 1);
     EXPECT_TRUE(SDL_strcmp(marks->pins[0].section, "Zelda") == 0 && marks->pins[0].page[0] == '\0');
     EXPECT_TRUE(SDL_strcmp(marks->pins[1].page, "Shrines") == 0 && SDL_strcmp(marks->recents[0].page, "Shrines") == 0);
-    EXPECT_TRUE(!settings_has_unkept_panel_open(&loaded)); // The log is kept and the settings window is closed.
+    // The log is kept, the settings window is closed. An unkept panel shows only with the hover controls.
+    EXPECT_TRUE(settings_is_panel_shown(&loaded, PANEL_LOG, false) && !settings_is_panel_shown(&loaded, PANEL_SETTINGS, true));
     loaded.panels[PANEL_LOG].is_kept_on_screen = false;
-    EXPECT_TRUE(settings_has_unkept_panel_open(&loaded));
+    EXPECT_TRUE(!settings_is_panel_shown(&loaded, PANEL_LOG, false) && settings_is_panel_shown(&loaded, PANEL_LOG, true));
     EXPECT_TRUE(update_compare_versions(&loaded_store.newest_release, &(ReleaseVersion){1, 20, 3}) == 0);
     EXPECT_TRUE(SDL_strcmp(loaded.screenshot_folder, "D:/Shots") == 0);
     EXPECT_TRUE(loaded.scaling.filter == RENDER_FILTER_FSR1 && loaded.scaling.fit_mode == RENDER_FIT_MODE_INTEGER);
