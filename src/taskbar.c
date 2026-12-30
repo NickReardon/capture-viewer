@@ -102,6 +102,13 @@ bool taskbar_set_mode(SDL_Window* window, TaskbarMode mode)
     return true;
 }
 
+// Whether a point is on the part of its monitor that the taskbar takes.
+static bool taskbar_is_in_strip(POINT point)
+{
+    MONITORINFO monitor = {.cbSize = sizeof(monitor)};
+    return GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST), &monitor) && !PtInRect(&monitor.rcWork, point);
+}
+
 bool taskbar_is_mouse_over(SDL_Window* window)
 {
     const HWND handle = taskbar_window_handle(window);
@@ -116,6 +123,12 @@ bool taskbar_is_mouse_over(SDL_Window* window)
     {
         return false;
     }
+    // Another app's overlay can lie over the taskbar and be the window at the mouse. Where the viewer's own window is
+    // there, no taskbar shows.
+    if (target != handle && taskbar_is_in_strip(mouse))
+    {
+        return true;
+    }
     wchar_t class_name[64] = L"";
     GetClassNameW(target, class_name, (int)SDL_arraysize(class_name));
     if (wcscmp(class_name, L"Shell_TrayWnd") == 0 || wcscmp(class_name, L"Shell_SecondaryTrayWnd") == 0)
@@ -129,6 +142,27 @@ bool taskbar_is_mouse_over(SDL_Window* window)
     GetWindowThreadProcessId(target, &target_process);
     GetWindowThreadProcessId(FindWindowW(L"Shell_TrayWnd", NULL), &taskbar_process);
     return GetForegroundWindow() == handle && taskbar_process != 0 && target_process == taskbar_process;
+}
+
+void taskbar_log_mouse(SDL_Window* window, TaskbarMode mode)
+{
+    POINT mouse;
+    if (!GetCursorPos(&mouse) || !taskbar_is_in_strip(mouse))
+    {
+        return;
+    }
+    const HWND handle = taskbar_window_handle(window);
+    const HWND target = GetAncestor(WindowFromPoint(mouse), GA_ROOT);
+    const HWND foreground = GetForegroundWindow();
+    wchar_t target_class[64] = L"none";
+    wchar_t foreground_class[64] = L"none";
+    GetClassNameW(target, target_class, (int)SDL_arraysize(target_class));
+    GetClassNameW(foreground, foreground_class, (int)SDL_arraysize(foreground_class));
+    LOG_INFO(LOG_CHANNEL_RENDER,
+             "Controls hidden with the mouse on the taskbar's place: at the mouse '%ls'%s, in front '%ls'%s, same display %d, "
+             "taskbar mode %d",
+             target_class, target == handle ? " (viewer)" : "", foreground_class, foreground == handle ? " (viewer)" : "",
+             MonitorFromPoint(mouse, MONITOR_DEFAULTTONEAREST) == MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST), (int)mode);
 }
 
 void taskbar_shutdown(void)

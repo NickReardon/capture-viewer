@@ -420,6 +420,7 @@ typedef struct OverlayStatus
     bool range_switched_by_detection; // Range detection set Range to Full (ADR 0008). Offers Undo.
     const char* eyedropper_message;   // Result of the last eyedropper click. Empty = none.
     const char* app_version;
+    const char* app_commit; // Short hash, with a + for a build with uncommitted changes.
     const char* available_version;    // A newer release than this build. Empty = none known.
     UpdateState update_state;
     const char* update_error;         // Why the last install failed. Empty = it did not.

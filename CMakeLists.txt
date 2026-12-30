@@ -276,6 +276,14 @@ add_executable(capture_viewer
 target_link_libraries(capture_viewer PRIVATE capture_viewer_core cimgui cjson capture_viewer_options)
 target_compile_definitions(capture_viewer PRIVATE CAPTURE_VIEWER_VERSION="${PROJECT_VERSION}"
     CAPTURE_VIEWER_VERSION_NUMBERS=${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},0)
+set(build_commit_header ${CMAKE_CURRENT_BINARY_DIR}/generated/build_commit.h)
+add_custom_target(capture_viewer_build_commit
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR} -DHEADER=${build_commit_header}
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/write_build_commit.cmake
+    BYPRODUCTS ${build_commit_header}
+    VERBATIM)
+add_dependencies(capture_viewer capture_viewer_build_commit)
+target_include_directories(capture_viewer PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 if(WIN32)
     # MiniDumpWriteDump for the crash dump in diagnostics.c, and hashes and signatures in install.c. Part of Windows,
     # not third-party dependencies.
