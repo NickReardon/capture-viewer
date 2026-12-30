@@ -73,6 +73,7 @@ jobs:
           if ($release -and -not $release.isDraft -and $release.isPrerelease -and
               $release.assets.name -ccontains "$tag-source.zip") {
             "Found $tag with $tag-source.zip"
+            "FFMPEG_SOURCE_PUBLISHED=true" >> $env:GITHUB_ENV
           }
           else {
             $message = "The prerelease $tag with $tag-source.zip is not published"
@@ -139,12 +140,14 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ github.event_name == 'pull_request' && 3 || 7 }}
 
+      # Only needed until its release is published, so other runs do not store another copy.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.FFMPEG_SOURCE_PUBLISHED != 'true'
         with:
           name: ffmpeg-source
           path: ffmpeg-source
           if-no-files-found: error
-          retention-days: ${{ github.event_name == 'pull_request' && 3 || 7 }}
+          retention-days: 7
 
   # The only job with write access. It runs no code from the build.
   draft-release:
