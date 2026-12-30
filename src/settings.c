@@ -3037,16 +3037,38 @@ static void overlay_draw_adjust_controls(Settings* settings)
     ui_row_slider_float("Gamma", &picture->gamma, PICTURE_GAMMA_MIN, PICTURE_GAMMA_MAX, "%.3f", &neutral);
 }
 
+// What "Reset picture and white balance" replaced, and on which camera. 0 = nothing to undo. UI thread only.
+static PictureAdjustments overlay_reset_picture;
+static SDL_CameraID overlay_reset_camera_id;
+
 // Resets the Color section's white balance too, like picture_adjustments_set_defaults.
 static void overlay_draw_picture_reset(Settings* settings)
 {
     ui_space(2.0f);
+    // Gone after another device or change. Undo would then overwrite more than the reset.
+    const bool can_undo = overlay_reset_camera_id != 0 && overlay_reset_camera_id == settings->camera_id &&
+                          picture_adjustments_are_default(&settings->picture);
+    if (!can_undo)
+    {
+        overlay_reset_camera_id = 0;
+    }
     igBeginDisabled(picture_adjustments_are_default(&settings->picture));
     if (igButton("Reset picture and white balance", overlay_zero_size))
     {
+        overlay_reset_picture = settings->picture;
+        overlay_reset_camera_id = settings->camera_id;
         picture_adjustments_set_defaults(&settings->picture);
     }
     igEndDisabled();
+    if (can_undo)
+    {
+        igSameLine(0.0f, -1.0f);
+        if (igButton("Undo", overlay_zero_size))
+        {
+            settings->picture = overlay_reset_picture;
+            overlay_reset_camera_id = 0;
+        }
+    }
     ui_hint("Saved per device. Ctrl+click a slider to type a value.");
 }
 
@@ -3117,9 +3139,56 @@ static void overlay_draw_update_controls(Settings* settings, const OverlayStatus
 
 #define WINDOW_HEADER_HEIGHT 44.0f
 
+// The windows with a header, from back to front. UI thread only.
+typedef struct WindowOrder
+{
+    ImGuiID front_id;      // The front one in the last draw. 0 = none.
+    ImGuiID top_id;        // The front one so far in this draw, and its place in ImGui's order.
+    int top_index;
+    bool* closable_is_open; // The same without the ones kept on screen, for Escape. NULL = none.
+    int closable_index;
+    bool is_escape_taken; // Something else had a use for Escape in the last draw.
+} WindowOrder;
+
+static WindowOrder window_order = {0, 0, -1, NULL, -1, false};
+
+// Records the current window for settings_end_windows. Returns whether another one is in front of it.
+static bool window_note_order(bool* is_open, bool is_kept_on_screen)
+{
+    ImGuiWindow* window = igGetCurrentWindow();
+    const int index = igFindWindowDisplayIndex(window);
+    if (index > window_order.top_index)
+    {
+        window_order.top_index = index;
+        window_order.top_id = window->ID;
+    }
+    if (!is_kept_on_screen && index > window_order.closable_index)
+    {
+        window_order.closable_index = index;
+        window_order.closable_is_open = is_open;
+    }
+    return window_order.front_id != 0 && window_order.front_id != window->ID;
+}
+
+void settings_end_windows(const Settings* settings)
+{
+    if (igIsKeyPressed_Bool(ImGuiKey_Escape, false) && !window_order.is_escape_taken && window_order.closable_is_open != NULL)
+    {
+        *window_order.closable_is_open = false;
+    }
+    // Recorded for the next draw, because by then ImGui has already used the key to close a list or end the typing.
+    window_order.is_escape_taken =
+        settings->eyedropper_active || igIsAnyItemActive() || igIsPopupOpen_Str(NULL, ImGuiPopupFlags_AnyPopup);
+    window_order.front_id = window_order.top_id;
+    window_order.top_id = 0;
+    window_order.top_index = -1;
+    window_order.closable_is_open = NULL;
+    window_order.closable_index = -1;
+}
+
 // The top of every window: pin, title, opacity while pinned, close button, and a line below. The window has no title bar
 // of ImGui's own, and does not scroll itself. layout is NULL for a window that cannot be kept on screen, which has no pin.
-static void window_draw_header(const char* title, bool* is_open, PanelLayout* layout, bool* is_opacity_previewed)
+static void window_draw_header(const char* title, bool* is_open, PanelLayout* layout)
 {
     const float scale = ui_scale();
     const float margin = 10.0f * scale;
@@ -3131,6 +3200,10 @@ static void window_draw_header(const char* title, bool* is_open, PanelLayout* la
     const float text_y = (height - igGetTextLineHeight()) * 0.5f;
     const ImVec2_c padding = igGetStyle()->WindowPadding;
 
+    const bool is_kept_on_screen = layout != NULL && layout->is_kept_on_screen;
+    const bool is_behind = window_note_order(is_open, is_kept_on_screen);
+    // Not on a see-through panel, where it would be hard to read.
+    igPushStyleVar_Float(ImGuiStyleVar_Alpha, igGetStyle()->Alpha * (is_behind && !is_kept_on_screen ? 0.5f : 1.0f));
     igPushID_Str("Header");
     float title_x = padding.x;
     if (layout != NULL)
@@ -3158,7 +3231,6 @@ static void window_draw_header(const char* title, bool* is_open, PanelLayout* la
     const float close_x = width - margin - button_size;
     if (layout != NULL)
     {
-        *is_opacity_previewed = false;
         if (layout->is_kept_on_screen)
         {
             char opacity_text[8];
@@ -3170,10 +3242,9 @@ static void window_draw_header(const char* title, bool* is_open, PanelLayout* la
             igSetCursorPosX(slider_end - slider_width);
             igSetCursorPosY(button_y);
             ui_slider_int("##Opacity", &layout->opacity_percent, PANEL_OPACITY_MIN_PERCENT, 100, "%d%%", slider_width);
-            *is_opacity_previewed = igIsItemActive();
             if (igIsItemHovered(0))
             {
-                igSetTooltip("Opacity while you play");
+                igSetTooltip("Opacity");
             }
             igSetCursorPosX(text_end - text_width);
             igSetCursorPosY(text_y);
@@ -3190,6 +3261,7 @@ static void window_draw_header(const char* title, bool* is_open, PanelLayout* la
     }
     igGetCurrentWindow()->DC.CursorMaxPos.x = content_end;
     igPopID();
+    igPopStyleVar(1);
 
     const ImVec2_c corner = igGetWindowPos();
     const ImVec2_c line_start = {corner.x, corner.y + height - 1.0f};
@@ -3217,7 +3289,7 @@ void settings_draw_update_popup(Settings* settings, const OverlayStatus* status)
                                    ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings;
     if (igBegin("Update", NULL, flags))
     {
-        window_draw_header("Update", &settings->update_popup_visible, NULL, NULL);
+        window_draw_header("Update", &settings->update_popup_visible, NULL);
         overlay_draw_update_notice(settings, status);
         ui_checkbox("Check for updates on launch", &settings->check_for_updates);
         if (igButton(status->update_state == UPDATE_STATE_INSTALLING || status->update_state == UPDATE_STATE_INSTALLED ? "Close" : "Not now",
@@ -3581,7 +3653,7 @@ static void overlay_draw_licenses(void)
     igSetNextWindowSize(size, ImGuiCond_FirstUseEver);
     if (igBegin("Licenses", NULL, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse))
     {
-        window_draw_header("Licenses", &licenses_are_visible, NULL, NULL);
+        window_draw_header("Licenses", &licenses_are_visible, NULL);
         igBeginChild_Str("Texts", overlay_zero_size, ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
         for (int index = 0; index < embedded_license_count; ++index)
         {
@@ -3606,7 +3678,7 @@ typedef struct PanelSession
     float scale;
     ImVec2_c position;
     ImVec2_c size;
-    bool is_opacity_previewed; // The slider was held in the last draw.
+    bool is_see_through; // In this draw.
 } PanelSession;
 
 static PanelSession panel_sessions[PANEL_COUNT];
@@ -3627,7 +3699,8 @@ static float panel_free_width(void)
     return igGetIO_Nil()->DisplaySize.x - (PANEL_ICON_SIZE + 2.0f * PANEL_ICON_MARGIN) * ui_scale();
 }
 
-// Begins a panel's window, faded and without input while it is idle. default_position and default_size place it until
+// Begins a panel's window. While it is kept on screen the video shows through it, and it takes no input while idle, that is
+// without the hover controls. default_position and default_size place it until
 // the user does. It has no title bar: panel_draw_header draws one, and any empty space moves it. Call panel_end in any case.
 static bool panel_begin(const Settings* settings, PanelId panel, const char* title, ImVec2_c default_position,
                         ImVec2_c default_size, bool controls_are_shown)
@@ -3659,8 +3732,14 @@ static bool panel_begin(const Settings* settings, PanelId panel, const char* tit
     const ImVec2_c minimum_size = {panel_minimum_width(), panel_minimum_height()};
     igSetNextWindowSizeConstraints(minimum_size, display_size, NULL, NULL);
     const bool is_idle = layout->is_kept_on_screen && !controls_are_shown;
-    const float opacity = is_idle || session->is_opacity_previewed ? (float)layout->opacity_percent / 100.0f : 1.0f;
-    igPushStyleVar_Float(ImGuiStyleVar_Alpha, opacity);
+    // Kept, because the pin and the slider in the header change the layout during the draw.
+    session->is_see_through = layout->is_kept_on_screen;
+    const float opacity = (float)layout->opacity_percent / 100.0f;
+    if (session->is_see_through)
+    {
+        igSetNextWindowBgAlpha(opacity);
+        ui_begin_see_through(opacity);
+    }
     // A panel that comes back at launch must not take the focus either.
     return igBegin(title, NULL, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse |
                                     (is_idle ? ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing : 0));
@@ -3668,7 +3747,7 @@ static bool panel_begin(const Settings* settings, PanelId panel, const char* tit
 
 static void panel_draw_header(Settings* settings, PanelId panel, const char* title, bool* is_open)
 {
-    window_draw_header(title, is_open, &settings->panels[panel], &panel_sessions[panel].is_opacity_previewed);
+    window_draw_header(title, is_open, &settings->panels[panel]);
 }
 
 // Ends the panel's window and records where the user dragged it. Returns whether it is kept and in use.
@@ -3698,7 +3777,10 @@ static bool panel_end(Settings* settings, PanelId panel)
         (igIsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) ||
          (is_focused && igIsAnyItemActive()) || igIsPopupOpen_Str(NULL, ImGuiPopupFlags_AnyPopup));
     igEnd();
-    igPopStyleVar(1);
+    if (session->is_see_through)
+    {
+        ui_end_see_through();
+    }
     return is_in_use;
 }
 
@@ -3725,6 +3807,7 @@ static const UiGlyph overlay_section_glyphs[OVERLAY_SECTION_COUNT] = {UI_GLYPH_V
 // UI thread only, kept for the session.
 static OverlaySection overlay_section = OVERLAY_SECTION_VIDEO; // The one at the top of the page. The sidebar marks it.
 static int overlay_section_to_show = -1;                       // Clicked in the sidebar. -1 = none.
+static bool overlay_is_picture_dragged; // A slider that changes the picture was held in the last draw.
 
 static void overlay_draw_sidebar(const OverlayStatus* status)
 {
@@ -3781,6 +3864,7 @@ static void overlay_draw_section(Settings* settings, const DeviceCatalog* catalo
         ui_row_text("Log", "The key left of 1");
         ui_row_text("Fullscreen", "F11 or Alt+Enter");
         ui_row_text("Screenshot", "F12");
+        ui_row_text("Close the front window", "Esc");
         ui_hint("Move the mouse over the video for the buttons and icons.");
         break;
     case OVERLAY_SECTION_SCREENSHOTS:
@@ -3834,6 +3918,11 @@ static void overlay_draw_page(Settings* settings, const DeviceCatalog* catalog, 
         ui_page_title(overlay_section_names[section_index]);
         overlay_draw_section(settings, catalog, store, status, (OverlaySection)section_index);
         igPopID();
+        const bool is_slider_dragged = ui_take_slider_drag();
+        if (section_index == OVERLAY_SECTION_COLOR || section_index == OVERLAY_SECTION_PICTURE)
+        {
+            overlay_is_picture_dragged = is_slider_dragged || overlay_is_picture_dragged;
+        }
     }
     overlay_section_to_show = -1;
     // Space below, so that the last section reaches the top as well.
@@ -3858,6 +3947,9 @@ bool settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
     const ImVec2_c position = {SDL_max((free_width - size.x) * 0.5f, margin), SDL_max((display_size.y - size.y) * 0.5f, SDL_min(top, display_size.y - size.y))};
     const ImVec2_c page_padding = {28.0f * scale, 22.0f * scale};
     const ImVec2_c popup_padding = igGetStyle()->WindowPadding;
+    // Out of the way of the picture while a slider changes it. The slider's own row stays.
+    igPushStyleVar_Float(ImGuiStyleVar_Alpha, overlay_is_picture_dragged ? 0.12f : 1.0f);
+    overlay_is_picture_dragged = false;
     igPushStyleVar_Vec2(ImGuiStyleVar_WindowPadding, overlay_zero_size);
     const bool is_shown = panel_begin(settings, PANEL_SETTINGS, "Capture Viewer", position, size, controls_are_shown);
     if (is_shown)
@@ -3916,7 +4008,7 @@ bool settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
         igEndGroup();
     }
     bool is_in_use = panel_end(settings, PANEL_SETTINGS);
-    igPopStyleVar(1);
+    igPopStyleVar(2);
     if (licenses_are_visible)
     {
         overlay_draw_licenses();
@@ -3947,9 +4039,11 @@ static bool log_panel_shows(const LogEntry* entry)
 
 static void log_panel_draw_line(const LogEntry* entry)
 {
-    char line[LOG_ENTRY_TEXT_CAPACITY + 32];
-    SDL_snprintf(line, sizeof(line), "%9.3f  %-11s %s", (double)entry->time_ns / (double)SDL_NS_PER_SECOND,
-                 log_channel_name(entry->category), entry->text);
+    char line[LOG_ENTRY_TEXT_CAPACITY + 48];
+    // In words too, because not everyone can tell the colors apart.
+    const char* level = entry->priority >= SDL_LOG_PRIORITY_ERROR ? "Error: " : entry->priority == SDL_LOG_PRIORITY_WARN ? "Warning: " : "";
+    SDL_snprintf(line, sizeof(line), "%9.3f  %-11s %s%s", (double)entry->time_ns / (double)SDL_NS_PER_SECOND,
+                 log_channel_name(entry->category), level, entry->text);
     if (entry->priority >= SDL_LOG_PRIORITY_ERROR)
     {
         igPushStyleColor_Vec4(ImGuiCol_Text, ui_color(UI_COLOR_ERROR));
@@ -3983,7 +4077,7 @@ bool settings_draw_log_panel(Settings* settings, bool controls_are_shown)
     {
         panel_draw_header(settings, PANEL_LOG, "Log", &settings->log_panel_visible);
         const ImGuiStyle* style = igGetStyle();
-        const float checkbox_size = igGetFontSize() + 6.0f * scale;
+        const float checkbox_size = ui_checkbox_size();
         const float buttons_width = checkbox_size + style->ItemInnerSpacing.x + igCalcTextSize("Auto-scroll", NULL, false, -1.0f).x +
                                     igCalcTextSize("Clear", NULL, false, -1.0f).x + 2.0f * style->FramePadding.x +
                                     2.0f * style->ItemSpacing.x;
@@ -4482,7 +4576,7 @@ bool settings_draw_notes_panel(Settings* settings, Notes* notes, bool controls_a
         if (notes->text != NULL)
         {
             igSameLine(0.0f, -1.0f);
-            const float checkbox_size = igGetFontSize() + 6.0f * scale;
+            const float checkbox_size = ui_checkbox_size();
             igSetCursorPosY(igGetCursorPosY() + (igGetFrameHeight() - checkbox_size) * 0.5f);
             ui_checkbox("Checklist", &notes->is_checklist);
             if (igIsItemHovered(0))

@@ -50,9 +50,14 @@ void ui_load_fonts(void);
 
 // The UI scale main.c applied, for sizes the style does not cover.
 float ui_scale(void);
-ImVec4_c ui_color(UiColor color);
+ImVec4_c ui_color(UiColor color); // For text. Lighter in a see-through panel.
 
-// Fonts. Sizes are unscaled. End each with igPopFont.
+// Around the contents of a panel that shows the video behind it. Fades the background of controls and lightens the text.
+// The caller fades the window's own background.
+void ui_begin_see_through(float opacity);
+void ui_end_see_through(void);
+
+// Fonts. Sizes are unscaled, in the pixels of an em square as in CSS. End each with igPopFont.
 void ui_push_title_font(float size);
 void ui_push_monospace_font(void);
 
@@ -73,6 +78,9 @@ bool ui_row_slider_int(const char* label, int* value, int minimum, int maximum, 
 // default_value adds a Reset button while the value differs from it. NULL leaves it out.
 bool ui_row_slider_float(const char* label, float* value, float minimum, float maximum, const char* format,
                          const float* default_value);
+// Whether the slider of a row was held since the last call. While it is, its row stays solid in a window faded with
+// ImGuiStyleVar_Alpha.
+bool ui_take_slider_drag(void);
 bool ui_row_input_text(const char* label, const char* hint, char* text, size_t text_size);
 void ui_row_text(const char* label, const char* text); // Text that does not fit goes below its row.
 // Like igBeginCombo: fill the list and call igEndCombo only when it returns true. Always call ui_row_end after it.
@@ -81,6 +89,7 @@ bool ui_row_combo_begin(const char* label, const char* preview);
 // Controls without a row. Widths are scaled.
 bool ui_slider_int(const char* id, int* value, int minimum, int maximum, const char* format, float width);
 bool ui_checkbox(const char* label, bool* value);
+float ui_checkbox_size(void); // Scaled.
 bool ui_glyph_button(const char* id, UiGlyph glyph, bool is_on); // Accent color while it is on.
 bool ui_navigation_item(const char* label, UiGlyph glyph, bool is_selected, bool has_mark);
 // A clickable app icon with a dot beside it while is_open. size is scaled.

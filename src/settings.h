@@ -46,7 +46,7 @@ typedef enum PanelId
 typedef struct PanelLayout
 {
     bool is_kept_on_screen;
-    int opacity_percent; // While kept and idle. PANEL_OPACITY_MIN_PERCENT to 100.
+    int opacity_percent; // Of the background while kept. PANEL_OPACITY_MIN_PERCENT to 100.
     // Where the user put it. False = the panel's default place.
     bool has_place;
     // Share of the free space left of and above the panel, 0 to 1, so it stays in view and in its corner when
@@ -439,6 +439,9 @@ bool settings_draw_log_panel(Settings* settings, bool controls_are_shown);
 bool settings_draw_notes_panel(Settings* settings, Notes* notes, bool controls_are_shown);
 // Offers the newer version, with the overlay hidden too. Closing it clears settings->update_popup_visible.
 void settings_draw_update_popup(Settings* settings, const OverlayStatus* status);
+// Call after drawing all windows, before igRender. Escape closes the front one that is not kept on screen, unless a list,
+// a text field or the eyedropper had a use for it.
+void settings_end_windows(const Settings* settings);
 // Shown for a few seconds after range detection switches to full range while the overlay is hidden.
 // Takes no input.
 void settings_draw_range_hint(void);

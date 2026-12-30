@@ -1962,6 +1962,7 @@ static bool app_draw(App* app)
     }
     if (draw_overlay)
     {
+        settings_end_windows(&app->settings);
         igRender();
     }
     PROFILE_ZONE_END(overlay_zone);

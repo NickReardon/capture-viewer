@@ -7,8 +7,14 @@
 
 static const ImVec2_c ui_zero_size = {0.0f, 0.0f};
 
-#define UI_FONT_SIZE 14.0f
+// ImGui sizes a font by the height from its ascender to its descender. Everything else, CSS and Windows included, sizes it
+// by its em square, and so do we. These turn one into the other, from the fonts' own metrics.
+#define UI_TEXT_FONT_SIZE(size) ((size) * 2478.0f / 2048.0f)      // Inter
+#define UI_MONOSPACE_FONT_SIZE(size) ((size) * 1320.0f / 1000.0f) // JetBrains Mono
+
+#define UI_FONT_SIZE UI_TEXT_FONT_SIZE(14.0f)
 #define UI_SMALL_FONT_SIZE 13.0f
+#define UI_LOG_FONT_SIZE 12.5f
 #define UI_ROW_HEIGHT 44.0f
 #define UI_SLIDER_WIDTH 220.0f
 #define UI_SLIDER_VALUE_WIDTH 62.0f
@@ -47,9 +53,39 @@ static ImU32 ui_pack(ImVec4_c color)
     return igGetColorU32_Vec4(color);
 }
 
+// Set between ui_begin_see_through and ui_end_see_through. UI thread only.
+static bool ui_is_see_through;
+
+// Text colors, lighter where the video shows through the panel. The hue still tells them apart.
+static ImVec4_c ui_text_shade(ImVec4_c color)
+{
+    if (ui_is_see_through)
+    {
+        const float share = 0.6f;
+        color.x += (1.0f - color.x) * share;
+        color.y += (1.0f - color.y) * share;
+        color.z += (1.0f - color.z) * share;
+    }
+    return color;
+}
+
 ImVec4_c ui_color(UiColor color)
 {
-    return ui_colors[color];
+    return ui_text_shade(ui_colors[color]);
+}
+
+void ui_begin_see_through(float opacity)
+{
+    ui_is_see_through = opacity < 1.0f;
+    igPushStyleColor_Vec4(ImGuiCol_FrameBg, ui_with_alpha(ui_field, opacity));
+    igPushStyleColor_Vec4(ImGuiCol_Button, ui_with_alpha(ui_field, opacity));
+    igPushStyleColor_Vec4(ImGuiCol_TextDisabled, ui_text_shade(ui_text_dim));
+}
+
+void ui_end_see_through(void)
+{
+    igPopStyleColor(3);
+    ui_is_see_through = false;
 }
 
 float ui_scale(void)
@@ -64,7 +100,7 @@ void ui_apply_theme(ImGuiStyle* style)
     style->WindowPadding.x = 16.0f;
     style->WindowPadding.y = 14.0f;
     style->FramePadding.x = 10.0f;
-    style->FramePadding.y = 6.0f;
+    style->FramePadding.y = 5.0f;
     style->ItemSpacing.x = 10.0f;
     style->ItemSpacing.y = 8.0f;
     style->WindowRounding = 3.0f;
@@ -158,12 +194,12 @@ void ui_load_fonts(void)
 
 void ui_push_title_font(float size)
 {
-    igPushFont(ui_title_font, size);
+    igPushFont(ui_title_font, UI_TEXT_FONT_SIZE(size));
 }
 
 void ui_push_monospace_font(void)
 {
-    igPushFont(ui_monospace_font, UI_SMALL_FONT_SIZE);
+    igPushFont(ui_monospace_font, UI_MONOSPACE_FONT_SIZE(UI_LOG_FONT_SIZE));
 }
 
 // Text
@@ -179,7 +215,7 @@ void ui_section_title(const char* text)
 {
     ui_space(6.0f);
     ui_push_title_font(UI_SMALL_FONT_SIZE);
-    igPushStyleColor_Vec4(ImGuiCol_Text, ui_colors[UI_COLOR_ACCENT]);
+    igPushStyleColor_Vec4(ImGuiCol_Text, ui_color(UI_COLOR_ACCENT));
     igTextUnformatted(text, NULL);
     igPopStyleColor(1);
     igPopFont();
@@ -188,8 +224,8 @@ void ui_section_title(const char* text)
 void ui_hint(const char* text)
 {
     igSetCursorPosY(igGetCursorPosY() + 3.0f * ui_scale()); // Off the line of a row above.
-    igPushFont(NULL, UI_SMALL_FONT_SIZE);
-    igPushStyleColor_Vec4(ImGuiCol_Text, ui_text_dim);
+    igPushFont(NULL, UI_TEXT_FONT_SIZE(UI_SMALL_FONT_SIZE));
+    igPushStyleColor_Vec4(ImGuiCol_Text, ui_text_shade(ui_text_dim));
     igPushTextWrapPos(0.0f);
     igTextUnformatted(text, NULL);
     igPopTextWrapPos();
@@ -393,7 +429,12 @@ bool ui_slider_int(const char* id, int* value, int minimum, int maximum, const c
 
 static float ui_checkbox_padding(void)
 {
-    return 3.0f * ui_scale();
+    return 2.0f * ui_scale();
+}
+
+float ui_checkbox_size(void)
+{
+    return igGetFontSize() + 2.0f * ui_checkbox_padding();
 }
 
 // Smaller than the other controls, and with an outline while it is off.
@@ -403,7 +444,7 @@ bool ui_checkbox(const char* label, bool* value)
     const bool was_set = *value;
     igPushStyleVar_Vec2(ImGuiStyleVar_FramePadding, padding);
     igPushStyleVar_Float(ImGuiStyleVar_FrameBorderSize, was_set ? 0.0f : SDL_max(1.0f, ui_scale()));
-    igPushStyleColor_Vec4(ImGuiCol_Border, ui_with_alpha(ui_text_dim, 0.75f));
+    igPushStyleColor_Vec4(ImGuiCol_Border, ui_with_alpha(ui_text_shade(ui_text_dim), 0.75f));
     igPushStyleColor_Vec4(ImGuiCol_FrameBg, ui_clear);
     // ImGui drops the selected color under the mouse.
     igPushStyleColor_Vec4(ImGuiCol_FrameBgHovered, was_set ? ui_colors[UI_COLOR_ACCENT] : ui_field_hovered);
@@ -424,7 +465,7 @@ bool ui_glyph_button(const char* id, UiGlyph glyph, bool is_on)
     const ImVec2_c corner = igGetItemRectMin();
     const float glyph_size = 18.0f * ui_scale();
     const ImVec2_c origin = {corner.x + (size - glyph_size) * 0.5f, corner.y + (size - glyph_size) * 0.5f};
-    ui_draw_glyph(igGetWindowDrawList(), glyph, origin, glyph_size, ui_pack(is_on ? ui_colors[UI_COLOR_NOTICE] : ui_text_dim));
+    ui_draw_glyph(igGetWindowDrawList(), glyph, origin, glyph_size, ui_pack(is_on ? ui_color(UI_COLOR_NOTICE) : ui_text_shade(ui_text_dim)));
     return is_clicked;
 }
 
@@ -444,7 +485,7 @@ bool ui_navigation_item(const char* label, UiGlyph glyph, bool is_selected, bool
 
     ImDrawList* draw_list = igGetWindowDrawList();
     const ImU32 accent = ui_pack(ui_colors[UI_COLOR_ACCENT]);
-    const ImU32 text_color = ui_pack(is_selected ? ui_white : ui_text_dim);
+    const ImU32 text_color = ui_pack(is_selected ? ui_white : ui_text_shade(ui_text_dim));
     if (is_selected)
     {
         const ImVec2_c bar_start = {corner.x, corner.y + 8.0f * scale};
@@ -471,9 +512,29 @@ typedef struct UiRow
     ImVec2_c start;
     float width;
     float label_width;
+    bool is_dragged; // Its slider was held in the last draw.
 } UiRow;
 
 static UiRow ui_row;
+static ImGuiID ui_dragged_row;       // The row whose slider is held. 0 = none.
+static bool ui_has_dragged_slider; // Since the last ui_take_slider_drag.
+
+bool ui_take_slider_drag(void)
+{
+    const bool has_dragged_slider = ui_has_dragged_slider;
+    ui_has_dragged_slider = false;
+    return has_dragged_slider;
+}
+
+// For the slider just drawn. Typing a value into it does not count.
+static void ui_row_note_drag(void)
+{
+    if (igIsItemActive() && !igTempInputIsActive(igGetItemID()))
+    {
+        ui_dragged_row = igGetID_Str("Row");
+        ui_has_dragged_slider = true;
+    }
+}
 
 void ui_row_begin(const char* label)
 {
@@ -481,6 +542,20 @@ void ui_row_begin(const char* label)
     ui_row.start = igGetCursorScreenPos();
     ui_row.width = igGetContentRegionAvail().x;
     ui_row.label_width = igCalcTextSize(label, NULL, false, -1.0f).x;
+    ui_row.is_dragged = ui_dragged_row == igGetID_Str("Row");
+    if (ui_row.is_dragged)
+    {
+        ui_dragged_row = 0;
+        const bool is_window_faded = igGetStyle()->Alpha < 1.0f;
+        igPushStyleVar_Float(ImGuiStyleVar_Alpha, 1.0f); // This row stays, on a background of its own.
+        if (is_window_faded)
+        {
+            const float margin = 12.0f * ui_scale();
+            const ImVec2_c corner = {ui_row.start.x - margin, ui_row.start.y};
+            const ImVec2_c end = {ui_row.start.x + ui_row.width + margin, ui_row.start.y + UI_ROW_HEIGHT * ui_scale()};
+            ImDrawList_AddRectFilled(igGetWindowDrawList(), corner, end, ui_pack(ui_background), igGetStyle()->FrameRounding, 0);
+        }
+    }
     const ImVec2_c position = {ui_row.start.x, ui_row.start.y + (UI_ROW_HEIGHT * ui_scale() - igGetTextLineHeight()) * 0.5f};
     igSetCursorScreenPos(position);
     igTextUnformatted(label, NULL);
@@ -509,6 +584,10 @@ void ui_row_end(void)
     const ImVec2_c line_start = {ui_row.start.x, ui_row.start.y + height - 1.0f};
     const ImVec2_c line_end = {ui_row.start.x + ui_row.width, ui_row.start.y + height};
     ImDrawList_AddRectFilled(igGetWindowDrawList(), line_start, line_end, igGetColorU32_Col(ImGuiCol_Separator, 1.0f), 0.0f, 0);
+    if (ui_row.is_dragged)
+    {
+        igPopStyleVar(1);
+    }
     igPopID();
 }
 
@@ -521,7 +600,7 @@ bool ui_row_checkbox(const char* label, bool* value)
         *value = !*value;
         has_changed = true;
     }
-    const float size = igGetFontSize() + 2.0f * ui_checkbox_padding();
+    const float size = ui_checkbox_size();
     ui_row_place(size, size);
     has_changed = ui_checkbox("##Value", value) || has_changed;
     ui_row_end();
@@ -547,6 +626,7 @@ bool ui_row_slider_int(const char* label, int* value, int minimum, int maximum, 
     SDL_snprintf(value_text, sizeof(value_text), format, *value);
     const float width = ui_row_slider_place(value_text);
     const bool has_changed = ui_slider_int("##Value", value, minimum, maximum, format, width);
+    ui_row_note_drag();
     ui_row_end();
     return has_changed;
 }
@@ -561,6 +641,7 @@ bool ui_row_slider_float(const char* label, float* value, float minimum, float m
     const float slider_x = igGetCursorScreenPos().x;
     const float fraction = (*value - minimum) / (maximum - minimum);
     bool has_changed = ui_slider("##Value", ImGuiDataType_Float, value, &minimum, &maximum, format, fraction, 0.0f, width);
+    ui_row_note_drag();
     if (default_value != NULL && *value != *default_value)
     {
         const char* reset = "Reset";
@@ -570,7 +651,7 @@ bool ui_row_slider_float(const char* label, float* value, float minimum, float m
         {
             ui_row_place(ui_row.start.x + ui_row.width - right + button_width, igGetFrameHeight());
             igPushStyleColor_Vec4(ImGuiCol_Button, ui_clear);
-            igPushStyleColor_Vec4(ImGuiCol_Text, ui_text_dim);
+            igPushStyleColor_Vec4(ImGuiCol_Text, ui_text_shade(ui_text_dim));
             if (igButton(reset, ui_zero_size))
             {
                 *value = *default_value;
@@ -641,7 +722,7 @@ bool ui_row_combo_begin(const char* label, const char* preview)
     ImDrawList* draw_list = igGetWindowDrawList();
     igSetNextItemWidth(width);
     igPushStyleColor_Vec4(ImGuiCol_FrameBg, ui_clear);
-    igPushStyleColor_Vec4(ImGuiCol_Text, ui_text_dim);
+    igPushStyleColor_Vec4(ImGuiCol_Text, ui_text_shade(ui_text_dim));
     const bool is_open = igBeginCombo("##Value", shown, ImGuiComboFlags_NoArrowButton | ImGuiComboFlags_PopupAlignLeft);
     igPopStyleColor(2);
     const float arrow_x = corner.x + width - padding - 5.0f * scale;
@@ -649,7 +730,7 @@ bool ui_row_combo_begin(const char* label, const char* preview)
     const ImVec2_c arrow[] = {{arrow_x - 5.0f * scale, arrow_y - 5.0f * scale},
                               {arrow_x, arrow_y},
                               {arrow_x + 5.0f * scale, arrow_y - 5.0f * scale}};
-    ImDrawList_AddPolyline(draw_list, arrow, (int)SDL_arraysize(arrow), ui_pack(ui_text_dim), 1.8f * scale, 0);
+    ImDrawList_AddPolyline(draw_list, arrow, (int)SDL_arraysize(arrow), ui_pack(ui_text_shade(ui_text_dim)), 1.8f * scale, 0);
     return is_open;
 }
 
