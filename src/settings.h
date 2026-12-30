@@ -99,8 +99,8 @@ typedef struct Settings
 
 void settings_set_defaults(Settings* settings);
 bool settings_is_panel_open(const Settings* settings, PanelId panel);
-// Whether an open panel takes input by itself. Kept panels do so only while the hover controls show.
-bool settings_has_unkept_panel_open(const Settings* settings);
+// Whether a panel is open and not hidden. Without the hover controls only the ones kept on screen show.
+bool settings_is_panel_shown(const Settings* settings, PanelId panel, bool controls_are_shown);
 
 // Scale for ImGui sizes and fonts, in window coordinates. display_scale and pixel_density are SDL's for
 // the window: on Windows and X11 the density is 1 and the display scale carries the OS setting, on macOS
@@ -426,22 +426,24 @@ typedef struct OverlayStatus
 } OverlayStatus;
 
 // store is NULL when persistence is off for this launch.
-// The panels take controls_are_shown, whether the hover controls show. A kept panel fades and ignores input
-// without them. They return true while a kept panel is in use (pointed at, typed in or with a menu open), so the
-// caller keeps the controls up.
-bool settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
+// The panels take controls_are_shown, whether the hover controls show. A kept panel ignores input without them. Do not call
+// these for the others then: see settings_is_panel_shown.
+void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
                            const OverlayStatus* status, bool controls_are_shown);
 // The log panel (issue #79): the newest lines from every channel, with level and text filters. Its close
 // button clears settings->log_panel_visible.
-bool settings_draw_log_panel(Settings* settings, bool controls_are_shown);
+void settings_draw_log_panel(Settings* settings, bool controls_are_shown);
 // The notes panel (issue #115): recent pages, sections and their pages on the left, the open page's text on the right.
 // Its close button clears settings->notes_panel_visible.
-bool settings_draw_notes_panel(Settings* settings, Notes* notes, bool controls_are_shown);
+void settings_draw_notes_panel(Settings* settings, Notes* notes, bool controls_are_shown);
 // Offers the newer version, with the overlay hidden too. Closing it clears settings->update_popup_visible.
 void settings_draw_update_popup(Settings* settings, const OverlayStatus* status);
 // Call after drawing all windows, before igRender. Escape closes the front one that is not kept on screen, unless a list,
-// a text field or the eyedropper had a use for it.
-void settings_end_windows(const Settings* settings);
+// a text field or the eyedropper had a use for it. Returns whether the UI is in use, also with the mouse resting on it, so
+// the caller keeps the hover controls up.
+bool settings_end_windows(const Settings* settings);
+// Whether something would break off if the windows went away now: typing, dragging, an open list or the eyedropper.
+bool settings_is_ui_busy(const Settings* settings);
 // Shown for a few seconds after range detection switches to full range while the overlay is hidden.
 // Takes no input.
 void settings_draw_range_hint(void);
@@ -470,7 +472,6 @@ typedef enum HoverControlsAction
 typedef struct HoverControlsResult
 {
     HoverControlsAction action;
-    bool is_hovered; // The mouse is over the bar or the icons, so both stay up.
     float height;    // Bar height in ImGui units, for notices below it.
 } HoverControlsResult;
 
