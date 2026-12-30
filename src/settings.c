@@ -3830,6 +3830,15 @@ static void overlay_draw_sidebar(const OverlayStatus* status)
             overlay_section_to_show = section_index;
         }
     }
+    // The build at the bottom, or below the sections when they need the whole height.
+    char build[64];
+    SDL_snprintf(build, sizeof(build), "%s (%s)", status->app_version, status->app_commit);
+    const float bottom_height = 34.0f * ui_scale();
+    ui_space(8.0f);
+    igSetCursorPosX(22.0f * ui_scale()); // In line with the icons.
+    igSetCursorPosY(SDL_max(igGetCursorPosY(), igGetWindowHeight() - bottom_height));
+    ui_hint(build);
+    ui_space(8.0f);
 }
 
 static void overlay_draw_section(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,

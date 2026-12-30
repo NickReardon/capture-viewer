@@ -16,4 +16,6 @@ typedef enum TaskbarMode
 bool taskbar_set_mode(SDL_Window* window, TaskbarMode mode);
 // Whether the mouse is on the taskbar of the window's display, or on a preview the taskbar opened.
 bool taskbar_is_mouse_over(SDL_Window* window);
+// Logs what is at the mouse if that is where the taskbar shows. For the case that the controls hide and the taskbar stays.
+void taskbar_log_mouse(SDL_Window* window, TaskbarMode mode);
 void taskbar_shutdown(void);

@@ -2,6 +2,7 @@
 // The main thread owns events, UI, settings, GPU upload, render and present (ADR 0004).
 
 #include "audio.h"
+#include "build_commit.h"
 #include "capture.h"
 #include "diagnostics.h"
 #include "embedded_files.h"
@@ -1972,6 +1973,7 @@ static bool app_draw(App* app)
         status.range_switched_by_detection = app->range_switched_by_detection;
         status.eyedropper_message = app->eyedropper_message;
         status.app_version = CAPTURE_VIEWER_VERSION;
+        status.app_commit = CAPTURE_VIEWER_COMMIT;
         status.available_version = available_version;
         status.update_state = app->update_state;
         status.update_error = app->update_error;
@@ -2150,8 +2152,8 @@ static void app_shutdown(App* app)
 static bool app_init(App* app)
 {
     SDL_SetAppMetadata("Capture Viewer", CAPTURE_VIEWER_VERSION, "com.capture-viewer.app");
-    LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Capture Viewer %s, settings folder '%s'", CAPTURE_VIEWER_VERSION,
-             CAPTURE_VIEWER_PREFERENCES_FOLDER);
+    LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Capture Viewer %s, settings folder '%s', commit %s", CAPTURE_VIEWER_VERSION,
+             CAPTURE_VIEWER_PREFERENCES_FOLDER, CAPTURE_VIEWER_COMMIT);
     // Ask for 10 ms audio device buffers. SDL treats this as a request, the driver may round it.
     SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "480");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_CAMERA))
@@ -2657,19 +2659,29 @@ static void app_run(App* app)
             app->window_needs_redraw = true;
         }
 
-#if defined(_WIN32)
-        // Not only in TASKBAR_MODE_SHOWN: while another app has focus, Windows shows the taskbar without being asked.
-        if (app->hover_controls_until_ns != 0 && SDL_GetTicksNS() >= app->hover_controls_until_ns &&
-            app_is_borderless_fullscreen(app) && taskbar_is_mouse_over(app->window))
-        {
-            app->hover_controls_until_ns = SDL_GetTicksNS() + HOVER_CONTROLS_NS;
-        }
-#endif
         if (app->hover_controls_until_ns != 0 && SDL_GetTicksNS() >= app->hover_controls_until_ns)
         {
-            // One more draw takes the controls off, even when no frames arrive.
-            app->hover_controls_until_ns = 0;
-            app->window_needs_redraw = true;
+            bool is_mouse_over_taskbar = false;
+#if defined(_WIN32)
+            // Not only in TASKBAR_MODE_SHOWN: while another app has focus, Windows shows the taskbar without being asked.
+            is_mouse_over_taskbar = app_is_borderless_fullscreen(app) && taskbar_is_mouse_over(app->window);
+#endif
+            if (is_mouse_over_taskbar)
+            {
+                app->hover_controls_until_ns = SDL_GetTicksNS() + HOVER_CONTROLS_NS;
+            }
+            else
+            {
+#if defined(_WIN32)
+                if (app_is_borderless_fullscreen(app))
+                {
+                    taskbar_log_mouse(app->window, app->taskbar_mode);
+                }
+#endif
+                // One more draw takes the controls off, even when no frames arrive.
+                app->hover_controls_until_ns = 0;
+                app->window_needs_redraw = true;
+            }
         }
         app_update_cursor(app);
 #if defined(_WIN32)
