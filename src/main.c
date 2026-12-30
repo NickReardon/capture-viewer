@@ -1493,17 +1493,22 @@ static void app_update_cursor(App* app)
 }
 
 #if defined(_WIN32)
+// The only kind of window that the taskbar can cover a part of.
+static bool app_is_borderless_fullscreen(const App* app)
+{
+    return (SDL_GetWindowFlags(app->window) & SDL_WINDOW_FULLSCREEN) != 0 && !app->settings.exclusive_fullscreen;
+}
+
 // The taskbar shows over borderless fullscreen together with the hover controls (issue #106).
 // Ceiling: Windows only. Upgrade: a Linux desktop's own way to raise its panel, if one turns up.
 static void app_update_taskbar(App* app)
 {
-    const SDL_WindowFlags flags = SDL_GetWindowFlags(app->window);
     TaskbarMode mode = app->taskbar_mode;
-    if ((flags & SDL_WINDOW_FULLSCREEN) == 0 || app->settings.exclusive_fullscreen)
+    if (!app_is_borderless_fullscreen(app))
     {
         mode = TASKBAR_MODE_AUTOMATIC;
     }
-    else if ((flags & SDL_WINDOW_INPUT_FOCUS) == 0)
+    else if ((SDL_GetWindowFlags(app->window) & SDL_WINDOW_INPUT_FOCUS) == 0)
     {
         // Another window or the taskbar itself has focus. Windows would not cover the taskbar now, and covering it
         // would be wrong over another app, so the mode waits for focus.
@@ -1867,6 +1872,24 @@ static void app_advance_update_check(App* app)
     }
 }
 
+// The height that the taskbar covers at the bottom of the window while the hover controls show, in window units.
+static float app_get_taskbar_height(const App* app)
+{
+#if defined(_WIN32)
+    SDL_Rect bounds;
+    SDL_Rect usable_bounds;
+    const SDL_DisplayID display = SDL_GetDisplayForWindow(app->window);
+    if (app_is_borderless_fullscreen(app) && SDL_GetDisplayBounds(display, &bounds) &&
+        SDL_GetDisplayUsableBounds(display, &usable_bounds))
+    {
+        return (float)SDL_max(bounds.y + bounds.h - usable_bounds.y - usable_bounds.h, 0);
+    }
+#else
+    (void)app;
+#endif
+    return 0.0f;
+}
+
 static bool app_draw(App* app)
 {
     ColorRange range;
@@ -1902,6 +1925,7 @@ static bool app_draw(App* app)
                               draw_screenshot_notice || draw_mode_notice || draw_no_signal || draw_hover_controls;
     app->last_draw_ns = SDL_GetTicksNS();
     PROFILE_ZONE_BEGIN(overlay_zone, "Build overlay");
+    const float taskbar_height = draw_hover_controls ? app_get_taskbar_height(app) : 0.0f;
     if (draw_overlay)
     {
         ui_backend_new_frame();
@@ -1960,7 +1984,7 @@ static bool app_draw(App* app)
         }
         if (draw_update_popup)
         {
-            settings_draw_update_popup(&app->settings, &status);
+            settings_draw_update_popup(&app->settings, &status, taskbar_height);
         }
     }
     if (draw_log)
@@ -1976,14 +2000,16 @@ static bool app_draw(App* app)
         settings_draw_range_hint();
     }
     float top_right_offset = 0.0f;
+    float bottom_right_offset = 0.0f;
     if (draw_hover_controls)
     {
-        const HoverControlsResult result = settings_draw_hover_controls(&app->settings);
+        const HoverControlsResult result = settings_draw_hover_controls(&app->settings, taskbar_height);
         if (result.action != HOVER_CONTROLS_ACTION_NONE)
         {
             app->hover_controls_action = result.action;
         }
-        top_right_offset = result.height;
+        top_right_offset = result.top_height;
+        bottom_right_offset = result.bottom_height;
     }
     if (draw_mode_notice)
     {
@@ -1991,7 +2017,7 @@ static bool app_draw(App* app)
     }
     if (draw_screenshot_notice)
     {
-        settings_draw_corner_notice("Screenshot notice", app->screenshot_notice, true, 0.0f);
+        settings_draw_corner_notice("Screenshot notice", app->screenshot_notice, true, bottom_right_offset);
     }
     if (draw_overlay)
     {
@@ -2632,8 +2658,9 @@ static void app_run(App* app)
         }
 
 #if defined(_WIN32)
+        // Not only in TASKBAR_MODE_SHOWN: while another app has focus, Windows shows the taskbar without being asked.
         if (app->hover_controls_until_ns != 0 && SDL_GetTicksNS() >= app->hover_controls_until_ns &&
-            app->taskbar_mode == TASKBAR_MODE_SHOWN && taskbar_is_mouse_over(app->window))
+            app_is_borderless_fullscreen(app) && taskbar_is_mouse_over(app->window))
         {
             app->hover_controls_until_ns = SDL_GetTicksNS() + HOVER_CONTROLS_NS;
         }
