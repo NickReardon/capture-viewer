@@ -22,6 +22,9 @@ else()
     set(preferences_folder capture-viewer-dev)
 endif()
 
+# THROWAWAY PROTOTYPE: a CEF browser inside the viewer's picture. Downloads CEF, about 170 MB.
+option(CAPTURE_VIEWER_CEF_PROTOTYPE "Build the browser prototype (browser/), Windows only" OFF)
+
 # Dependencies
 
 find_package(SDL3 CONFIG REQUIRED)
@@ -268,6 +271,12 @@ set_target_properties(capture_viewer PROPERTIES WIN32_EXECUTABLE TRUE)
 # Tests
 
 include(CTest)
+if(CAPTURE_VIEWER_CEF_PROTOTYPE)
+    target_sources(capture_viewer PRIVATE src/browser_prototype.c src/browser_prototype.h browser/browser_shared.h)
+    target_compile_definitions(capture_viewer PRIVATE CAPTURE_VIEWER_CEF_PROTOTYPE=1)
+    add_subdirectory(browser)
+    add_dependencies(capture_viewer capture_viewer_browser)
+endif()
 if(BUILD_TESTING)
     add_executable(capture_viewer_tests tests/test_core.c src/settings.c)
     target_link_libraries(capture_viewer_tests PRIVATE capture_viewer_core cimgui cjson capture_viewer_options)
