@@ -3264,13 +3264,13 @@ static void window_draw_header(const char* title, bool* is_open, PanelLayout* la
     igSetCursorPosY(height + padding.y * 0.75f);
 }
 
-void settings_draw_update_popup(Settings* settings, const OverlayStatus* status)
+void settings_draw_update_popup(Settings* settings, const OverlayStatus* status, float bottom_inset)
 {
     const ImGuiViewport* viewport = igGetMainViewport();
     const float margin = OVERLAY_EDGE_MARGIN * ui_scale();
-    // Bottom right, away from the settings overlay at the top left.
+    // Bottom right, away from the settings overlay at the top left. Above "Hide", which is as high as the bar at the top.
     const ImVec2_c position = {viewport->WorkPos.x + viewport->WorkSize.x - margin,
-                               viewport->WorkPos.y + viewport->WorkSize.y - margin};
+                               viewport->WorkPos.y + viewport->WorkSize.y - bottom_inset - HOVER_CONTROLS_BOTTOM * ui_scale()};
     const ImVec2_c pivot = {1.0f, 1.0f};
     if (!update_popup_was_open)
     {
@@ -3494,12 +3494,12 @@ static void overlay_draw_window_controls(Settings* settings)
     ui_hint("On top of the display's scaling setting.");
 }
 
-void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom, float top_offset)
+void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom, float edge_offset)
 {
     // Right side, so a notice never covers the settings overlay or the range hint at the top left.
     const ImGuiIO* io = igGetIO_Nil();
     const float margin = OVERLAY_EDGE_MARGIN * ui_scale();
-    const ImVec2_c position = {io->DisplaySize.x - margin, at_bottom ? io->DisplaySize.y - margin : margin + top_offset};
+    const ImVec2_c position = {io->DisplaySize.x - margin, at_bottom ? io->DisplaySize.y - margin - edge_offset : margin + edge_offset};
     const ImVec2_c pivot = {1.0f, at_bottom ? 1.0f : 0.0f};
     igSetNextWindowPos(position, ImGuiCond_Always, pivot);
     igSetNextWindowBgAlpha(0.75f);
@@ -3549,17 +3549,18 @@ static void panel_icon_button(const char* id, UiAppIcon icon, float size, const 
     }
 }
 
-// Centered on the right edge, but never above minimum_top, and smaller in a window too low for all of them.
-static void settings_draw_panel_icons(Settings* settings, float minimum_top)
+// Centered on the right edge, but clear of the buttons above and below, and smaller in a window too low for all of them.
+static void settings_draw_panel_icons(Settings* settings, float minimum_top, float maximum_bottom)
 {
     const ImGuiIO* io = igGetIO_Nil();
     const float scale = ui_scale();
     const float spacing = PANEL_ICON_SPACING * scale;
     const float margin = PANEL_ICON_MARGIN * scale;
-    const float free_height = io->DisplaySize.y - minimum_top - 2.0f * margin - (float)(PANEL_COUNT - 1) * spacing;
+    const float free_height = maximum_bottom - minimum_top - 2.0f * margin - (float)(PANEL_COUNT - 1) * spacing;
     const float size = SDL_clamp(free_height / (float)PANEL_COUNT, 28.0f, PANEL_ICON_SIZE * scale);
     const float height = (float)PANEL_COUNT * size + (float)(PANEL_COUNT - 1) * spacing + 2.0f * margin;
-    const ImVec2_c position = {io->DisplaySize.x - 4.0f * scale, SDL_max((io->DisplaySize.y - height) * 0.5f, minimum_top)};
+    const float top = SDL_max(SDL_min((io->DisplaySize.y - height) * 0.5f, maximum_bottom - height), minimum_top);
+    const ImVec2_c position = {io->DisplaySize.x - 4.0f * scale, top};
     const ImVec2_c pivot = {1.0f, 0.0f};
     const ImVec2_c padding = {margin, margin};
     const ImVec2_c spacing_vector = {spacing, spacing};
@@ -3582,9 +3583,9 @@ static void settings_draw_panel_icons(Settings* settings, float minimum_top)
     igEnd();
 }
 
-HoverControlsResult settings_draw_hover_controls(Settings* settings)
+HoverControlsResult settings_draw_hover_controls(Settings* settings, float bottom_inset)
 {
-    HoverControlsResult result = {HOVER_CONTROLS_ACTION_NONE, 0.0f};
+    HoverControlsResult result = {HOVER_CONTROLS_ACTION_NONE, 0.0f, 0.0f};
     const ImGuiIO* io = igGetIO_Nil();
     const float margin = OVERLAY_EDGE_MARGIN * ui_scale();
     const ImVec2_c position = {io->DisplaySize.x - margin, margin};
@@ -3609,10 +3610,6 @@ HoverControlsResult settings_draw_hover_controls(Settings* settings)
         {
             settings->fullscreen = !settings->fullscreen;
         }
-        if (hover_controls_button("Hide", "Hide these buttons and every window that is not pinned"))
-        {
-            result.action = HOVER_CONTROLS_ACTION_HIDE;
-        }
         if (settings->fullscreen && hover_controls_button("Minimize", "Minimize the window"))
         {
             result.action = HOVER_CONTROLS_ACTION_MINIMIZE;
@@ -3622,10 +3619,33 @@ HoverControlsResult settings_draw_hover_controls(Settings* settings)
             result.action = HOVER_CONTROLS_ACTION_QUIT;
         }
         const ImVec2_c size = igGetWindowSize();
-        result.height = size.y + 6.0f * ui_scale();
+        result.top_height = size.y + 6.0f * ui_scale();
     }
     igEnd();
-    settings_draw_panel_icons(settings, margin + result.height);
+    // Away from the bar, so nobody hides everything when reaching for "Exit".
+    const ImVec2_c hide_position = {io->DisplaySize.x - margin, io->DisplaySize.y - margin - bottom_inset};
+    const ImVec2_c hide_pivot = {1.0f, 1.0f};
+    igSetNextWindowPos(hide_position, ImGuiCond_Always, hide_pivot);
+    igSetNextWindowBgAlpha(0.75f);
+    if (igBegin("Hide control", NULL, flags))
+    {
+        if (igButton("Hide", overlay_zero_size))
+        {
+            result.action = HOVER_CONTROLS_ACTION_HIDE;
+        }
+        const ImVec2_c size = igGetWindowSize();
+        if (igIsItemHovered(0))
+        {
+            // Left of the button. Below the mouse the taskbar would cover it.
+            const ImVec2_c tooltip_position = {hide_position.x - size.x - 6.0f * ui_scale(), hide_position.y - size.y * 0.5f};
+            const ImVec2_c tooltip_pivot = {1.0f, 0.5f};
+            igSetNextWindowPos(tooltip_position, ImGuiCond_Always, tooltip_pivot);
+            igSetTooltip("Hide the buttons and every window that is not pinned");
+        }
+        result.bottom_height = bottom_inset + size.y + 6.0f * ui_scale();
+    }
+    igEnd();
+    settings_draw_panel_icons(settings, margin + result.top_height, io->DisplaySize.y - margin - result.bottom_height);
     return result;
 }
 

@@ -439,7 +439,7 @@ void settings_draw_log_panel(Settings* settings, bool controls_are_shown);
 // Its close button clears settings->notes_panel_visible.
 void settings_draw_notes_panel(Settings* settings, Notes* notes, bool controls_are_shown);
 // Offers the newer version, with the overlay hidden too. Closing it clears settings->update_popup_visible.
-void settings_draw_update_popup(Settings* settings, const OverlayStatus* status);
+void settings_draw_update_popup(Settings* settings, const OverlayStatus* status, float bottom_inset);
 // Call after drawing all windows, before igRender. Escape closes the front one that is not kept on screen, unless a list,
 // a text field or the eyedropper had a use for it. Returns whether the UI is in use, also with the mouse resting on it, so
 // the caller keeps the hover controls up.
@@ -457,12 +457,12 @@ void settings_draw_no_signal(const char* detail);
 // A small window in the top or bottom right corner with one line of text and no inputs: the mode notice at
 // the top, the screenshot result at the bottom. window_id must differ per notice. The caller decides how
 // long it shows and calls it between igNewFrame and igRender.
-// top_offset moves a top notice down, below the hover controls while they show.
-void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom, float top_offset);
+// edge_offset moves a notice away from its edge, clear of the hover controls while they show.
+void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom, float edge_offset);
 
-// Hover controls (issue #49): a small bar in the top right corner and a column of panel icons centered on the right
-// edge (issue #111), which show while the mouse moves. The icons and the fullscreen button edit settings directly.
-// The rest are actions for the caller.
+// Hover controls (issue #49): a small bar in the top right corner, a column of panel icons centered on the right
+// edge (issue #111) and "Hide" in the bottom right corner, which show while the mouse moves. The icons and the
+// fullscreen button edit settings directly. The rest are actions for the caller.
 typedef enum HoverControlsAction
 {
     HOVER_CONTROLS_ACTION_NONE,
@@ -475,8 +475,10 @@ typedef enum HoverControlsAction
 typedef struct HoverControlsResult
 {
     HoverControlsAction action;
-    float height;    // Bar height in ImGui units, for notices below it.
+    float top_height;    // Of the bar at the top in ImGui units, for notices below it.
+    float bottom_height; // Of "Hide" and what it stays clear of, for notices above it.
 } HoverControlsResult;
 
-// Minimize and Exit show only in fullscreen, where the window has no title bar.
-HoverControlsResult settings_draw_hover_controls(Settings* settings);
+// Minimize and Exit show only in fullscreen, where the window has no title bar. bottom_inset is the height that the
+// taskbar covers at the bottom of the window.
+HoverControlsResult settings_draw_hover_controls(Settings* settings, float bottom_inset);
