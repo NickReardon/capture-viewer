@@ -26,10 +26,47 @@ void settings_set_defaults(Settings* settings)
     settings->scaling.deblock = RENDER_DEBLOCK_OFF;
     settings->scaling.deblock_strength = RENDER_DEBLOCK_STRENGTH_DEFAULT;
     settings->scaling.temporal_strength = RENDER_TEMPORAL_STRENGTH_DEFAULT;
+    for (int panel_index = 0; panel_index < PANEL_COUNT; ++panel_index)
+    {
+        settings->panels[panel_index].opacity_percent = 70;
+    }
     settings->ui_scale = 1.0f;
     settings->check_for_updates = true;
     picture_adjustments_set_defaults(&settings->picture);
     settings->active_profile_index = -1;
+}
+
+bool settings_is_panel_open(const Settings* settings, PanelId panel)
+{
+    return panel == PANEL_SETTINGS ? settings->overlay_visible : settings->log_panel_visible;
+}
+
+bool settings_has_unkept_panel_open(const Settings* settings)
+{
+    for (int panel_index = 0; panel_index < PANEL_COUNT; ++panel_index)
+    {
+        if (settings_is_panel_open(settings, (PanelId)panel_index) && !settings->panels[panel_index].is_kept_on_screen)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool settings_panels_equal(const Settings* first, const Settings* second)
+{
+    for (int panel_index = 0; panel_index < PANEL_COUNT; ++panel_index)
+    {
+        const PanelLayout* a = &first->panels[panel_index];
+        const PanelLayout* b = &second->panels[panel_index];
+        if (a->is_kept_on_screen != b->is_kept_on_screen || a->opacity_percent != b->opacity_percent ||
+            a->has_place != b->has_place || a->anchor_x != b->anchor_x || a->anchor_y != b->anchor_y ||
+            a->width != b->width || a->height != b->height)
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 float settings_effective_ui_scale(float display_scale, float pixel_density, float user_scale)
@@ -1281,6 +1318,8 @@ void settings_store_apply_changes(SettingsStore* store, Settings* settings, cons
         settings->include_prereleases != previous->include_prereleases ||
         !render_scaling_equals(&settings->scaling, &previous->scaling) ||
         settings->include_panels_in_screenshots != previous->include_panels_in_screenshots ||
+        !settings_panels_equal(settings, previous) ||
+        (settings->log_panel_visible != previous->log_panel_visible && settings->panels[PANEL_LOG].is_kept_on_screen) ||
         SDL_strcmp(settings->screenshot_folder, previous->screenshot_folder) != 0)
     {
         settings_store_mark_dirty(store, now_ns);
@@ -1530,6 +1569,37 @@ static cJSON* settings_profile_to_json(const DeviceProfile* profile)
     return object;
 }
 
+// One field per panel, so instances that change different panels do not undo each other.
+static const char* const panel_field_keys[PANEL_COUNT] = {"settings_panel", "log_panel"};
+
+static bool settings_panels_to_json(cJSON* root, const Settings* settings)
+{
+    for (int panel_index = 0; panel_index < PANEL_COUNT; ++panel_index)
+    {
+        const PanelLayout* panel = &settings->panels[panel_index];
+        cJSON* object = cJSON_AddObjectToObject(root, panel_field_keys[panel_index]);
+        if (object == NULL || cJSON_AddBoolToObject(object, "keep_on_screen", panel->is_kept_on_screen) == NULL ||
+            cJSON_AddNumberToObject(object, "opacity_percent", (double)panel->opacity_percent) == NULL)
+        {
+            return false;
+        }
+        // overlay_visible already holds this for the settings panel.
+        if (panel_index != PANEL_SETTINGS &&
+            cJSON_AddBoolToObject(object, "open", panel->is_kept_on_screen && settings_is_panel_open(settings, (PanelId)panel_index)) == NULL)
+        {
+            return false;
+        }
+        if (panel->has_place && (cJSON_AddNumberToObject(object, "anchor_x", (double)panel->anchor_x) == NULL ||
+                                 cJSON_AddNumberToObject(object, "anchor_y", (double)panel->anchor_y) == NULL ||
+                                 cJSON_AddNumberToObject(object, "width", (double)panel->width) == NULL ||
+                                 cJSON_AddNumberToObject(object, "height", (double)panel->height) == NULL))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Returns the file contents as a tree, freed with cJSON_Delete, or NULL when out of memory.
 static cJSON* settings_store_to_tree(const SettingsStore* store, const Settings* settings)
 {
@@ -1564,7 +1634,11 @@ static cJSON* settings_store_to_tree(const SettingsStore* store, const Settings*
         cJSON_AddBoolToObject(root, "include_prereleases", settings->include_prereleases) != NULL &&
         cJSON_AddStringToObject(root, "newest_release", newest_release) != NULL &&
         cJSON_AddNumberToObject(root, "profile_use_counter", (double)store->use_counter) != NULL;
-    cJSON* profiles = built ? cJSON_AddArrayToObject(root, "profiles") : NULL;
+    if (!built || !settings_panels_to_json(root, settings))
+    {
+        goto cleanup;
+    }
+    cJSON* profiles = cJSON_AddArrayToObject(root, "profiles");
     if (profiles == NULL)
     {
         goto cleanup;
@@ -1648,6 +1722,51 @@ static bool settings_json_read_number(const cJSON* object, const char* key, doub
     }
     *out_value = item->valuedouble;
     return true;
+}
+
+static void settings_json_read_panels(const cJSON* root, Settings* settings)
+{
+    for (int panel_index = 0; panel_index < PANEL_COUNT; ++panel_index)
+    {
+        const cJSON* object = cJSON_GetObjectItemCaseSensitive(root, panel_field_keys[panel_index]);
+        if (object == NULL)
+        {
+            continue;
+        }
+        if (!cJSON_IsObject(object))
+        {
+            LOG_WARNING(LOG_CHANNEL_DIAGNOSTICS, "Settings field '%s' is not an object, ignored", panel_field_keys[panel_index]);
+            continue;
+        }
+        PanelLayout* panel = &settings->panels[panel_index];
+        settings_json_read_bool(object, "keep_on_screen", &panel->is_kept_on_screen);
+        double opacity_percent = 0.0;
+        if (settings_json_read_number(object, "opacity_percent", (double)PANEL_OPACITY_MIN_PERCENT, 100.0, &opacity_percent))
+        {
+            panel->opacity_percent = (int)opacity_percent;
+        }
+        if (panel_index == PANEL_LOG)
+        {
+            bool is_open = false;
+            settings_json_read_bool(object, "open", &is_open);
+            settings->log_panel_visible = is_open && panel->is_kept_on_screen;
+        }
+        double anchor_x = 0.0;
+        double anchor_y = 0.0;
+        if (settings_json_read_number(object, "anchor_x", 0.0, 1.0, &anchor_x) &&
+            settings_json_read_number(object, "anchor_y", 0.0, 1.0, &anchor_y))
+        {
+            double width = 0.0;
+            double height = 0.0;
+            settings_json_read_number(object, "width", 0.0, 100000.0, &width);
+            settings_json_read_number(object, "height", 0.0, 100000.0, &height);
+            panel->has_place = true;
+            panel->anchor_x = (float)anchor_x;
+            panel->anchor_y = (float)anchor_y;
+            panel->width = (float)width;
+            panel->height = (float)height;
+        }
+    }
 }
 
 // Missing fields keep their defaults, out-of-range values are clamped.
@@ -1814,6 +1933,7 @@ static bool settings_store_from_json(SettingsStore* store, Settings* settings, c
     }
     settings_json_read_string(root, "screenshot_folder", settings->screenshot_folder, sizeof(settings->screenshot_folder));
     settings_json_read_bool(root, "include_panels_in_screenshots", &settings->include_panels_in_screenshots);
+    settings_json_read_panels(root, settings);
     char filter_token[16] = "";
     settings_json_read_string(root, "upscale_filter", filter_token, sizeof(filter_token));
     if (filter_token[0] != '\0' && !settings_parse_filter_token(filter_token, &settings->scaling.filter))
@@ -3180,25 +3300,18 @@ static bool hover_controls_button(const char* label, const char* tooltip)
     return clicked;
 }
 
-typedef enum PanelIcon
-{
-    PANEL_ICON_SETTINGS,
-    PANEL_ICON_LOG,
-    PANEL_ICON_COUNT
-} PanelIcon;
-
 // Icon button size and the space between and around them, in unscaled pixels.
 #define PANEL_ICON_BUTTON_SIZE 40.0f
 #define PANEL_ICON_SPACING 6.0f
 
 // Shapes rather than an icon font, so they stay sharp at any UI scale and need no extra file.
 // Ceiling: tedious past about six icons. Upgrade: a subset icon font embedded in the executable.
-static void panel_icon_draw(ImDrawList* draw_list, PanelIcon icon, ImVec2_c center, float radius, ImU32 color)
+static void panel_icon_draw(ImDrawList* draw_list, PanelId icon, ImVec2_c center, float radius, ImU32 color)
 {
     const float thickness = radius * 0.2f;
     switch (icon)
     {
-    case PANEL_ICON_SETTINGS: // A gear: a ring with eight teeth.
+    case PANEL_SETTINGS: // A gear: a ring with eight teeth.
         ImDrawList_AddCircle(draw_list, center, radius * 0.55f, color, 0, radius * 0.35f, 0);
         for (int tooth_index = 0; tooth_index < 8; ++tooth_index)
         {
@@ -3209,7 +3322,7 @@ static void panel_icon_draw(ImDrawList* draw_list, PanelIcon icon, ImVec2_c cent
             ImDrawList_AddLine(draw_list, inner, outer, color, radius * 0.32f, 0);
         }
         break;
-    case PANEL_ICON_LOG: // A list: four lines, each after a dot.
+    case PANEL_LOG: // A list: four lines, each after a dot.
         for (int line_index = 0; line_index < 4; ++line_index)
         {
             const float y = center.y + ((float)line_index - 1.5f) * radius * 0.5f;
@@ -3226,7 +3339,7 @@ static void panel_icon_draw(ImDrawList* draw_list, PanelIcon icon, ImVec2_c cent
 }
 
 // Toggles *is_open on a click and stays highlighted while it is set.
-static void panel_icon_button(const char* id, PanelIcon icon, const char* tooltip, bool* is_open)
+static void panel_icon_button(const char* id, PanelId icon, const char* tooltip, bool* is_open)
 {
     const float size = PANEL_ICON_BUTTON_SIZE * overlay_scale();
     const ImVec2_c button_size = {size, size};
@@ -3258,7 +3371,7 @@ static bool settings_draw_panel_icons(Settings* settings, float minimum_top)
     const ImGuiIO* io = igGetIO_Nil();
     const float scale = overlay_scale();
     const float spacing = PANEL_ICON_SPACING * scale;
-    const float height = (float)PANEL_ICON_COUNT * (PANEL_ICON_BUTTON_SIZE * scale + spacing) + spacing;
+    const float height = (float)PANEL_COUNT * (PANEL_ICON_BUTTON_SIZE * scale + spacing) + spacing;
     const ImVec2_c position = {io->DisplaySize.x - OVERLAY_EDGE_MARGIN * scale,
                                SDL_max((io->DisplaySize.y - height) * 0.5f, minimum_top)};
     const ImVec2_c pivot = {1.0f, 0.0f};
@@ -3273,8 +3386,8 @@ static bool settings_draw_panel_icons(Settings* settings, float minimum_top)
     bool is_hovered = false;
     if (igBegin("Panel icons", NULL, flags))
     {
-        panel_icon_button("##Settings", PANEL_ICON_SETTINGS, "Settings (F1)", &settings->overlay_visible);
-        panel_icon_button("##Log", PANEL_ICON_LOG, "Log (the key left of 1)", &settings->log_panel_visible);
+        panel_icon_button("##Settings", PANEL_SETTINGS, "Settings (F1)", &settings->overlay_visible);
+        panel_icon_button("##Log", PANEL_LOG, "Log (the key left of 1)", &settings->log_panel_visible);
         is_hovered = igIsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows);
     }
     igEnd();
@@ -3353,15 +3466,117 @@ static void overlay_draw_licenses(void)
     igEnd();
 }
 
-void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
-                           const OverlayStatus* status)
+// Session state of a panel. UI thread only.
+typedef struct PanelSession
+{
+    ImVec2_c display_size; // Window size and UI scale of the last draw. A change places the panel again.
+    float scale;
+    ImVec2_c position;
+    ImVec2_c size;
+    bool is_opacity_previewed; // The slider was held in the last draw.
+} PanelSession;
+
+static PanelSession panel_sessions[PANEL_COUNT];
+
+// Begins a panel's window, faded and without input while it is idle. default_position and default_size place it
+// until the user does, and default_size is zero for a panel that fits its content. Call panel_end in any case.
+static bool panel_begin(const Settings* settings, PanelId panel, const char* title, bool* is_open, ImVec2_c default_position,
+                        ImVec2_c default_size, ImGuiWindowFlags flags, bool controls_are_shown)
+{
+    const PanelLayout* layout = &settings->panels[panel];
+    PanelSession* session = &panel_sessions[panel];
+    const ImVec2_c display_size = igGetIO_Nil()->DisplaySize;
+    const float scale = overlay_scale();
+    const bool is_placed_again =
+        session->display_size.x != display_size.x || session->display_size.y != display_size.y || session->scale != scale;
+    session->display_size = display_size;
+    session->scale = scale;
+    const ImGuiCond condition = is_placed_again ? ImGuiCond_Always : ImGuiCond_FirstUseEver;
+    if (layout->has_place)
+    {
+        // The pivot makes the anchor a share of the free space.
+        const ImVec2_c pivot = {layout->anchor_x, layout->anchor_y};
+        const ImVec2_c position = {display_size.x * layout->anchor_x, display_size.y * layout->anchor_y};
+        igSetNextWindowPos(position, condition, pivot);
+    }
+    else
+    {
+        igSetNextWindowPos(default_position, condition, overlay_zero_size);
+    }
+    if (default_size.x > 0.0f)
+    {
+        const bool has_size = layout->has_place && layout->width > 0.0f && layout->height > 0.0f;
+        const ImVec2_c size = {SDL_min(has_size ? layout->width * scale : default_size.x, display_size.x),
+                               SDL_min(has_size ? layout->height * scale : default_size.y, display_size.y)};
+        igSetNextWindowSize(size, condition);
+    }
+    igSetNextWindowBgAlpha(0.88f);
+    const bool is_idle = layout->is_kept_on_screen && !controls_are_shown;
+    const float opacity = is_idle || session->is_opacity_previewed ? (float)layout->opacity_percent / 100.0f : 1.0f;
+    igPushStyleVar_Float(ImGuiStyleVar_Alpha, opacity);
+    // A panel that comes back at launch must not take the focus either.
+    return igBegin(title, is_open, flags | (is_idle ? ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing : 0));
+}
+
+// The first row of every panel.
+static void panel_draw_keep_controls(Settings* settings, PanelId panel)
+{
+    PanelLayout* layout = &settings->panels[panel];
+    igCheckbox("Keep on screen", &layout->is_kept_on_screen);
+    if (igIsItemHovered(0))
+    {
+        igSetTooltip("Stays over the video while you play and ignores the mouse and keyboard. Move the mouse to use it.");
+    }
+    panel_sessions[panel].is_opacity_previewed = false;
+    if (layout->is_kept_on_screen)
+    {
+        igSameLine(0.0f, -1.0f);
+        igSetNextItemWidth(140.0f * overlay_scale());
+        igSliderInt("Opacity", &layout->opacity_percent, PANEL_OPACITY_MIN_PERCENT, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+        panel_sessions[panel].is_opacity_previewed = igIsItemActive();
+    }
+}
+
+// Ends the panel's window and records where the user dragged it. Returns whether it is kept and in use.
+static bool panel_end(Settings* settings, PanelId panel, bool fits_content)
+{
+    PanelLayout* layout = &settings->panels[panel];
+    PanelSession* session = &panel_sessions[panel];
+    const ImVec2_c position = igGetWindowPos();
+    const ImVec2_c size = igGetWindowSize();
+    const bool is_focused = igIsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+    const bool has_moved = position.x != session->position.x || position.y != session->position.y ||
+                           (!fits_content && (size.x != session->size.x || size.y != session->size.y));
+    session->position = position;
+    session->size = size;
+    if (has_moved && is_focused && igIsMouseDragging(ImGuiMouseButton_Left, -1.0f))
+    {
+        const float free_width = session->display_size.x - size.x;
+        const float free_height = session->display_size.y - size.y;
+        layout->has_place = true;
+        layout->anchor_x = free_width > 0.0f ? SDL_clamp(position.x / free_width, 0.0f, 1.0f) : 0.0f;
+        layout->anchor_y = free_height > 0.0f ? SDL_clamp(position.y / free_height, 0.0f, 1.0f) : 0.0f;
+        layout->width = fits_content ? 0.0f : size.x / session->scale;
+        layout->height = fits_content ? 0.0f : size.y / session->scale;
+    }
+    const bool is_in_use =
+        layout->is_kept_on_screen &&
+        (igIsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) ||
+         (is_focused && igIsAnyItemActive()) || igIsPopupOpen_Str(NULL, ImGuiPopupFlags_AnyPopup));
+    igEnd();
+    igPopStyleVar(1);
+    return is_in_use;
+}
+
+bool settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
+                           const OverlayStatus* status, bool controls_are_shown)
 {
     const float margin = OVERLAY_EDGE_MARGIN * overlay_scale();
     const ImVec2_c position = {margin, margin};
-    igSetNextWindowPos(position, ImGuiCond_FirstUseEver, overlay_zero_size);
-    igSetNextWindowBgAlpha(0.88f);
-    if (igBegin("Capture Viewer", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse))
+    if (panel_begin(settings, PANEL_SETTINGS, "Capture Viewer", NULL, position, overlay_zero_size,
+                    ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse, controls_are_shown))
     {
+        panel_draw_keep_controls(settings, PANEL_SETTINGS);
         igPushItemWidth(360.0f * overlay_scale());
         if (status->available_version[0] != '\0' && !settings->update_popup_visible)
         {
@@ -3405,11 +3620,14 @@ void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, con
         igTextDisabled("F1 hide this overlay   ` log   F11 or Alt+Enter fullscreen   F12 screenshot   Move the mouse for quick controls");
         igPopItemWidth();
     }
-    igEnd();
+    bool is_in_use = panel_end(settings, PANEL_SETTINGS, true);
     if (licenses_are_visible)
     {
         overlay_draw_licenses();
+        // It takes input like an open menu of the panel, so the controls stay up until it is closed.
+        is_in_use = is_in_use || settings->panels[PANEL_SETTINGS].is_kept_on_screen;
     }
+    return is_in_use;
 }
 
 // Log panel filters. UI thread only, kept for the session.
@@ -3458,7 +3676,7 @@ static void log_panel_draw_line(const LogEntry* entry)
     igPopStyleColor(1);
 }
 
-void settings_draw_log_panel(Settings* settings)
+bool settings_draw_log_panel(Settings* settings, bool controls_are_shown)
 {
     const float scale = overlay_scale();
     const float margin = OVERLAY_EDGE_MARGIN * scale;
@@ -3466,11 +3684,10 @@ void settings_draw_log_panel(Settings* settings)
     const ImVec2_c size = {viewport->WorkSize.x * 0.6f, viewport->WorkSize.y * 0.35f};
     const ImVec2_c position = {viewport->WorkPos.x + viewport->WorkSize.x - size.x - margin,
                                viewport->WorkPos.y + viewport->WorkSize.y - size.y - margin};
-    igSetNextWindowPos(position, ImGuiCond_FirstUseEver, overlay_zero_size);
-    igSetNextWindowSize(size, ImGuiCond_FirstUseEver);
-    igSetNextWindowBgAlpha(0.88f);
-    if (igBegin("Log", &settings->log_panel_visible, ImGuiWindowFlags_NoCollapse))
+    if (panel_begin(settings, PANEL_LOG, "Log", &settings->log_panel_visible, position, size, ImGuiWindowFlags_NoCollapse,
+                    controls_are_shown))
     {
+        panel_draw_keep_controls(settings, PANEL_LOG);
         igSetNextItemWidth(170.0f * scale);
         igCombo_Str_arr("Level", &log_panel_level_index, log_panel_level_names, (int)SDL_arraysize(log_panel_level_names), -1);
         igSameLine(0.0f, -1.0f);
@@ -3522,7 +3739,7 @@ void settings_draw_log_panel(Settings* settings)
         }
         igEndChild();
     }
-    igEnd();
+    return panel_end(settings, PANEL_LOG, false);
 }
 
 void settings_draw_range_hint(void)
