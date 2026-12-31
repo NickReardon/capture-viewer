@@ -144,27 +144,6 @@ bool taskbar_is_mouse_over(SDL_Window* window)
     return GetForegroundWindow() == handle && taskbar_process != 0 && target_process == taskbar_process;
 }
 
-void taskbar_log_mouse(SDL_Window* window, TaskbarMode mode)
-{
-    POINT mouse;
-    if (!GetCursorPos(&mouse) || !taskbar_is_in_strip(mouse))
-    {
-        return;
-    }
-    const HWND handle = taskbar_window_handle(window);
-    const HWND target = GetAncestor(WindowFromPoint(mouse), GA_ROOT);
-    const HWND foreground = GetForegroundWindow();
-    wchar_t target_class[64] = L"none";
-    wchar_t foreground_class[64] = L"none";
-    GetClassNameW(target, target_class, (int)SDL_arraysize(target_class));
-    GetClassNameW(foreground, foreground_class, (int)SDL_arraysize(foreground_class));
-    LOG_INFO(LOG_CHANNEL_RENDER,
-             "Controls hidden with the mouse on the taskbar's place: at the mouse '%ls'%s, in front '%ls'%s, same display %d, "
-             "taskbar mode %d",
-             target_class, target == handle ? " (viewer)" : "", foreground_class, foreground == handle ? " (viewer)" : "",
-             MonitorFromPoint(mouse, MONITOR_DEFAULTTONEAREST) == MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST), (int)mode);
-}
-
 void taskbar_shutdown(void)
 {
     if (taskbar_list != NULL)

@@ -169,6 +169,8 @@ typedef struct App
     HoverControlsAction hover_controls_action;
 #if defined(_WIN32)
     TaskbarMode taskbar_mode;
+    float mouse_rest_x; // On the desktop. Follows the mouse in steps of MOUSE_REST_DISTANCE.
+    float mouse_rest_y;
 #endif
     UpdateState update_state;
     // UI scale (issue #63). The style before scaling, since ScaleAllSizes multiplies what is there.
@@ -1528,7 +1530,48 @@ static void app_update_taskbar(App* app)
         taskbar_set_mode(app->window, mode);
     }
 }
+
+// Less movement than this is a mouse that rests, in pixels of the desktop.
+#define MOUSE_REST_DISTANCE 12.0f
+
+// Whether the mouse is away from its resting place, which becomes the place where it is now.
+static bool app_take_mouse_movement(App* app)
+{
+    float x = 0.0f;
+    float y = 0.0f;
+    SDL_GetGlobalMouseState(&x, &y);
+    if (SDL_fabsf(x - app->mouse_rest_x) < MOUSE_REST_DISTANCE && SDL_fabsf(y - app->mouse_rest_y) < MOUSE_REST_DISTANCE)
+    {
+        return false;
+    }
+    app->mouse_rest_x = x;
+    app->mouse_rest_y = y;
+    return true;
+}
+
+// The window gets no mouse events from the taskbar, so this keeps the controls up while the mouse moves there. A mouse
+// that rests there lets them hide with the taskbar. Runs in every loop.
+static void app_follow_mouse_on_taskbar(App* app)
+{
+    if (app->hover_controls_until_ns != 0 && app_take_mouse_movement(app) && app_is_borderless_fullscreen(app) &&
+        taskbar_is_mouse_over(app->window))
+    {
+        app_show_hover_controls(app);
+    }
+}
 #endif
+
+// Whether a mouse event may show the controls. While they are hidden, a nudge does not. Neither does the event that
+// Windows sends without any movement when the window covers the taskbar under the mouse.
+static bool app_is_mouse_moving(App* app)
+{
+#if defined(_WIN32)
+    return app->hover_controls_until_ns != 0 || app_take_mouse_movement(app);
+#else
+    (void)app;
+    return true;
+#endif
+}
 
 static void app_handle_event(App* app, const SDL_Event* event)
 {
@@ -1580,12 +1623,19 @@ static void app_handle_event(App* app, const SDL_Event* event)
         }
         break;
     case SDL_EVENT_MOUSE_MOTION:
-        if (SDL_GetTicksNS() >= app->mouse_ignored_until_ns)
+        if (SDL_GetTicksNS() >= app->mouse_ignored_until_ns && app_is_mouse_moving(app))
         {
             app_show_hover_controls(app);
         }
         break;
     case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+#if defined(_WIN32)
+        // Still over the window's place, and the taskbar goes together with the controls.
+        if (app_is_borderless_fullscreen(app) && taskbar_is_mouse_over(app->window))
+        {
+            break;
+        }
+#endif
         // The windows go with the controls, but not from under someone who types or drags.
         if (app->hover_controls_until_ns != 0 && !(app->imgui_ready && settings_is_ui_busy(&app->settings)))
         {
@@ -2659,29 +2709,14 @@ static void app_run(App* app)
             app->window_needs_redraw = true;
         }
 
+#if defined(_WIN32)
+        app_follow_mouse_on_taskbar(app);
+#endif
         if (app->hover_controls_until_ns != 0 && SDL_GetTicksNS() >= app->hover_controls_until_ns)
         {
-            bool is_mouse_over_taskbar = false;
-#if defined(_WIN32)
-            // Not only in TASKBAR_MODE_SHOWN: while another app has focus, Windows shows the taskbar without being asked.
-            is_mouse_over_taskbar = app_is_borderless_fullscreen(app) && taskbar_is_mouse_over(app->window);
-#endif
-            if (is_mouse_over_taskbar)
-            {
-                app->hover_controls_until_ns = SDL_GetTicksNS() + HOVER_CONTROLS_NS;
-            }
-            else
-            {
-#if defined(_WIN32)
-                if (app_is_borderless_fullscreen(app))
-                {
-                    taskbar_log_mouse(app->window, app->taskbar_mode);
-                }
-#endif
-                // One more draw takes the controls off, even when no frames arrive.
-                app->hover_controls_until_ns = 0;
-                app->window_needs_redraw = true;
-            }
+            // One more draw takes the controls off, even when no frames arrive.
+            app->hover_controls_until_ns = 0;
+            app->window_needs_redraw = true;
         }
         app_update_cursor(app);
 #if defined(_WIN32)
