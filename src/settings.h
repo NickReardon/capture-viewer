@@ -49,6 +49,7 @@ typedef struct Settings
     RenderScaling scaling;              // Upscale filter and FSR 1 sharpness (ADR 0007). Global, not per profile.
     float ui_scale;                     // Multiplier on the display's content scale. 1 = follow the OS.
     char screenshot_folder[SCREENSHOT_FOLDER_CAPACITY]; // Empty = settings_default_screenshot_folder.
+    bool include_panels_in_screenshots; // Off: F12 saves only the picture, without any ImGui window.
     // Profiles (issue #11). manual_mode, the two overrides, audio_delay_ms and picture above are the live copy
     // of the active profile's values.
     int active_profile_index;                 // -1 = none. Index into SettingsStore.profiles.
@@ -410,8 +411,9 @@ void settings_draw_no_signal(const char* detail);
 // top_offset moves a top notice down, below the hover controls while they show.
 void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom, float top_offset);
 
-// Hover controls (issue #49): a small bar in the top right corner that shows while the mouse moves. Overlay and
-// fullscreen buttons edit settings directly. The rest are actions for the caller.
+// Hover controls (issue #49): a small bar in the top right corner and a column of panel icons centered on the right
+// edge (issue #111), which show while the mouse moves. The icons and the fullscreen button edit settings directly.
+// The rest are actions for the caller.
 typedef enum HoverControlsAction
 {
     HOVER_CONTROLS_ACTION_NONE,
@@ -423,7 +425,7 @@ typedef enum HoverControlsAction
 typedef struct HoverControlsResult
 {
     HoverControlsAction action;
-    bool is_hovered; // The mouse is over the bar, so it stays up.
+    bool is_hovered; // The mouse is over the bar or the icons, so both stay up.
     float height;    // Bar height in ImGui units, for notices below it.
 } HoverControlsResult;
 

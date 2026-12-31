@@ -1030,6 +1030,7 @@ static void test_settings_round_trip(void)
     settings.ui_scale = 1.5f;
     settings.check_for_updates = false;
     settings.include_prereleases = true;
+    settings.include_panels_in_screenshots = true;
     store.newest_release = (ReleaseVersion){1, 20, 3};
     SDL_strlcpy(settings.screenshot_folder, "D:/Shots", sizeof(settings.screenshot_folder));
     settings.scaling.filter = RENDER_FILTER_FSR1;
@@ -1089,6 +1090,7 @@ static void test_settings_round_trip(void)
     EXPECT_TRUE(loaded.fullscreen && loaded.exclusive_fullscreen);
     EXPECT_NEAR(loaded.ui_scale, 1.5, 1e-6);
     EXPECT_TRUE(!loaded.check_for_updates && loaded.include_prereleases);
+    EXPECT_TRUE(loaded.include_panels_in_screenshots);
     EXPECT_TRUE(update_compare_versions(&loaded_store.newest_release, &(ReleaseVersion){1, 20, 3}) == 0);
     EXPECT_TRUE(SDL_strcmp(loaded.screenshot_folder, "D:/Shots") == 0);
     EXPECT_TRUE(loaded.scaling.filter == RENDER_FILTER_FSR1 && loaded.scaling.fit_mode == RENDER_FIT_MODE_INTEGER);

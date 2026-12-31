@@ -1280,6 +1280,7 @@ void settings_store_apply_changes(SettingsStore* store, Settings* settings, cons
         settings->check_for_updates != previous->check_for_updates ||
         settings->include_prereleases != previous->include_prereleases ||
         !render_scaling_equals(&settings->scaling, &previous->scaling) ||
+        settings->include_panels_in_screenshots != previous->include_panels_in_screenshots ||
         SDL_strcmp(settings->screenshot_folder, previous->screenshot_folder) != 0)
     {
         settings_store_mark_dirty(store, now_ns);
@@ -1550,6 +1551,7 @@ static cJSON* settings_store_to_tree(const SettingsStore* store, const Settings*
         cJSON_AddBoolToObject(root, "exclusive_fullscreen", settings->exclusive_fullscreen) != NULL &&
         cJSON_AddNumberToObject(root, "ui_scale", (double)settings->ui_scale) != NULL &&
         cJSON_AddStringToObject(root, "screenshot_folder", settings->screenshot_folder) != NULL &&
+        cJSON_AddBoolToObject(root, "include_panels_in_screenshots", settings->include_panels_in_screenshots) != NULL &&
         cJSON_AddStringToObject(root, "fit_mode", settings_fit_mode_token(settings->scaling.fit_mode)) != NULL &&
         cJSON_AddStringToObject(root, "upscale_filter", settings_filter_token(settings->scaling.filter)) != NULL &&
         cJSON_AddNumberToObject(root, "fsr_sharpness_stops", (double)settings->scaling.sharpness_stops) != NULL &&
@@ -1811,6 +1813,7 @@ static bool settings_store_from_json(SettingsStore* store, Settings* settings, c
         settings->ui_scale = (float)ui_scale;
     }
     settings_json_read_string(root, "screenshot_folder", settings->screenshot_folder, sizeof(settings->screenshot_folder));
+    settings_json_read_bool(root, "include_panels_in_screenshots", &settings->include_panels_in_screenshots);
     char filter_token[16] = "";
     settings_json_read_string(root, "upscale_filter", filter_token, sizeof(filter_token));
     if (filter_token[0] != '\0' && !settings_parse_filter_token(filter_token, &settings->scaling.filter))
@@ -3068,7 +3071,8 @@ static void overlay_draw_screenshot_controls(Settings* settings)
     }
     igInputTextWithHint("Folder", default_folder, settings->screenshot_folder, sizeof(settings->screenshot_folder), 0, NULL,
                         NULL);
-    igTextDisabled("F12 saves what the window shows, this overlay included. Empty uses the default folder.");
+    igCheckbox("Include panels in screenshots", &settings->include_panels_in_screenshots);
+    igTextDisabled("F12 saves the picture at window size. An empty folder uses the default one.");
 }
 
 void settings_draw_no_signal(const char* detail)
@@ -3176,6 +3180,108 @@ static bool hover_controls_button(const char* label, const char* tooltip)
     return clicked;
 }
 
+typedef enum PanelIcon
+{
+    PANEL_ICON_SETTINGS,
+    PANEL_ICON_LOG,
+    PANEL_ICON_COUNT
+} PanelIcon;
+
+// Icon button size and the space between and around them, in unscaled pixels.
+#define PANEL_ICON_BUTTON_SIZE 40.0f
+#define PANEL_ICON_SPACING 6.0f
+
+// Shapes rather than an icon font, so they stay sharp at any UI scale and need no extra file.
+// Ceiling: tedious past about six icons. Upgrade: a subset icon font embedded in the executable.
+static void panel_icon_draw(ImDrawList* draw_list, PanelIcon icon, ImVec2_c center, float radius, ImU32 color)
+{
+    const float thickness = radius * 0.2f;
+    switch (icon)
+    {
+    case PANEL_ICON_SETTINGS: // A gear: a ring with eight teeth.
+        ImDrawList_AddCircle(draw_list, center, radius * 0.55f, color, 0, radius * 0.35f, 0);
+        for (int tooth_index = 0; tooth_index < 8; ++tooth_index)
+        {
+            const float angle = (float)tooth_index * SDL_PI_F / 4.0f;
+            const ImVec2_c direction = {SDL_cosf(angle), SDL_sinf(angle)};
+            const ImVec2_c inner = {center.x + direction.x * radius * 0.65f, center.y + direction.y * radius * 0.65f};
+            const ImVec2_c outer = {center.x + direction.x * radius, center.y + direction.y * radius};
+            ImDrawList_AddLine(draw_list, inner, outer, color, radius * 0.32f, 0);
+        }
+        break;
+    case PANEL_ICON_LOG: // A list: four lines, each after a dot.
+        for (int line_index = 0; line_index < 4; ++line_index)
+        {
+            const float y = center.y + ((float)line_index - 1.5f) * radius * 0.5f;
+            const ImVec2_c dot = {center.x - radius * 0.8f, y};
+            const ImVec2_c start = {center.x - radius * 0.4f, y};
+            const ImVec2_c end = {center.x + radius * (line_index % 2 == 0 ? 0.9f : 0.5f), y};
+            ImDrawList_AddCircleFilled(draw_list, dot, thickness * 0.6f, color, 0);
+            ImDrawList_AddLine(draw_list, start, end, color, thickness, 0);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+// Toggles *is_open on a click and stays highlighted while it is set.
+static void panel_icon_button(const char* id, PanelIcon icon, const char* tooltip, bool* is_open)
+{
+    const float size = PANEL_ICON_BUTTON_SIZE * overlay_scale();
+    const ImVec2_c button_size = {size, size};
+    const ImVec4_c clear_color = {0.0f, 0.0f, 0.0f, 0.0f};
+    igPushStyleColor_Vec4(ImGuiCol_Button, *is_open ? igGetStyle()->Colors[ImGuiCol_ButtonActive] : clear_color);
+    const bool clicked = igButton(id, button_size);
+    igPopStyleColor(1);
+    const ImVec2_c corner = igGetItemRectMin();
+    const ImVec2_c center = {corner.x + size * 0.5f, corner.y + size * 0.5f};
+    panel_icon_draw(igGetWindowDrawList(), icon, center, size * 0.28f, igGetColorU32_Col(ImGuiCol_Text, 1.0f));
+    if (igIsItemHovered(0))
+    {
+        // Left of the column. At the mouse it would cover the icon below.
+        const ImVec2_c tooltip_position = {corner.x - 2.0f * PANEL_ICON_SPACING * overlay_scale(), center.y};
+        const ImVec2_c tooltip_pivot = {1.0f, 0.5f};
+        igSetNextWindowPos(tooltip_position, ImGuiCond_Always, tooltip_pivot);
+        igSetTooltip("%s", tooltip);
+    }
+    if (clicked)
+    {
+        *is_open = !*is_open;
+    }
+}
+
+// Centered on the right edge, but never above minimum_top, so a small window does not push it into the bar.
+// Returns whether the mouse is over it.
+static bool settings_draw_panel_icons(Settings* settings, float minimum_top)
+{
+    const ImGuiIO* io = igGetIO_Nil();
+    const float scale = overlay_scale();
+    const float spacing = PANEL_ICON_SPACING * scale;
+    const float height = (float)PANEL_ICON_COUNT * (PANEL_ICON_BUTTON_SIZE * scale + spacing) + spacing;
+    const ImVec2_c position = {io->DisplaySize.x - OVERLAY_EDGE_MARGIN * scale,
+                               SDL_max((io->DisplaySize.y - height) * 0.5f, minimum_top)};
+    const ImVec2_c pivot = {1.0f, 0.0f};
+    const ImVec2_c spacing_vector = {spacing, spacing};
+    igSetNextWindowPos(position, ImGuiCond_Always, pivot);
+    igSetNextWindowBgAlpha(0.75f);
+    igPushStyleVar_Vec2(ImGuiStyleVar_WindowPadding, spacing_vector);
+    igPushStyleVar_Vec2(ImGuiStyleVar_ItemSpacing, spacing_vector);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                   ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings |
+                                   ImGuiWindowFlags_NoNav;
+    bool is_hovered = false;
+    if (igBegin("Panel icons", NULL, flags))
+    {
+        panel_icon_button("##Settings", PANEL_ICON_SETTINGS, "Settings (F1)", &settings->overlay_visible);
+        panel_icon_button("##Log", PANEL_ICON_LOG, "Log (the key left of 1)", &settings->log_panel_visible);
+        is_hovered = igIsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows);
+    }
+    igEnd();
+    igPopStyleVar(2);
+    return is_hovered;
+}
+
 HoverControlsResult settings_draw_hover_controls(Settings* settings)
 {
     HoverControlsResult result = {HOVER_CONTROLS_ACTION_NONE, false, 0.0f};
@@ -3191,17 +3297,13 @@ HoverControlsResult settings_draw_hover_controls(Settings* settings)
     if (igBegin("Hover controls", NULL, flags))
     {
         // The first button starts the row, the helper puts the rest on the same line.
-        if (igButton(settings->overlay_visible ? "Hide settings" : "Settings", overlay_zero_size))
+        if (igButton("Screenshot", overlay_zero_size))
         {
-            settings->overlay_visible = !settings->overlay_visible;
+            result.action = HOVER_CONTROLS_ACTION_SCREENSHOT;
         }
         if (igIsItemHovered(0))
         {
-            igSetTooltip("F1");
-        }
-        if (hover_controls_button("Screenshot", "F12"))
-        {
-            result.action = HOVER_CONTROLS_ACTION_SCREENSHOT;
+            igSetTooltip("F12");
         }
         if (hover_controls_button(settings->fullscreen ? "Windowed" : "Fullscreen", "F11 or Alt+Enter"))
         {
@@ -3220,6 +3322,10 @@ HoverControlsResult settings_draw_hover_controls(Settings* settings)
         result.height = size.y + 6.0f * overlay_scale();
     }
     igEnd();
+    if (settings_draw_panel_icons(settings, margin + result.height))
+    {
+        result.is_hovered = true;
+    }
     return result;
 }
 

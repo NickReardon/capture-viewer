@@ -72,7 +72,9 @@ The `ci-*` presets build without the Linux desktop feature, so their SDL has no 
 
 ## Using it
 
-The overlay opens on start. Pick the video device and, if the audio input was not matched automatically, the capture card's audio input. Raise **Audio delay** until sound lines up with the picture. **F1** hides the overlay and the cursor, **F11** or **Alt+Enter** toggles fullscreen. **Window** in the overlay picks windowed, borderless fullscreen or exclusive fullscreen, and the choice is saved. Exclusive fullscreen keeps the desktop resolution and refresh rate and minimizes when another app takes focus. In borderless fullscreen on Windows, the taskbar shows together with the buttons that appear when the mouse moves.
+The overlay opens on start. Pick the video device and, if the audio input was not matched automatically, the capture card's audio input. Raise **Audio delay** until sound lines up with the picture. **F1** hides the overlay and the cursor, **F11** or **Alt+Enter** toggles fullscreen. **Window** in the overlay picks windowed, borderless fullscreen or exclusive fullscreen, and the choice is saved. Exclusive fullscreen keeps the desktop resolution and refresh rate and minimizes when another app takes focus. In borderless fullscreen on Windows, the taskbar shows together with the buttons that appear when the mouse moves. Icons on the right edge appear with those buttons and open or close **Settings** and the **Log**.
+
+**F12** or **Screenshot** saves the picture as a PNG, without the settings window or any other panel. **Include panels in screenshots** in the overlay adds them.
 
 The key left of **1** (or **Show log** in the overlay) opens the log panel, with a level and text filter. The log is also written to `capture_viewer.log` beside `settings.json`, and the previous run's log is kept as `capture_viewer.previous.log`. Launches with command line options write no log file. Started from a terminal, the app prints its log there too.
 

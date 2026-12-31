@@ -1370,7 +1370,7 @@ static void app_request_hotkey_screenshot(App* app)
         app_show_screenshot_notice(app, "Screenshot failed, see log");
         return;
     }
-    if (render_request_window_screenshot(&app->render, path))
+    if (render_request_window_screenshot(&app->render, path, app->settings.include_panels_in_screenshots))
     {
         LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Screenshot requested: %s", path);
         app->window_needs_redraw = true;
@@ -2329,7 +2329,9 @@ static void app_advance_test_run(App* app, const CaptureFrame* presented_frame)
         seconds_since_open >= (double)options->screenshot_after_seconds)
     {
         // Refused only while an F12 screenshot is in progress. The next iteration asks again.
-        app->window_screenshot_requested = render_request_window_screenshot(&app->render, options->window_screenshot_path);
+        // With the UI whatever the setting says, because this option exists to check it.
+        app->window_screenshot_requested =
+            render_request_window_screenshot(&app->render, options->window_screenshot_path, true);
         app->window_needs_redraw = true;
     }
 
@@ -2433,7 +2435,7 @@ static void app_run_hover_controls_action(App* app)
     switch (action)
     {
     case HOVER_CONTROLS_ACTION_SCREENSHOT:
-        // Hide the bar first, so the screenshot shows the picture and not the button that took it.
+        // Hide the controls first, so a screenshot with panels does not show the button that took it.
         app->hover_controls_until_ns = 0;
         app->window_needs_redraw = true;
         app_request_hotkey_screenshot(app);
