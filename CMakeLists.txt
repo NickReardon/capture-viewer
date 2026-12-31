@@ -243,6 +243,8 @@ add_executable(capture_viewer
     src/diagnostics.h
     src/app_icon_pixels.h
     src/main.c
+    src/notes.c
+    src/notes.h
     src/settings.c
     src/settings.h
     src/ui_backend.cpp
@@ -269,7 +271,7 @@ set_target_properties(capture_viewer PROPERTIES WIN32_EXECUTABLE TRUE)
 
 include(CTest)
 if(BUILD_TESTING)
-    add_executable(capture_viewer_tests tests/test_core.c src/settings.c)
+    add_executable(capture_viewer_tests tests/test_core.c src/notes.c src/settings.c)
     target_link_libraries(capture_viewer_tests PRIVATE capture_viewer_core cimgui cjson capture_viewer_options)
     target_compile_definitions(capture_viewer_tests PRIVATE CAPTURE_VIEWER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data"
         CAPTURE_VIEWER_QUIRKS_FILE="${CMAKE_CURRENT_SOURCE_DIR}/data/quirks.json")

@@ -38,7 +38,17 @@ void settings_set_defaults(Settings* settings)
 
 bool settings_is_panel_open(const Settings* settings, PanelId panel)
 {
-    return panel == PANEL_SETTINGS ? settings->overlay_visible : settings->log_panel_visible;
+    switch (panel)
+    {
+    case PANEL_SETTINGS:
+        return settings->overlay_visible;
+    case PANEL_LOG:
+        return settings->log_panel_visible;
+    case PANEL_NOTES:
+        return settings->notes_panel_visible;
+    default:
+        return false;
+    }
 }
 
 bool settings_has_unkept_panel_open(const Settings* settings)
@@ -1320,6 +1330,7 @@ void settings_store_apply_changes(SettingsStore* store, Settings* settings, cons
         settings->include_panels_in_screenshots != previous->include_panels_in_screenshots ||
         !settings_panels_equal(settings, previous) ||
         (settings->log_panel_visible != previous->log_panel_visible && settings->panels[PANEL_LOG].is_kept_on_screen) ||
+        (settings->notes_panel_visible != previous->notes_panel_visible && settings->panels[PANEL_NOTES].is_kept_on_screen) ||
         SDL_strcmp(settings->screenshot_folder, previous->screenshot_folder) != 0)
     {
         settings_store_mark_dirty(store, now_ns);
@@ -1570,7 +1581,7 @@ static cJSON* settings_profile_to_json(const DeviceProfile* profile)
 }
 
 // One field per panel, so instances that change different panels do not undo each other.
-static const char* const panel_field_keys[PANEL_COUNT] = {"settings_panel", "log_panel"};
+static const char* const panel_field_keys[PANEL_COUNT] = {"settings_panel", "log_panel", "notes_panel"};
 
 static bool settings_panels_to_json(cJSON* root, const Settings* settings)
 {
@@ -1598,6 +1609,28 @@ static bool settings_panels_to_json(cJSON* root, const Settings* settings)
         }
     }
     return true;
+}
+
+// Ceiling: merged as one field, so when two instances pin different notes, the last save's pins win. Upgrade: merge per
+// entry, like profiles.
+static bool settings_notes_keys_to_json(cJSON* root, const char* field, const NotesKey* keys, int count)
+{
+    cJSON* array = cJSON_AddArrayToObject(root, field);
+    for (int index = 0; array != NULL && index < count; ++index)
+    {
+        cJSON* object = cJSON_CreateObject();
+        if (object == NULL || !cJSON_AddItemToArray(array, object))
+        {
+            cJSON_Delete(object);
+            return false;
+        }
+        if (cJSON_AddStringToObject(object, "section", keys[index].section) == NULL ||
+            (keys[index].page[0] != '\0' && cJSON_AddStringToObject(object, "page", keys[index].page) == NULL))
+        {
+            return false;
+        }
+    }
+    return array != NULL;
 }
 
 // Returns the file contents as a tree, freed with cJSON_Delete, or NULL when out of memory.
@@ -1634,7 +1667,9 @@ static cJSON* settings_store_to_tree(const SettingsStore* store, const Settings*
         cJSON_AddBoolToObject(root, "include_prereleases", settings->include_prereleases) != NULL &&
         cJSON_AddStringToObject(root, "newest_release", newest_release) != NULL &&
         cJSON_AddNumberToObject(root, "profile_use_counter", (double)store->use_counter) != NULL;
-    if (!built || !settings_panels_to_json(root, settings))
+    if (!built || !settings_panels_to_json(root, settings) ||
+        !settings_notes_keys_to_json(root, "pinned_notes", store->notes_marks.pins, store->notes_marks.pin_count) ||
+        !settings_notes_keys_to_json(root, "recent_notes", store->notes_marks.recents, store->notes_marks.recent_count))
     {
         goto cleanup;
     }
@@ -1724,6 +1759,22 @@ static bool settings_json_read_number(const cJSON* object, const char* key, doub
     return true;
 }
 
+static void settings_json_read_notes_keys(const cJSON* root, const char* field, NotesKey* keys, int* count, int capacity)
+{
+    const cJSON* object = NULL;
+    cJSON_ArrayForEach(object, cJSON_GetObjectItemCaseSensitive(root, field))
+    {
+        NotesKey key;
+        SDL_zero(key);
+        settings_json_read_string(object, "section", key.section, sizeof(key.section));
+        settings_json_read_string(object, "page", key.page, sizeof(key.page));
+        if (key.section[0] != '\0' && *count < capacity)
+        {
+            keys[(*count)++] = key;
+        }
+    }
+}
+
 static void settings_json_read_panels(const cJSON* root, Settings* settings)
 {
     for (int panel_index = 0; panel_index < PANEL_COUNT; ++panel_index)
@@ -1745,11 +1796,12 @@ static void settings_json_read_panels(const cJSON* root, Settings* settings)
         {
             panel->opacity_percent = (int)opacity_percent;
         }
-        if (panel_index == PANEL_LOG)
+        if (panel_index != PANEL_SETTINGS)
         {
             bool is_open = false;
             settings_json_read_bool(object, "open", &is_open);
-            settings->log_panel_visible = is_open && panel->is_kept_on_screen;
+            bool* is_visible = panel_index == PANEL_LOG ? &settings->log_panel_visible : &settings->notes_panel_visible;
+            *is_visible = is_open && panel->is_kept_on_screen;
         }
         double anchor_x = 0.0;
         double anchor_y = 0.0;
@@ -1934,6 +1986,9 @@ static bool settings_store_from_json(SettingsStore* store, Settings* settings, c
     settings_json_read_string(root, "screenshot_folder", settings->screenshot_folder, sizeof(settings->screenshot_folder));
     settings_json_read_bool(root, "include_panels_in_screenshots", &settings->include_panels_in_screenshots);
     settings_json_read_panels(root, settings);
+    settings_json_read_notes_keys(root, "pinned_notes", store->notes_marks.pins, &store->notes_marks.pin_count, NOTES_PIN_CAPACITY);
+    settings_json_read_notes_keys(root, "recent_notes", store->notes_marks.recents, &store->notes_marks.recent_count,
+                                  NOTES_RECENT_CAPACITY);
     char filter_token[16] = "";
     settings_json_read_string(root, "upscale_filter", filter_token, sizeof(filter_token));
     if (filter_token[0] != '\0' && !settings_parse_filter_token(filter_token, &settings->scaling.filter))
@@ -2272,18 +2327,58 @@ cleanup:
     return merged;
 }
 
-bool settings_store_save(SettingsStore* store, const Settings* settings)
+bool settings_write_file(const char* path, const char* text, size_t length)
 {
-    bool saved = false;
-    bool temporary_created = false;
-    SDL_IOStream* stream = NULL;
-    cJSON* merged = NULL;
-    char* text = NULL;
+    bool is_written = false;
     // Thread IDs are unique across all running processes on Windows and Linux, so instances saving at
     // the same moment never write the same temporary file.
     char temporary_path[SETTINGS_PATH_CAPACITY + 32];
-    SDL_snprintf(temporary_path, sizeof(temporary_path), "%s.%" SDL_PRIu64 ".tmp", store->path,
-                 (Uint64)SDL_GetCurrentThreadID());
+    SDL_snprintf(temporary_path, sizeof(temporary_path), "%s.%" SDL_PRIu64 ".tmp", path, (Uint64)SDL_GetCurrentThreadID());
+    SDL_IOStream* stream = SDL_IOFromFile(temporary_path, "wb");
+    if (stream == NULL)
+    {
+        return false;
+    }
+    // SDL_FlushIO calls fdatasync on POSIX and FlushFileBuffers on Windows (verified in SDL 3.4.20),
+    // so the data is on disk before the rename makes it the real file.
+    if (SDL_WriteIO(stream, text, length) != length || !SDL_FlushIO(stream))
+    {
+        goto cleanup;
+    }
+    const bool is_closed = SDL_CloseIO(stream);
+    stream = NULL;
+    if (!is_closed)
+    {
+        goto cleanup;
+    }
+    // SDL_RenamePath is rename() on POSIX and MoveFileExW(MOVEFILE_REPLACE_EXISTING) on Windows, both
+    // atomic replacements on the same volume.
+    // Ceiling: no directory fsync and no MOVEFILE_WRITE_THROUGH, so after a power loss the rename itself
+    // may be lost and the previous file remains. Upgrade: fsync the directory, or MoveFileExW with
+    // MOVEFILE_WRITE_THROUGH behind a platform check, if losing the last change ever matters.
+    is_written = SDL_RenamePath(temporary_path, path);
+
+cleanup:
+    if (!is_written)
+    {
+        // Closing and removing could replace the error the caller reports.
+        char error[256];
+        SDL_strlcpy(error, SDL_GetError(), sizeof(error));
+        if (stream != NULL)
+        {
+            SDL_CloseIO(stream);
+        }
+        SDL_RemovePath(temporary_path);
+        SDL_SetError("%s", error);
+    }
+    return is_written;
+}
+
+bool settings_store_save(SettingsStore* store, const Settings* settings)
+{
+    bool saved = false;
+    cJSON* merged = NULL;
+    char* text = NULL;
     cJSON* ours = settings_store_to_tree(store, settings);
     // Ceiling: no lock spans the read of the disk file and the rename, so two instances saving within
     // that window (microseconds, and saves are debounced by SETTINGS_SAVE_DELAY_NS) can still drop the
@@ -2295,37 +2390,9 @@ bool settings_store_save(SettingsStore* store, const Settings* settings)
         LOG_ERROR(LOG_CHANNEL_DIAGNOSTICS, "Out of memory writing settings");
         goto cleanup;
     }
-
-    stream = SDL_IOFromFile(temporary_path, "wb");
-    if (stream == NULL)
+    if (!settings_write_file(store->path, text, SDL_strlen(text)))
     {
-        LOG_ERROR(LOG_CHANNEL_DIAGNOSTICS, "Opening %s failed: %s", temporary_path, SDL_GetError());
-        goto cleanup;
-    }
-    temporary_created = true;
-    const size_t length = SDL_strlen(text);
-    // SDL_FlushIO calls fdatasync on POSIX and FlushFileBuffers on Windows (verified in SDL 3.4.20),
-    // so the data is on disk before the rename makes it the settings file.
-    if (SDL_WriteIO(stream, text, length) != length || !SDL_FlushIO(stream))
-    {
-        LOG_ERROR(LOG_CHANNEL_DIAGNOSTICS, "Writing %s failed: %s", temporary_path, SDL_GetError());
-        goto cleanup;
-    }
-    const bool closed = SDL_CloseIO(stream);
-    stream = NULL;
-    if (!closed)
-    {
-        LOG_ERROR(LOG_CHANNEL_DIAGNOSTICS, "Closing %s failed: %s", temporary_path, SDL_GetError());
-        goto cleanup;
-    }
-    // SDL_RenamePath is rename() on POSIX and MoveFileExW(MOVEFILE_REPLACE_EXISTING) on Windows, both
-    // atomic replacements on the same volume.
-    // Ceiling: no directory fsync and no MOVEFILE_WRITE_THROUGH, so after a power loss the rename itself
-    // may be lost and the previous file remains. Upgrade: fsync the directory, or MoveFileExW with
-    // MOVEFILE_WRITE_THROUGH behind a platform check, if losing the last change ever matters.
-    if (!SDL_RenamePath(temporary_path, store->path))
-    {
-        LOG_ERROR(LOG_CHANNEL_DIAGNOSTICS, "Replacing %s failed: %s", store->path, SDL_GetError());
+        LOG_ERROR(LOG_CHANNEL_DIAGNOSTICS, "Writing %s failed: %s", store->path, SDL_GetError());
         goto cleanup;
     }
     saved = true;
@@ -2336,14 +2403,6 @@ bool settings_store_save(SettingsStore* store, const Settings* settings)
     ours = NULL;
 
 cleanup:
-    if (stream != NULL)
-    {
-        SDL_CloseIO(stream);
-    }
-    if (!saved && temporary_created)
-    {
-        SDL_RemovePath(temporary_path);
-    }
     cJSON_free(text);
     cJSON_Delete(merged);
     cJSON_Delete(ours);
@@ -3333,6 +3392,24 @@ static void panel_icon_draw(ImDrawList* draw_list, PanelId icon, ImVec2_c center
             ImDrawList_AddLine(draw_list, start, end, color, thickness, 0);
         }
         break;
+    case PANEL_NOTES: // A page with a folded corner and two lines of text.
+    {
+        const float left = center.x - radius * 0.7f;
+        const float right = center.x + radius * 0.7f;
+        const float fold = radius * 0.55f;
+        const ImVec2_c outline[] = {{left, center.y - radius},         {right - fold, center.y - radius},
+                                    {right, center.y - radius + fold}, {right, center.y + radius},
+                                    {left, center.y + radius}};
+        ImDrawList_AddPolyline(draw_list, outline, (int)SDL_arraysize(outline), color, thickness, ImDrawFlags_Closed);
+        for (int line_index = 0; line_index < 2; ++line_index)
+        {
+            const float y = center.y + ((float)line_index * 0.5f + 0.05f) * radius;
+            const ImVec2_c start = {center.x - radius * 0.35f, y};
+            const ImVec2_c end = {center.x + radius * 0.35f, y};
+            ImDrawList_AddLine(draw_list, start, end, color, thickness, 0);
+        }
+        break;
+    }
     default:
         break;
     }
@@ -3388,6 +3465,7 @@ static bool settings_draw_panel_icons(Settings* settings, float minimum_top)
     {
         panel_icon_button("##Settings", PANEL_SETTINGS, "Settings (F1)", &settings->overlay_visible);
         panel_icon_button("##Log", PANEL_LOG, "Log (the key left of 1)", &settings->log_panel_visible);
+        panel_icon_button("##Notes", PANEL_NOTES, "Notes", &settings->notes_panel_visible);
         is_hovered = igIsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows);
     }
     igEnd();
@@ -3740,6 +3818,474 @@ bool settings_draw_log_panel(Settings* settings, bool controls_are_shown)
         igEndChild();
     }
     return panel_end(settings, PANEL_LOG, false);
+}
+
+// Notes panel (issue #115)
+
+typedef enum NotesDialog
+{
+    NOTES_DIALOG_NONE = 0,
+    NOTES_DIALOG_ADD_SECTION,
+    NOTES_DIALOG_ADD_PAGE,
+    NOTES_DIALOG_RENAME,
+    NOTES_DIALOG_DELETE
+} NotesDialog;
+
+// UI thread only, kept for the session.
+typedef struct NotesPanelSession
+{
+    NotesDialog dialog;
+    bool is_dialog_requested; // Opens it in this draw, outside the lists' ID scopes.
+    NotesKey dialog_key;      // What it acts on. For a new page, its section.
+    char dialog_name[NOTES_NAME_CAPACITY];
+    bool is_name_refused; // Puts the cursor back in the name field.
+    char task_text[1024]; // What is typed in "Add an item".
+    char section[NOTES_NAME_CAPACITY]; // Where "New page" adds one: the section used last.
+} NotesPanelSession;
+
+static NotesPanelSession notes_session;
+
+static void notes_panel_request_dialog(NotesDialog dialog, const NotesKey* key)
+{
+    notes_session.dialog = dialog;
+    notes_session.is_dialog_requested = true;
+    notes_session.dialog_key = *key;
+    const char* name = dialog != NOTES_DIALOG_RENAME ? "" : key->page[0] != '\0' ? key->page : key->section;
+    SDL_strlcpy(notes_session.dialog_name, name, sizeof(notes_session.dialog_name));
+}
+
+// The pin mark and the "..." menu at the right end of a row, for the item just drawn. Changes to the notes go to
+// notes_session or out_pin_change, because the lists are being walked.
+static void notes_panel_draw_row_tools(const Notes* notes, const NotesKey* key, NotesKey* out_pin_change)
+{
+    const float scale = overlay_scale();
+    const ImVec2_c row_min = igGetItemRectMin();
+    const ImVec2_c row_max = igGetItemRectMax();
+    const bool is_pinned = notes_is_pinned(notes, key);
+    const char* menu = "Row menu";
+    if (igIsItemClicked(ImGuiMouseButton_Right))
+    {
+        igOpenPopup_Str(menu, 0);
+    }
+    const float button_width = 24.0f * scale;
+    if (is_pinned)
+    {
+        const float height = row_max.y - row_min.y;
+        const ImVec2_c head = {row_max.x - button_width - 8.0f * scale, row_min.y + height * 0.38f};
+        const ImVec2_c tip = {head.x, row_min.y + height * 0.8f};
+        const ImU32 color = igGetColorU32_Col(ImGuiCol_CheckMark, 1.0f);
+        ImDrawList_AddCircleFilled(igGetWindowDrawList(), head, height * 0.17f, color, 0);
+        ImDrawList_AddLine(igGetWindowDrawList(), head, tip, color, 1.5f * scale, 0);
+    }
+    // Also while the button is held down, or it would vanish before the click ends.
+    const bool is_hovered = igIsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && igIsMouseHoveringRect(row_min, row_max, true);
+    if (is_hovered || igIsPopupOpen_Str(menu, 0))
+    {
+        igSameLine(row_max.x - igGetWindowPos().x - button_width, -1.0f);
+        if (igSmallButton("..."))
+        {
+            igOpenPopup_Str(menu, 0);
+        }
+    }
+    if (igBeginPopup(menu, 0))
+    {
+        if (key->page[0] == '\0' && igMenuItem_Bool("New page", NULL, false, true))
+        {
+            notes_panel_request_dialog(NOTES_DIALOG_ADD_PAGE, key);
+        }
+        if (igMenuItem_Bool("Pin to top", NULL, is_pinned, true))
+        {
+            *out_pin_change = *key;
+        }
+        if (igMenuItem_Bool("Rename", NULL, false, true))
+        {
+            notes_panel_request_dialog(NOTES_DIALOG_RENAME, key);
+        }
+        if (igMenuItem_Bool("Delete", NULL, false, true))
+        {
+            notes_panel_request_dialog(NOTES_DIALOG_DELETE, key);
+        }
+        igEndPopup();
+    }
+}
+
+static NotesKey notes_panel_key(const char* section, const char* page)
+{
+    NotesKey key;
+    SDL_zero(key);
+    SDL_strlcpy(key.section, section, sizeof(key.section));
+    SDL_strlcpy(key.page, page, sizeof(key.page));
+    return key;
+}
+
+// Names go through "%s", because a "##" in a label would hide the rest of it.
+static void notes_panel_draw_lists(Notes* notes)
+{
+    NotesKey page_to_open;
+    NotesKey pin_change;
+    SDL_zero(page_to_open);
+    SDL_zero(pin_change);
+    const ImGuiTreeNodeFlags row_flags = ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_AllowOverlap;
+    const ImGuiTreeNodeFlags page_flags = row_flags | ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
+
+    bool has_recents = false;
+    for (int recent_index = 0; recent_index < notes->marks->recent_count; ++recent_index)
+    {
+        const NotesKey* recent = &notes->marks->recents[recent_index];
+        if (!notes_has_page(notes, recent))
+        {
+            continue; // Gone, or on a drive that is not there now.
+        }
+        if (!has_recents)
+        {
+            igSeparatorText("Recents");
+            has_recents = true;
+        }
+        igPushID_Int(recent_index);
+        igTreeNodeEx_StrStr("##Recent", page_flags, "%s", recent->page);
+        if (igIsItemClicked(ImGuiMouseButton_Left))
+        {
+            page_to_open = *recent;
+        }
+        if (igIsItemHovered(0))
+        {
+            igSetTooltip("In %s", recent->section);
+        }
+        igPopID();
+    }
+
+    igSeparatorText("Sections");
+    for (int section_index = 0; section_index < notes->section_count; ++section_index)
+    {
+        const NotesSection* section = &notes->sections[section_index];
+        const NotesKey section_key = notes_panel_key(section->name, "");
+        igPushID_Str(section->name);
+        const bool is_expanded = igTreeNodeEx_StrStr("##Section", row_flags | ImGuiTreeNodeFlags_DefaultOpen, "%s", section->name);
+        if (igIsItemClicked(ImGuiMouseButton_Left))
+        {
+            SDL_strlcpy(notes_session.section, section->name, sizeof(notes_session.section));
+        }
+        notes_panel_draw_row_tools(notes, &section_key, &pin_change);
+        for (int page_index = 0; is_expanded && page_index < section->page_count; ++page_index)
+        {
+            const NotesKey key = notes_panel_key(section->name, section->pages[page_index]);
+            const bool is_open = notes->text != NULL && SDL_strcmp(notes->open.section, key.section) == 0 &&
+                                 SDL_strcmp(notes->open.page, key.page) == 0;
+            igPushID_Str(key.page);
+            igTreeNodeEx_StrStr("##Page", page_flags | (is_open ? ImGuiTreeNodeFlags_Selected : 0), "%s", key.page);
+            if (igIsItemClicked(ImGuiMouseButton_Left))
+            {
+                page_to_open = key;
+            }
+            notes_panel_draw_row_tools(notes, &key, &pin_change);
+            igPopID();
+        }
+        if (is_expanded)
+        {
+            igTreePop();
+        }
+        igPopID();
+    }
+
+    if (pin_change.section[0] != '\0')
+    {
+        notes_set_pinned(notes, &pin_change, !notes_is_pinned(notes, &pin_change));
+    }
+    if (page_to_open.section[0] != '\0' && notes_open_page(notes, &page_to_open))
+    {
+        SDL_strlcpy(notes_session.section, page_to_open.section, sizeof(notes_session.section));
+    }
+}
+
+// Asks for a name, or whether to delete.
+static void notes_panel_draw_dialog(Notes* notes)
+{
+    const char* id = "Notes dialog";
+    if (notes_session.is_dialog_requested)
+    {
+        notes_session.is_dialog_requested = false;
+        notes->message[0] = '\0';
+        igOpenPopup_Str(id, 0);
+    }
+    if (!igBeginPopup(id, 0))
+    {
+        return;
+    }
+    const NotesKey* key = &notes_session.dialog_key;
+    const bool is_page = key->page[0] != '\0';
+    const char* button = "Add";
+    switch (notes_session.dialog)
+    {
+    case NOTES_DIALOG_ADD_SECTION:
+        igTextUnformatted("New section", NULL);
+        break;
+    case NOTES_DIALOG_ADD_PAGE:
+        igText("New page in %s", key->section);
+        break;
+    case NOTES_DIALOG_RENAME:
+        igText("Rename %s", is_page ? key->page : key->section);
+        button = "Rename";
+        break;
+    default:
+        igText(is_page ? "Delete the page %s?" : "Delete the section %s and its pages?", is_page ? key->page : key->section);
+        igTextDisabled("It moves to the Deleted folder in your notes folder.");
+        button = "Delete";
+        break;
+    }
+    bool is_confirmed = false;
+    if (notes_session.dialog != NOTES_DIALOG_DELETE)
+    {
+        if (igIsWindowAppearing() || notes_session.is_name_refused)
+        {
+            igSetKeyboardFocusHere(0);
+            notes_session.is_name_refused = false;
+        }
+        igSetNextItemWidth(260.0f * overlay_scale());
+        is_confirmed = igInputTextWithHint("##Name", "Name", notes_session.dialog_name, sizeof(notes_session.dialog_name),
+                                           ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll, NULL, NULL);
+    }
+    if (notes->message[0] != '\0')
+    {
+        igTextUnformatted(notes->message, NULL);
+    }
+    is_confirmed = igButton(button, overlay_zero_size) || is_confirmed;
+    igSameLine(0.0f, -1.0f);
+    const bool is_canceled = igButton("Cancel", overlay_zero_size);
+    bool is_done = is_canceled;
+    if (is_confirmed && !is_canceled)
+    {
+        switch (notes_session.dialog)
+        {
+        case NOTES_DIALOG_ADD_SECTION:
+            is_done = notes_add_section(notes, notes_session.dialog_name);
+            break;
+        case NOTES_DIALOG_ADD_PAGE:
+            is_done = notes_add_page(notes, key->section, notes_session.dialog_name);
+            break;
+        case NOTES_DIALOG_RENAME:
+            is_done = notes_rename(notes, key, notes_session.dialog_name);
+            break;
+        default:
+            is_done = notes_delete(notes, key);
+            break;
+        }
+    }
+    if (is_done)
+    {
+        // Cancel leaves the dialog set, like a click beside it, and the panel then drops the message.
+        if (!is_canceled)
+        {
+            notes_session.dialog = NOTES_DIALOG_NONE;
+        }
+        igCloseCurrentPopup();
+    }
+    else
+    {
+        notes_session.is_name_refused = is_confirmed;
+    }
+    igEndPopup();
+}
+
+// Grows the text buffer while typing. When out of memory it keeps the old size, and ImGui cuts the new text to fit.
+static int notes_panel_resize_text(ImGuiInputTextCallbackData* data)
+{
+    Notes* notes = (Notes*)data->UserData;
+    if (data->EventFlag == ImGuiInputTextFlags_CallbackResize)
+    {
+        // ImGui calls this for every edit, also when the text still fits.
+        const size_t needed = (size_t)data->BufTextLen + 1;
+        if (needed > notes->text_capacity)
+        {
+            const size_t capacity = needed * 2; // So typing does not reallocate for every letter.
+            char* grown = (char*)SDL_realloc(notes->text, capacity);
+            if (grown != NULL)
+            {
+                notes->text = grown;
+                notes->text_capacity = capacity;
+            }
+        }
+        data->Buf = notes->text;
+        data->BufSize = (int)notes->text_capacity;
+    }
+    return 0;
+}
+
+// The open page with its task lines as checkboxes and all other lines as plain text.
+// Ceiling: lays out every line on every draw. Upgrade: skip the lines out of view, once someone has thousands.
+static void notes_panel_draw_checklist(Notes* notes)
+{
+    const ImGuiStyle* style = igGetStyle();
+    const ImVec2_c list_size = {0.0f, -(igGetFrameHeight() + style->ItemSpacing.y)};
+    if (igBeginChild_Str("Checklist", list_size, 0, 0))
+    {
+        size_t toggled_position = 0; // The bracket before a mark means 0 is never one.
+        const char* line = notes->text;
+        while (*line != '\0')
+        {
+            const char* line_end = SDL_strchr(line, '\n');
+            const size_t length = line_end != NULL ? (size_t)(line_end - line) : SDL_strlen(line);
+            const size_t position = (size_t)(line - notes->text);
+            NotesTask task;
+            if (notes_parse_task(line, length, &task))
+            {
+                const float indentation = (float)task.indentation * igGetFontSize() * 0.5f;
+                if (task.indentation > 0) // igIndent takes 0 as its default width.
+                {
+                    igIndent(indentation);
+                }
+                igPushID_Int((int)position);
+                bool is_done = task.is_done;
+                bool is_toggled = igCheckbox("##Done", &is_done);
+                igSameLine(0.0f, style->ItemInnerSpacing.x);
+                igAlignTextToFramePadding();
+                igPushStyleColor_Vec4(ImGuiCol_Text, style->Colors[task.is_done ? ImGuiCol_TextDisabled : ImGuiCol_Text]);
+                igTextWrapped("%.*s", (int)(length - task.text_offset), line + task.text_offset);
+                igPopStyleColor(1);
+                is_toggled = igIsItemClicked(ImGuiMouseButton_Left) || is_toggled;
+                igPopID();
+                if (task.indentation > 0)
+                {
+                    igUnindent(indentation);
+                }
+                if (is_toggled)
+                {
+                    toggled_position = position + task.mark_offset;
+                }
+            }
+            else
+            {
+                igTextWrapped("%.*s", (int)length, line);
+            }
+            line += length + (line_end != NULL ? 1 : 0);
+        }
+        if (toggled_position > 0)
+        {
+            notes_toggle_task(notes, toggled_position, SDL_GetTicksNS());
+        }
+    }
+    igEndChild();
+    igSetNextItemWidth(-1.0f);
+    if (igInputTextWithHint("##Add an item", "Add an item", notes_session.task_text, sizeof(notes_session.task_text),
+                            ImGuiInputTextFlags_EnterReturnsTrue, NULL, NULL))
+    {
+        if (notes_add_task(notes, notes_session.task_text, SDL_GetTicksNS()))
+        {
+            notes_session.task_text[0] = '\0';
+        }
+        igSetKeyboardFocusHere(-1); // Enter ends typing. Most lists get more than one item.
+    }
+}
+
+static void notes_panel_draw_page(Notes* notes)
+{
+    const ImVec4_c warning_color = {1.0f, 0.75f, 0.3f, 1.0f};
+    if (notes->save_error[0] != '\0')
+    {
+        igPushStyleColor_Vec4(ImGuiCol_Text, warning_color);
+        igTextWrapped("%s", notes->save_error);
+        igPopStyleColor(1);
+    }
+    if (notes->message[0] != '\0' && notes_session.dialog == NOTES_DIALOG_NONE)
+    {
+        igTextWrapped("%s", notes->message);
+    }
+    if (notes->text == NULL)
+    {
+        igTextDisabled(notes->section_count == 0 ? "Add a section to start, then pages in it." : "Pick a page, or add one.");
+        return;
+    }
+    igText("%s", notes->open.page);
+    igSameLine(0.0f, -1.0f);
+    igTextDisabled("in %s", notes->open.section);
+    if (notes->is_checklist)
+    {
+        notes_panel_draw_checklist(notes);
+        return;
+    }
+    // Escape makes the text field drop everything typed since it was clicked. A new ID ends the typing instead and
+    // keeps the text.
+    if (igIsKeyPressed_Bool(ImGuiKey_Escape, false))
+    {
+        ++notes->text_revision;
+    }
+    igPushID_Int(notes->text_revision); // The field holds its own copy while active, so replaced text needs a new one.
+    const ImVec2_c size = {-1.0f, -1.0f};
+    if (igInputTextMultiline("##Text", notes->text, notes->text_capacity, size,
+                             ImGuiInputTextFlags_WordWrap | ImGuiInputTextFlags_CallbackResize, notes_panel_resize_text, notes))
+    {
+        notes_mark_edited(notes, SDL_GetTicksNS());
+    }
+    igPopID();
+}
+
+bool settings_draw_notes_panel(Settings* settings, Notes* notes, bool controls_are_shown)
+{
+    const float scale = overlay_scale();
+    const ImGuiViewport* viewport = igGetMainViewport();
+    const ImVec2_c size = {viewport->WorkSize.x * 0.5f, viewport->WorkSize.y * 0.55f};
+    const ImVec2_c position = {viewport->WorkPos.x + (viewport->WorkSize.x - size.x) * 0.5f,
+                               viewport->WorkPos.y + (viewport->WorkSize.y - size.y) * 0.5f};
+    if (panel_begin(settings, PANEL_NOTES, "Notes", &settings->notes_panel_visible, position, size, ImGuiWindowFlags_NoCollapse,
+                    controls_are_shown))
+    {
+        panel_draw_keep_controls(settings, PANEL_NOTES);
+        const NotesKey no_key = notes_panel_key("", "");
+        if (igButton("New section", overlay_zero_size))
+        {
+            notes_panel_request_dialog(NOTES_DIALOG_ADD_SECTION, &no_key);
+        }
+        igSameLine(0.0f, -1.0f);
+        // The section used last, or the first one when that is gone.
+        const char* page_section = notes->section_count > 0 ? notes->sections[0].name : "";
+        for (int section_index = 0; section_index < notes->section_count; ++section_index)
+        {
+            const char* wanted = notes_session.section[0] != '\0' ? notes_session.section : notes->open.section;
+            if (SDL_strcmp(notes->sections[section_index].name, wanted) == 0)
+            {
+                page_section = notes->sections[section_index].name;
+            }
+        }
+        igBeginDisabled(notes->section_count == 0);
+        if (igButton("New page", overlay_zero_size))
+        {
+            const NotesKey key = notes_panel_key(page_section, "");
+            notes_panel_request_dialog(NOTES_DIALOG_ADD_PAGE, &key);
+        }
+        igEndDisabled();
+        if (notes->text != NULL)
+        {
+            igSameLine(0.0f, -1.0f);
+            igCheckbox("Checklist", &notes->is_checklist);
+            if (igIsItemHovered(0))
+            {
+                igSetTooltip("Shows lines like \"- [ ] item\" as checkboxes. Turn it off to edit the text.");
+            }
+        }
+
+        const ImVec2_c lists_size = {size.x * 0.32f, 0.0f};
+        const ImVec2_c minimum_size = {120.0f * scale, 0.0f};
+        const ImVec2_c maximum_size = {SDL_max(igGetContentRegionAvail().x - 120.0f * scale, minimum_size.x), SDL_MAX_SINT16};
+        igSetNextWindowSizeConstraints(minimum_size, maximum_size, NULL, NULL);
+        if (igBeginChild_Str("Lists", lists_size, ImGuiChildFlags_Borders | ImGuiChildFlags_ResizeX, 0))
+        {
+            notes_panel_draw_lists(notes);
+        }
+        igEndChild();
+        igSameLine(0.0f, -1.0f);
+        if (igBeginChild_Str("Page", overlay_zero_size, 0, 0))
+        {
+            notes_panel_draw_page(notes);
+        }
+        igEndChild();
+        notes_panel_draw_dialog(notes);
+        if (notes_session.dialog != NOTES_DIALOG_NONE && !igIsPopupOpen_Str("Notes dialog", 0))
+        {
+            // Dismissed. What was wrong with the name does not matter any more.
+            notes_session.dialog = NOTES_DIALOG_NONE;
+            notes->message[0] = '\0';
+        }
+    }
+    return panel_end(settings, PANEL_NOTES, false);
 }
 
 void settings_draw_range_hint(void)
