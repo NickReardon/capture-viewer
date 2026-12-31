@@ -28,6 +28,10 @@ Dear ImGui and cimgui
     Disco Hello, Copyright (c) 2019, 2023 Tristan Grimmer), both under the
     MIT license with the same terms as Dear ImGui's.
 
+Inter and JetBrains Mono (the fonts of the user interface)
+    License: SIL Open Font License 1.1
+    Projects: https://github.com/rsms/inter and https://github.com/JetBrains/JetBrainsMono
+
 AMD FidelityFX Super Resolution 1 (compiled into the app's shaders)
     License: MIT
     Project: https://github.com/GPUOpen-Effects/FidelityFX-FSR

@@ -22,6 +22,7 @@
 // The user's UI scale multiplier, on top of the display's content scale.
 #define UI_SCALE_MIN 0.5f
 #define UI_SCALE_MAX 3.0f
+#define HIDE_BUTTON_IGNORES_MOUSE_MAX_SECONDS 60.0f
 
 // One-shot profile actions from the overlay. settings_store_apply_changes performs and clears them.
 typedef enum ProfileRequest
@@ -46,14 +47,14 @@ typedef enum PanelId
 typedef struct PanelLayout
 {
     bool is_kept_on_screen;
-    int opacity_percent; // While kept and idle. PANEL_OPACITY_MIN_PERCENT to 100.
+    int opacity_percent; // Of the background while kept. PANEL_OPACITY_MIN_PERCENT to 100.
     // Where the user put it. False = the panel's default place.
     bool has_place;
     // Share of the free space left of and above the panel, 0 to 1, so it stays in view and in its corner when
     // the window size changes.
     float anchor_x;
     float anchor_y;
-    float width; // Before UI scaling. 0 = the default size. Unused by panels that fit their content.
+    float width; // Before UI scaling. 0 = the default size.
     float height;
 } PanelLayout;
 
@@ -77,6 +78,7 @@ typedef struct Settings
     bool exclusive_fullscreen;          // Kind used when fullscreen: false = borderless, true = exclusive.
     RenderScaling scaling;              // Upscale filter and FSR 1 sharpness (ADR 0007). Global, not per profile.
     float ui_scale;                     // Multiplier on the display's content scale. 1 = follow the OS.
+    float hide_button_ignores_mouse_seconds; // How long mouse movement does nothing after "Hide". Only in settings.json.
     char screenshot_folder[SCREENSHOT_FOLDER_CAPACITY]; // Empty = settings_default_screenshot_folder.
     bool include_panels_in_screenshots; // Off: F12 saves only the picture, without any ImGui window.
     // Profiles (issue #11). manual_mode, the two overrides, audio_delay_ms and picture above are the live copy
@@ -99,8 +101,8 @@ typedef struct Settings
 
 void settings_set_defaults(Settings* settings);
 bool settings_is_panel_open(const Settings* settings, PanelId panel);
-// Whether an open panel takes input by itself. Kept panels do so only while the hover controls show.
-bool settings_has_unkept_panel_open(const Settings* settings);
+// Whether a panel is open and not hidden. Without the hover controls only the ones kept on screen show.
+bool settings_is_panel_shown(const Settings* settings, PanelId panel, bool controls_are_shown);
 
 // Scale for ImGui sizes and fonts, in window coordinates. display_scale and pixel_density are SDL's for
 // the window: on Windows and X11 the density is 1 and the display scale carries the OS setting, on macOS
@@ -418,6 +420,7 @@ typedef struct OverlayStatus
     bool range_switched_by_detection; // Range detection set Range to Full (ADR 0008). Offers Undo.
     const char* eyedropper_message;   // Result of the last eyedropper click. Empty = none.
     const char* app_version;
+    const char* app_commit; // Short hash, with a + for a build with uncommitted changes.
     const char* available_version;    // A newer release than this build. Empty = none known.
     UpdateState update_state;
     const char* update_error;         // Why the last install failed. Empty = it did not.
@@ -426,19 +429,24 @@ typedef struct OverlayStatus
 } OverlayStatus;
 
 // store is NULL when persistence is off for this launch.
-// The panels take controls_are_shown, whether the hover controls show. A kept panel fades and ignores input
-// without them. They return true while a kept panel is in use (pointed at, typed in or with a menu open), so the
-// caller keeps the controls up.
-bool settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
+// The panels take controls_are_shown, whether the hover controls show. A kept panel ignores input without them. Do not call
+// these for the others then: see settings_is_panel_shown.
+void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
                            const OverlayStatus* status, bool controls_are_shown);
 // The log panel (issue #79): the newest lines from every channel, with level and text filters. Its close
 // button clears settings->log_panel_visible.
-bool settings_draw_log_panel(Settings* settings, bool controls_are_shown);
+void settings_draw_log_panel(Settings* settings, bool controls_are_shown);
 // The notes panel (issue #115): recent pages, sections and their pages on the left, the open page's text on the right.
 // Its close button clears settings->notes_panel_visible.
-bool settings_draw_notes_panel(Settings* settings, Notes* notes, bool controls_are_shown);
+void settings_draw_notes_panel(Settings* settings, Notes* notes, bool controls_are_shown);
 // Offers the newer version, with the overlay hidden too. Closing it clears settings->update_popup_visible.
-void settings_draw_update_popup(Settings* settings, const OverlayStatus* status);
+void settings_draw_update_popup(Settings* settings, const OverlayStatus* status, float bottom_inset);
+// Call after drawing all windows, before igRender. Escape closes the front one that is not kept on screen, unless a list,
+// a text field or the eyedropper had a use for it. Returns whether the UI is in use, also with the mouse resting on it, so
+// the caller keeps the hover controls up.
+bool settings_end_windows(const Settings* settings);
+// Whether something would break off if the windows went away now: typing, dragging, an open list or the eyedropper.
+bool settings_is_ui_busy(const Settings* settings);
 // Shown for a few seconds after range detection switches to full range while the overlay is hidden.
 // Takes no input.
 void settings_draw_range_hint(void);
@@ -450,16 +458,17 @@ void settings_draw_no_signal(const char* detail);
 // A small window in the top or bottom right corner with one line of text and no inputs: the mode notice at
 // the top, the screenshot result at the bottom. window_id must differ per notice. The caller decides how
 // long it shows and calls it between igNewFrame and igRender.
-// top_offset moves a top notice down, below the hover controls while they show.
-void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom, float top_offset);
+// edge_offset moves a notice away from its edge, clear of the hover controls while they show.
+void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom, float edge_offset);
 
-// Hover controls (issue #49): a small bar in the top right corner and a column of panel icons centered on the right
-// edge (issue #111), which show while the mouse moves. The icons and the fullscreen button edit settings directly.
-// The rest are actions for the caller.
+// Hover controls (issue #49): a small bar in the top right corner, a column of panel icons centered on the right
+// edge (issue #111) and "Hide" in the bottom right corner, which show while the mouse moves. The icons and the
+// fullscreen button edit settings directly. The rest are actions for the caller.
 typedef enum HoverControlsAction
 {
     HOVER_CONTROLS_ACTION_NONE,
     HOVER_CONTROLS_ACTION_SCREENSHOT,
+    HOVER_CONTROLS_ACTION_HIDE,
     HOVER_CONTROLS_ACTION_MINIMIZE,
     HOVER_CONTROLS_ACTION_QUIT
 } HoverControlsAction;
@@ -467,9 +476,10 @@ typedef enum HoverControlsAction
 typedef struct HoverControlsResult
 {
     HoverControlsAction action;
-    bool is_hovered; // The mouse is over the bar or the icons, so both stay up.
-    float height;    // Bar height in ImGui units, for notices below it.
+    float top_height;    // Of the bar at the top in ImGui units, for notices below it.
+    float bottom_height; // Of "Hide" and what it stays clear of, for notices above it.
 } HoverControlsResult;
 
-// Minimize and Exit show only in fullscreen, where the window has no title bar.
-HoverControlsResult settings_draw_hover_controls(Settings* settings);
+// Minimize and Exit show only in fullscreen, where the window has no title bar. bottom_inset is the height that the
+// taskbar covers at the bottom of the window.
+HoverControlsResult settings_draw_hover_controls(Settings* settings, float bottom_inset);

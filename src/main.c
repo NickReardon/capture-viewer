@@ -2,6 +2,7 @@
 // The main thread owns events, UI, settings, GPU upload, render and present (ADR 0004).
 
 #include "audio.h"
+#include "build_commit.h"
 #include "capture.h"
 #include "diagnostics.h"
 #include "embedded_files.h"
@@ -15,6 +16,7 @@
 #if defined(_WIN32)
 #include "taskbar.h"
 #endif
+#include "ui.h"
 #include "ui_backend.h"
 #include "update.h"
 
@@ -26,10 +28,6 @@
 #include <SDL3/SDL_main.h>
 
 #include <stdio.h>
-
-
-#define CIMGUI_DEFINE_ENUMS_AND_STRUCTS
-#include "cimgui.h"
 
 typedef struct FrameStatistics
 {
@@ -143,6 +141,7 @@ typedef struct App
     bool is_device_running;  // Between OPENED and the next CLOSED, DEVICE_LOST or OPEN_FAILED.
     bool is_device_closed;   // Nothing open and no open requested, so the camera subsystem may restart.
     bool is_signal_lost;     // The "No signal" screen shows. Also shows while recovery is active.
+    bool keeps_windows_for_screenshot; // Draws the open windows once more without the controls.
     Uint64 signal_lost_ns;
     Uint64 last_frame_ns;    // When the newest frame was ready, or the open when none arrived since.
     // Corner notice after every mode open: resolution, frame rate and format.
@@ -165,17 +164,18 @@ typedef struct App
     Uint64 next_update_check_ns; // SDL_MAX_UINT64 once a check got an answer.
     // Hover controls (issue #49): shown while the mouse moves, until then.
     Uint64 hover_controls_until_ns; // 0 = hidden.
+    Uint64 mouse_ignored_until_ns;  // After "Hide", because the mouse is still moving then. Clicks and keys still work.
     Uint64 last_draw_ns;
     HoverControlsAction hover_controls_action;
 #if defined(_WIN32)
     TaskbarMode taskbar_mode;
+    float mouse_rest_x; // On the desktop. Follows the mouse in steps of MOUSE_REST_DISTANCE.
+    float mouse_rest_y;
 #endif
     UpdateState update_state;
     // UI scale (issue #63). The style before scaling, since ScaleAllSizes multiplies what is there.
     float ui_scale;      // Applied scale, 0 before the first apply.
     ImGuiStyle base_style;
-    ImFont* bitmap_font; // Loaded on first use. Pixel-clean at 13 px only.
-    ImFont* vector_font; // Loaded on first use. Sharp at larger sizes.
 
     // Command line test run.
     const CommandLineOptions* options;
@@ -586,7 +586,7 @@ static void app_apply_window_mode(App* app)
     }
 }
 
-// Sizes and fonts follow the display's content scale times the user's multiplier. Runs between frames
+// Sizes and text follow the display's content scale times the user's multiplier. Runs between frames
 // only: at startup, on a settings change and on SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED.
 static void app_apply_ui_scale(App* app)
 {
@@ -606,28 +606,8 @@ static void app_apply_ui_scale(App* app)
     ImGuiStyle_ScaleAllSizes(style, scale);
     style->FontScaleDpi = scale;
 
-    // Font size in framebuffer pixels decides the font, with the threshold ImGui's AddFontDefault uses.
-    ImGuiIO* io = igGetIO_Nil();
-    const float font_pixels = 13.0f * scale * (pixel_density > 0.0f ? pixel_density : 1.0f);
-    const bool wants_vector = font_pixels >= 15.0f;
-    ImFont** font_slot = wants_vector ? &app->vector_font : &app->bitmap_font;
-    if (*font_slot == NULL)
-    {
-        *font_slot = wants_vector ? ImFontAtlas_AddFontDefaultVector(io->Fonts, NULL)
-                                  : ImFontAtlas_AddFontDefaultBitmap(io->Fonts, NULL);
-    }
-    if (*font_slot != NULL)
-    {
-        io->FontDefault = *font_slot;
-    }
-    else
-    {
-        LOG_WARNING(LOG_CHANNEL_RENDER, "Default %s font failed to load, keeping the current font",
-                    wants_vector ? "vector" : "bitmap");
-    }
-
-    LOG_INFO(LOG_CHANNEL_RENDER, "UI scale %.2f (display %.2f, pixel density %.2f, user %.2f), %s font", scale,
-             display_scale, pixel_density, app->settings.ui_scale, wants_vector ? "vector" : "bitmap");
+    LOG_INFO(LOG_CHANNEL_RENDER, "UI scale %.2f (display %.2f, pixel density %.2f, user %.2f)", scale, display_scale,
+             pixel_density, app->settings.ui_scale);
     app->ui_scale = scale;
     app->window_needs_redraw = true;
 }
@@ -1410,12 +1390,42 @@ static void app_poll_window_screenshot(App* app)
     }
 }
 
-// Whether ImGui windows that take input are showing: a panel, the update popup or the hover controls. Panels kept
-// on screen take input only together with the hover controls, so the cursor hides over them (issue #112).
+// Whether ImGui windows that take input are showing: the hover controls and every open window, which show and hide together.
+// Panels kept on screen stay, but take input only with the rest, so the cursor hides over them (issue #112).
 static bool app_is_ui_interactive(const App* app)
 {
-    return settings_has_unkept_panel_open(&app->settings) || app->settings.update_popup_visible ||
-           app->hover_controls_until_ns != 0;
+    return app->hover_controls_until_ns != 0;
+}
+
+#define HOVER_CONTROLS_NS ((Uint64)2500 * SDL_NS_PER_MS)
+
+// Shows the hover controls and the open windows, or keeps them for longer.
+static void app_show_hover_controls(App* app)
+{
+    if (app->hover_controls_until_ns == 0)
+    {
+        app->window_needs_redraw = true;
+        if (app->imgui_ready && SDL_GetMouseFocus() == app->window)
+        {
+            // ImGui gets no events while hidden. With its old position, a click would press what the mouse was on before.
+            float x = 0.0f;
+            float y = 0.0f;
+            SDL_GetMouseState(&x, &y);
+            ImGuiIO_AddMousePosEvent(igGetIO_Nil(), x, y);
+        }
+    }
+    app->hover_controls_until_ns = SDL_GetTicksNS() + HOVER_CONTROLS_NS;
+    app->mouse_ignored_until_ns = 0;
+}
+
+// For a hotkey. A panel that is open but hidden shows, instead of closing unseen.
+static void app_toggle_panel(App* app, PanelId panel, bool* is_open)
+{
+    *is_open = !settings_is_panel_shown(&app->settings, panel, app_is_ui_interactive(app));
+    if (*is_open && !app->settings.panels[panel].is_kept_on_screen)
+    {
+        app_show_hover_controls(app);
+    }
 }
 
 static void app_handle_key(App* app, const SDL_KeyboardEvent* key)
@@ -1430,12 +1440,12 @@ static void app_handle_key(App* app, const SDL_KeyboardEvent* key)
     }
     else if (key->key == SDLK_F1)
     {
-        app->settings.overlay_visible = !app->settings.overlay_visible;
+        app_toggle_panel(app, PANEL_SETTINGS, &app->settings.overlay_visible);
     }
     else if (key->scancode == SDL_SCANCODE_GRAVE && !(app->imgui_ready && igGetIO_Nil()->WantTextInput))
     {
         // By position, the key left of 1, as in games, whatever character the layout puts there.
-        app->settings.log_panel_visible = !app->settings.log_panel_visible;
+        app_toggle_panel(app, PANEL_LOG, &app->settings.log_panel_visible);
     }
     else if (key->key == SDLK_F11 || (key->key == SDLK_RETURN && (key->mod & SDL_KMOD_ALT) != 0))
     {
@@ -1448,7 +1458,6 @@ static void app_handle_key(App* app, const SDL_KeyboardEvent* key)
 }
 
 #define IDLE_PANEL_REDRAW_NS ((Uint64)250 * SDL_NS_PER_MS)
-#define HOVER_CONTROLS_NS ((Uint64)2500 * SDL_NS_PER_MS)
 
 // The cursor shows only with the overlay or the hover controls, so it does not sit over the game.
 static void app_update_cursor(App* app)
@@ -1487,17 +1496,22 @@ static void app_update_cursor(App* app)
 }
 
 #if defined(_WIN32)
+// The only kind of window that the taskbar can cover a part of.
+static bool app_is_borderless_fullscreen(const App* app)
+{
+    return (SDL_GetWindowFlags(app->window) & SDL_WINDOW_FULLSCREEN) != 0 && !app->settings.exclusive_fullscreen;
+}
+
 // The taskbar shows over borderless fullscreen together with the hover controls (issue #106).
 // Ceiling: Windows only. Upgrade: a Linux desktop's own way to raise its panel, if one turns up.
 static void app_update_taskbar(App* app)
 {
-    const SDL_WindowFlags flags = SDL_GetWindowFlags(app->window);
     TaskbarMode mode = app->taskbar_mode;
-    if ((flags & SDL_WINDOW_FULLSCREEN) == 0 || app->settings.exclusive_fullscreen)
+    if (!app_is_borderless_fullscreen(app))
     {
         mode = TASKBAR_MODE_AUTOMATIC;
     }
-    else if ((flags & SDL_WINDOW_INPUT_FOCUS) == 0)
+    else if ((SDL_GetWindowFlags(app->window) & SDL_WINDOW_INPUT_FOCUS) == 0)
     {
         // Another window or the taskbar itself has focus. Windows would not cover the taskbar now, and covering it
         // would be wrong over another app, so the mode waits for focus.
@@ -1516,7 +1530,48 @@ static void app_update_taskbar(App* app)
         taskbar_set_mode(app->window, mode);
     }
 }
+
+// Less movement than this is a mouse that rests, in pixels of the desktop.
+#define MOUSE_REST_DISTANCE 12.0f
+
+// Whether the mouse is away from its resting place, which becomes the place where it is now.
+static bool app_take_mouse_movement(App* app)
+{
+    float x = 0.0f;
+    float y = 0.0f;
+    SDL_GetGlobalMouseState(&x, &y);
+    if (SDL_fabsf(x - app->mouse_rest_x) < MOUSE_REST_DISTANCE && SDL_fabsf(y - app->mouse_rest_y) < MOUSE_REST_DISTANCE)
+    {
+        return false;
+    }
+    app->mouse_rest_x = x;
+    app->mouse_rest_y = y;
+    return true;
+}
+
+// The window gets no mouse events from the taskbar, so this keeps the controls up while the mouse moves there. A mouse
+// that rests there lets them hide with the taskbar. Runs in every loop.
+static void app_follow_mouse_on_taskbar(App* app)
+{
+    if (app->hover_controls_until_ns != 0 && app_take_mouse_movement(app) && app_is_borderless_fullscreen(app) &&
+        taskbar_is_mouse_over(app->window))
+    {
+        app_show_hover_controls(app);
+    }
+}
 #endif
+
+// Whether a mouse event may show the controls. While they are hidden, a nudge does not. Neither does the event that
+// Windows sends without any movement when the window covers the taskbar under the mouse.
+static bool app_is_mouse_moving(App* app)
+{
+#if defined(_WIN32)
+    return app->hover_controls_until_ns != 0 || app_take_mouse_movement(app);
+#else
+    (void)app;
+    return true;
+#endif
+}
 
 static void app_handle_event(App* app, const SDL_Event* event)
 {
@@ -1550,9 +1605,14 @@ static void app_handle_event(App* app, const SDL_Event* event)
         LOG_VERBOSE(LOG_CHANNEL_DIAGNOSTICS, "Window event 0x%x", (unsigned)event->type);
         break;
     case SDL_EVENT_KEY_DOWN:
+        if (app_is_ui_interactive(app))
+        {
+            app_show_hover_controls(app); // For using the windows with the keyboard alone.
+        }
         app_handle_key(app, &event->key);
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        app_show_hover_controls(app);
         if (app->settings.eyedropper_active && event->button.button == SDL_BUTTON_LEFT)
         {
             const bool imgui_has_input = app->imgui_ready && app_is_ui_interactive(app);
@@ -1563,15 +1623,21 @@ static void app_handle_event(App* app, const SDL_Event* event)
         }
         break;
     case SDL_EVENT_MOUSE_MOTION:
-        if (app->hover_controls_until_ns == 0)
+        if (SDL_GetTicksNS() >= app->mouse_ignored_until_ns && app_is_mouse_moving(app))
         {
-            app->window_needs_redraw = true;
+            app_show_hover_controls(app);
         }
-        app->hover_controls_until_ns = SDL_GetTicksNS() + HOVER_CONTROLS_NS;
         break;
     case SDL_EVENT_WINDOW_MOUSE_LEAVE:
-        // A text field in a panel kept on screen would stop taking keys, so typing holds the controls.
-        if (app->hover_controls_until_ns != 0 && !(app->imgui_ready && igGetIO_Nil()->WantTextInput))
+#if defined(_WIN32)
+        // Still over the window's place, and the taskbar goes together with the controls.
+        if (app_is_borderless_fullscreen(app) && taskbar_is_mouse_over(app->window))
+        {
+            break;
+        }
+#endif
+        // The windows go with the controls, but not from under someone who types or drags.
+        if (app->hover_controls_until_ns != 0 && !(app->imgui_ready && settings_is_ui_busy(&app->settings)))
         {
             app->hover_controls_until_ns = 1; // Expires on the next check.
         }
@@ -1823,6 +1889,7 @@ static void app_finish_update_check(App* app, const UpdateCheckResult* result)
     LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Version %s is available, this is %s", newest, CAPTURE_VIEWER_VERSION);
     SDL_snprintf(app->update_check_message, sizeof(app->update_check_message), "Version %s is available.", newest);
     app->settings.update_popup_visible = true;
+    app_show_hover_controls(app); // Seen once, even if nobody moves the mouse.
 }
 
 static void app_advance_update_check(App* app)
@@ -1856,6 +1923,24 @@ static void app_advance_update_check(App* app)
     }
 }
 
+// The height that the taskbar covers at the bottom of the window while the hover controls show, in window units.
+static float app_get_taskbar_height(const App* app)
+{
+#if defined(_WIN32)
+    SDL_Rect bounds;
+    SDL_Rect usable_bounds;
+    const SDL_DisplayID display = SDL_GetDisplayForWindow(app->window);
+    if (app_is_borderless_fullscreen(app) && SDL_GetDisplayBounds(display, &bounds) &&
+        SDL_GetDisplayUsableBounds(display, &usable_bounds))
+    {
+        return (float)SDL_max(bounds.y + bounds.h - usable_bounds.y - usable_bounds.h, 0);
+    }
+#else
+    (void)app;
+#endif
+    return 0.0f;
+}
+
 static bool app_draw(App* app)
 {
     ColorRange range;
@@ -1865,7 +1950,15 @@ static bool app_draw(App* app)
     const RenderOverlay overlay = {app_overlay_prepare, app_overlay_draw};
     const bool draw_mode_notice = app->mode_notice_until_ns != 0 && SDL_GetTicksNS() < app->mode_notice_until_ns;
     // Kept out of scripted screenshots so they show only the picture.
-    const bool draw_range_hint = !app->settings.overlay_visible && app->range_switched_by_detection &&
+    const bool draw_hover_controls = app->hover_controls_until_ns != 0;
+    // A scripted window screenshot shows the open windows, but not the controls.
+    const bool shows_windows =
+        draw_hover_controls || app->keeps_windows_for_screenshot || app->options->window_screenshot_path[0] != '\0';
+    const bool draw_settings = settings_is_panel_shown(&app->settings, PANEL_SETTINGS, shows_windows);
+    const bool draw_log = settings_is_panel_shown(&app->settings, PANEL_LOG, shows_windows);
+    const bool draw_notes = settings_is_panel_shown(&app->settings, PANEL_NOTES, shows_windows);
+    const bool draw_update_popup = app->settings.update_popup_visible && shows_windows;
+    const bool draw_range_hint = !draw_settings && app->range_switched_by_detection &&
                                  SDL_GetTicksNS() < app->range_switch_hint_until_ns && app->options->screenshot_path[0] == '\0';
     if (draw_range_hint && !app->range_switch_hint_logged)
     {
@@ -1879,13 +1972,11 @@ static bool app_draw(App* app)
         update_format_version(&app->store.newest_release, available_version, sizeof(available_version));
     }
     const bool draw_no_signal = app->is_signal_lost || app->recovery.is_active;
-    const bool draw_hover_controls = app->hover_controls_until_ns != 0;
-    bool is_kept_panel_in_use = false;
-    const bool draw_overlay = app->settings.overlay_visible || app->settings.log_panel_visible ||
-                              app->settings.notes_panel_visible || draw_range_hint ||
-                              draw_screenshot_notice || app->settings.update_popup_visible || draw_mode_notice || draw_no_signal || draw_hover_controls;
+    const bool draw_overlay = draw_settings || draw_log || draw_notes || draw_update_popup || draw_range_hint ||
+                              draw_screenshot_notice || draw_mode_notice || draw_no_signal || draw_hover_controls;
     app->last_draw_ns = SDL_GetTicksNS();
     PROFILE_ZONE_BEGIN(overlay_zone, "Build overlay");
+    const float taskbar_height = draw_hover_controls ? app_get_taskbar_height(app) : 0.0f;
     if (draw_overlay)
     {
         ui_backend_new_frame();
@@ -1905,7 +1996,7 @@ static bool app_draw(App* app)
         }
         settings_draw_no_signal(detail);
     }
-    if (app->settings.overlay_visible || app->settings.update_popup_visible)
+    if (draw_settings || draw_update_popup)
     {
         OverlayStatus status;
         SDL_zero(status);
@@ -1932,50 +2023,45 @@ static bool app_draw(App* app)
         status.range_switched_by_detection = app->range_switched_by_detection;
         status.eyedropper_message = app->eyedropper_message;
         status.app_version = CAPTURE_VIEWER_VERSION;
+        status.app_commit = CAPTURE_VIEWER_COMMIT;
         status.available_version = available_version;
         status.update_state = app->update_state;
         status.update_error = app->update_error;
         status.is_checking_for_updates = update_check_is_running();
         status.update_check_message = app->update_check_message;
-        if (app->settings.overlay_visible)
+        if (draw_settings)
         {
-            is_kept_panel_in_use = settings_draw_overlay(&app->settings, &app->catalog, app->store.path[0] != '\0' ? &app->store : NULL,
-                                                         &status, draw_hover_controls);
+            settings_draw_overlay(&app->settings, &app->catalog, app->store.path[0] != '\0' ? &app->store : NULL, &status,
+                                  shows_windows);
         }
-        if (app->settings.update_popup_visible)
+        if (draw_update_popup)
         {
-            settings_draw_update_popup(&app->settings, &status);
+            settings_draw_update_popup(&app->settings, &status, taskbar_height);
         }
     }
-    if (app->settings.log_panel_visible)
+    if (draw_log)
     {
-        is_kept_panel_in_use = settings_draw_log_panel(&app->settings, draw_hover_controls) || is_kept_panel_in_use;
+        settings_draw_log_panel(&app->settings, shows_windows);
     }
-    if (app->settings.notes_panel_visible)
+    if (draw_notes)
     {
-        is_kept_panel_in_use = settings_draw_notes_panel(&app->settings, &app->notes, draw_hover_controls) || is_kept_panel_in_use;
-    }
-    if (is_kept_panel_in_use && draw_hover_controls)
-    {
-        app->hover_controls_until_ns = SDL_GetTicksNS() + HOVER_CONTROLS_NS;
+        settings_draw_notes_panel(&app->settings, &app->notes, shows_windows);
     }
     if (draw_range_hint)
     {
         settings_draw_range_hint();
     }
     float top_right_offset = 0.0f;
+    float bottom_right_offset = 0.0f;
     if (draw_hover_controls)
     {
-        const HoverControlsResult result = settings_draw_hover_controls(&app->settings);
-        if (result.is_hovered)
-        {
-            app->hover_controls_until_ns = SDL_GetTicksNS() + HOVER_CONTROLS_NS;
-        }
+        const HoverControlsResult result = settings_draw_hover_controls(&app->settings, taskbar_height);
         if (result.action != HOVER_CONTROLS_ACTION_NONE)
         {
             app->hover_controls_action = result.action;
         }
-        top_right_offset = result.height;
+        top_right_offset = result.top_height;
+        bottom_right_offset = result.bottom_height;
     }
     if (draw_mode_notice)
     {
@@ -1983,10 +2069,17 @@ static bool app_draw(App* app)
     }
     if (draw_screenshot_notice)
     {
-        settings_draw_corner_notice("Screenshot notice", app->screenshot_notice, true, 0.0f);
+        settings_draw_corner_notice("Screenshot notice", app->screenshot_notice, true, bottom_right_offset);
     }
     if (draw_overlay)
     {
+        const bool is_in_use = settings_end_windows(&app->settings);
+        // Without a video device there is no picture to clear, and an empty window would tell nothing.
+        const bool is_waiting_for_device = app->settings.overlay_visible && app->settings.camera_id == 0;
+        if (draw_hover_controls && (is_in_use || is_waiting_for_device))
+        {
+            app_show_hover_controls(app);
+        }
         igRender();
     }
     PROFILE_ZONE_END(overlay_zone);
@@ -2000,6 +2093,7 @@ static bool app_draw(App* app)
     {
         return true;
     }
+    app->keeps_windows_for_screenshot = false;
     if (result == RENDER_RESULT_PRESENTED)
     {
         PROFILE_FRAME_MARK();
@@ -2025,12 +2119,9 @@ static bool app_init_imgui(App* app)
     ImGuiIO* io = igGetIO_Nil();
     io->IniFilename = NULL;
     io->ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    igStyleColorsDark(NULL);
-    ImGuiStyle* style = igGetStyle();
-    style->WindowRounding = 6.0f;
-    style->FrameRounding = 4.0f;
-    style->WindowBorderSize = 0.0f;
-    app->base_style = *style;
+    ui_apply_theme(igGetStyle());
+    app->base_style = *igGetStyle();
+    ui_load_fonts();
     if (!ui_backend_init(app->window, app->render.device, render_swapchain_format(&app->render)))
     {
         LOG_ERROR(LOG_CHANNEL_RENDER, "ImGui backend init failed");
@@ -2111,8 +2202,8 @@ static void app_shutdown(App* app)
 static bool app_init(App* app)
 {
     SDL_SetAppMetadata("Capture Viewer", CAPTURE_VIEWER_VERSION, "com.capture-viewer.app");
-    LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Capture Viewer %s, settings folder '%s'", CAPTURE_VIEWER_VERSION,
-             CAPTURE_VIEWER_PREFERENCES_FOLDER);
+    LOG_INFO(LOG_CHANNEL_DIAGNOSTICS, "Capture Viewer %s, settings folder '%s', commit %s", CAPTURE_VIEWER_VERSION,
+             CAPTURE_VIEWER_PREFERENCES_FOLDER, CAPTURE_VIEWER_COMMIT);
     // Ask for 10 ms audio device buffers. SDL treats this as a request, the driver may round it.
     SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "480");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_CAMERA))
@@ -2192,6 +2283,10 @@ static bool app_init(App* app)
     app->camera_catalog_dirty = true;
     app->audio_catalog_dirty = true;
     app->window_needs_redraw = true;
+    if (settings_is_panel_shown(&app->settings, PANEL_SETTINGS, true) && !app->settings.panels[PANEL_SETTINGS].is_kept_on_screen)
+    {
+        app_show_hover_controls(app); // The settings open on start.
+    }
     app->running = true;
     return true;
 
@@ -2490,8 +2585,15 @@ static void app_run_hover_controls_action(App* app)
     case HOVER_CONTROLS_ACTION_SCREENSHOT:
         // Hide the controls first, so a screenshot with panels does not show the button that took it.
         app->hover_controls_until_ns = 0;
+        app->keeps_windows_for_screenshot = app->settings.include_panels_in_screenshots;
         app->window_needs_redraw = true;
         app_request_hotkey_screenshot(app);
+        break;
+    case HOVER_CONTROLS_ACTION_HIDE:
+        app->hover_controls_until_ns = 0;
+        app->mouse_ignored_until_ns =
+            SDL_GetTicksNS() + (Uint64)((double)app->settings.hide_button_ignores_mouse_seconds * (double)SDL_NS_PER_SECOND);
+        app->window_needs_redraw = true;
         break;
     case HOVER_CONTROLS_ACTION_MINIMIZE:
         app->hover_controls_until_ns = 0;
@@ -2608,11 +2710,7 @@ static void app_run(App* app)
         }
 
 #if defined(_WIN32)
-        if (app->hover_controls_until_ns != 0 && SDL_GetTicksNS() >= app->hover_controls_until_ns &&
-            app->taskbar_mode == TASKBAR_MODE_SHOWN && taskbar_is_mouse_over(app->window))
-        {
-            app->hover_controls_until_ns = SDL_GetTicksNS() + HOVER_CONTROLS_NS;
-        }
+        app_follow_mouse_on_taskbar(app);
 #endif
         if (app->hover_controls_until_ns != 0 && SDL_GetTicksNS() >= app->hover_controls_until_ns)
         {
@@ -2633,7 +2731,9 @@ static void app_run(App* app)
             continue;
         }
         // Keeps an idle panel's text current when no frames arrive to draw it with.
-        if ((app->settings.overlay_visible || app->settings.log_panel_visible || app->settings.notes_panel_visible) &&
+        if ((settings_is_panel_shown(&app->settings, PANEL_SETTINGS, false) ||
+             settings_is_panel_shown(&app->settings, PANEL_LOG, false) ||
+             settings_is_panel_shown(&app->settings, PANEL_NOTES, false)) &&
             SDL_GetTicksNS() - app->last_draw_ns >= IDLE_PANEL_REDRAW_NS)
         {
             app->window_needs_redraw = true;

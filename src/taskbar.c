@@ -102,6 +102,13 @@ bool taskbar_set_mode(SDL_Window* window, TaskbarMode mode)
     return true;
 }
 
+// Whether a point is on the part of its monitor that the taskbar takes.
+static bool taskbar_is_in_strip(POINT point)
+{
+    MONITORINFO monitor = {.cbSize = sizeof(monitor)};
+    return GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST), &monitor) && !PtInRect(&monitor.rcWork, point);
+}
+
 bool taskbar_is_mouse_over(SDL_Window* window)
 {
     const HWND handle = taskbar_window_handle(window);
@@ -115,6 +122,12 @@ bool taskbar_is_mouse_over(SDL_Window* window)
     if (target == NULL)
     {
         return false;
+    }
+    // Another app's overlay can lie over the taskbar and be the window at the mouse. Where the viewer's own window is
+    // there, no taskbar shows.
+    if (target != handle && taskbar_is_in_strip(mouse))
+    {
+        return true;
     }
     wchar_t class_name[64] = L"";
     GetClassNameW(target, class_name, (int)SDL_arraysize(class_name));

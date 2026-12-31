@@ -124,6 +124,8 @@ set(license_files
     "Dear ImGui|${cimgui_SOURCE_DIR}/imgui/LICENSE.txt"
     "cimgui|${cimgui_SOURCE_DIR}/LICENSE"
     "FSR 1|${CMAKE_CURRENT_SOURCE_DIR}/shaders/third_party/ffx/LICENSE.txt"
+    "Inter|${CMAKE_CURRENT_SOURCE_DIR}/data/fonts/Inter-LICENSE.txt"
+    "JetBrains Mono|${CMAKE_CURRENT_SOURCE_DIR}/data/fonts/JetBrainsMono-LICENSE.txt"
 )
 
 # vcpkg's copyright file for SDL 3 holds whole headers whose license is a comment inside them, each after a
@@ -201,6 +203,24 @@ string(APPEND embedded_source "\nconst EmbeddedLicense embedded_licenses[] = {\n
     "const int embedded_license_count = ${license_index};\n")
 file(CONFIGURE OUTPUT embedded_files.c CONTENT "${embedded_source}" @ONLY)
 
+# The fonts of the user interface, in a file of their own because they are large and hardly ever change.
+set(font_files
+    "embedded_font_text|Inter-Regular.ttf"
+    "embedded_font_title|Inter-SemiBold.ttf"
+    "embedded_font_monospace|JetBrainsMono-Regular.ttf"
+)
+set(embedded_font_source "// Written by CMakeLists.txt.\n#include \"embedded_files.h\"\n")
+foreach(entry IN LISTS font_files)
+    string(REPLACE "|" ";" entry "${entry}")
+    list(GET entry 0 font_variable)
+    list(GET entry 1 font_file)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS data/fonts/${font_file})
+    append_embedded_file(embedded_font_source "static " ${font_variable}_data ${CMAKE_CURRENT_SOURCE_DIR}/data/fonts/${font_file})
+    string(APPEND embedded_font_source "const EmbeddedFont ${font_variable} = "
+        "{\"${font_file}\", ${font_variable}_data, (int)sizeof(${font_variable}_data) - 1};\n")
+endforeach()
+file(CONFIGURE OUTPUT embedded_fonts.c CONTENT "${embedded_font_source}" @ONLY)
+
 # Core: everything except the entry point and UI, so tests link the same code the app runs.
 
 add_library(capture_viewer_core STATIC
@@ -209,6 +229,7 @@ add_library(capture_viewer_core STATIC
     src/capture.c
     src/capture.h
     ${CMAKE_CURRENT_BINARY_DIR}/embedded_files.c
+    ${CMAKE_CURRENT_BINARY_DIR}/embedded_fonts.c
     src/embedded_files.h
     src/log.c
     src/log.h
@@ -247,12 +268,22 @@ add_executable(capture_viewer
     src/notes.h
     src/settings.c
     src/settings.h
+    src/ui.c
+    src/ui.h
     src/ui_backend.cpp
     src/ui_backend.h
 )
 target_link_libraries(capture_viewer PRIVATE capture_viewer_core cimgui cjson capture_viewer_options)
 target_compile_definitions(capture_viewer PRIVATE CAPTURE_VIEWER_VERSION="${PROJECT_VERSION}"
     CAPTURE_VIEWER_VERSION_NUMBERS=${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},0)
+set(build_commit_header ${CMAKE_CURRENT_BINARY_DIR}/generated/build_commit.h)
+add_custom_target(capture_viewer_build_commit
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR} -DHEADER=${build_commit_header}
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/write_build_commit.cmake
+    BYPRODUCTS ${build_commit_header}
+    VERBATIM)
+add_dependencies(capture_viewer capture_viewer_build_commit)
+target_include_directories(capture_viewer PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 if(WIN32)
     # MiniDumpWriteDump for the crash dump in diagnostics.c, and hashes and signatures in install.c. Part of Windows,
     # not third-party dependencies.
@@ -271,7 +302,7 @@ set_target_properties(capture_viewer PROPERTIES WIN32_EXECUTABLE TRUE)
 
 include(CTest)
 if(BUILD_TESTING)
-    add_executable(capture_viewer_tests tests/test_core.c src/notes.c src/settings.c)
+    add_executable(capture_viewer_tests tests/test_core.c src/notes.c src/settings.c src/ui.c)
     target_link_libraries(capture_viewer_tests PRIVATE capture_viewer_core cimgui cjson capture_viewer_options)
     target_compile_definitions(capture_viewer_tests PRIVATE CAPTURE_VIEWER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data"
         CAPTURE_VIEWER_QUIRKS_FILE="${CMAKE_CURRENT_SOURCE_DIR}/data/quirks.json")

@@ -1028,6 +1028,7 @@ static void test_settings_round_trip(void)
     settings.fullscreen = true;
     settings.exclusive_fullscreen = true;
     settings.ui_scale = 1.5f;
+    settings.hide_button_ignores_mouse_seconds = 1.25f;
     settings.check_for_updates = false;
     settings.include_prereleases = true;
     settings.include_panels_in_screenshots = true;
@@ -1097,6 +1098,7 @@ static void test_settings_round_trip(void)
     EXPECT_TRUE(!loaded.audio_input_follows_camera && !loaded.overlay_visible);
     EXPECT_TRUE(loaded.fullscreen && loaded.exclusive_fullscreen);
     EXPECT_NEAR(loaded.ui_scale, 1.5, 1e-6);
+    EXPECT_NEAR(loaded.hide_button_ignores_mouse_seconds, 1.25, 1e-6);
     EXPECT_TRUE(!loaded.check_for_updates && loaded.include_prereleases);
     EXPECT_TRUE(loaded.include_panels_in_screenshots);
     const PanelLayout* log_layout = &loaded.panels[PANEL_LOG];
@@ -1108,9 +1110,10 @@ static void test_settings_round_trip(void)
     EXPECT_TRUE(!loaded.notes_panel_visible && marks->pin_count == 2 && marks->recent_count == 1);
     EXPECT_TRUE(SDL_strcmp(marks->pins[0].section, "Zelda") == 0 && marks->pins[0].page[0] == '\0');
     EXPECT_TRUE(SDL_strcmp(marks->pins[1].page, "Shrines") == 0 && SDL_strcmp(marks->recents[0].page, "Shrines") == 0);
-    EXPECT_TRUE(!settings_has_unkept_panel_open(&loaded)); // The log is kept and the settings window is closed.
+    // The log is kept, the settings window is closed. An unkept panel shows only with the hover controls.
+    EXPECT_TRUE(settings_is_panel_shown(&loaded, PANEL_LOG, false) && !settings_is_panel_shown(&loaded, PANEL_SETTINGS, true));
     loaded.panels[PANEL_LOG].is_kept_on_screen = false;
-    EXPECT_TRUE(settings_has_unkept_panel_open(&loaded));
+    EXPECT_TRUE(!settings_is_panel_shown(&loaded, PANEL_LOG, false) && settings_is_panel_shown(&loaded, PANEL_LOG, true));
     EXPECT_TRUE(update_compare_versions(&loaded_store.newest_release, &(ReleaseVersion){1, 20, 3}) == 0);
     EXPECT_TRUE(SDL_strcmp(loaded.screenshot_folder, "D:/Shots") == 0);
     EXPECT_TRUE(loaded.scaling.filter == RENDER_FILTER_FSR1 && loaded.scaling.fit_mode == RENDER_FIT_MODE_INTEGER);
@@ -1453,7 +1456,8 @@ static void test_settings_corrupt_and_interrupted_files(void)
     settings_store_free(&store);
 
     // Valid JSON with bad fields: those fields keep defaults, the rest loads, the file is not moved.
-    EXPECT_TRUE(write_text_file(path, "{\"video_device\": 5, \"overlay_visible\": false, \"profiles\": ["
+    EXPECT_TRUE(write_text_file(path, "{\"video_device\": 5, \"overlay_visible\": false, "
+                                      "\"hide_button_ignores_mouse_seconds\": -1, \"profiles\": ["
                                       "{\"name\": \"A\", \"device\": \"Dev\", \"range\": \"sideways\", \"matrix\": \"709\","
                                       " \"audio_delay_ms\": 9000, \"mode\": {\"width\": 1920}},"
                                       " 42]}"));
@@ -1461,6 +1465,7 @@ static void test_settings_corrupt_and_interrupted_files(void)
     settings_store_init(&store, path);
     settings_set_defaults(&settings);
     EXPECT_TRUE(settings_store_load(&store, &settings));
+    EXPECT_NEAR(settings.hide_button_ignores_mouse_seconds, 3.5, 1e-6);
     EXPECT_TRUE(!path_exists(backup_path));
     EXPECT_TRUE(store.video_device_name[0] == '\0' && !settings.overlay_visible);
     EXPECT_TRUE(store.profile_count == 1);
@@ -2212,12 +2217,26 @@ static bool embedded_licenses_contain(const char* text)
 }
 
 // What the licenses ask to ship with the software, without the source code vcpkg adds to SDL's (issue #101).
+// Fonts go from data/fonts through CMakeLists.txt into the executable byte by byte.
+static void test_embedded_fonts(void)
+{
+    const EmbeddedFont* const fonts[] = {&embedded_font_text, &embedded_font_title, &embedded_font_monospace};
+    const char true_type_start[] = {0, 1, 0, 0};
+    for (size_t font_index = 0; font_index < SDL_arraysize(fonts); ++font_index)
+    {
+        EXPECT_TRUE(fonts[font_index]->size > 100000);
+        EXPECT_TRUE(SDL_memcmp(fonts[font_index]->data, true_type_start, sizeof(true_type_start)) == 0);
+    }
+}
+
 static void test_embedded_licenses(void)
 {
     EXPECT_TRUE(embedded_license_count >= 2);
     EXPECT_TRUE(SDL_strcmp(embedded_licenses[0].name, "Capture Viewer") == 0);
     EXPECT_TRUE(embedded_licenses_contain("Permission is hereby granted"));
     EXPECT_TRUE(embedded_licenses_contain("releases/tag/ffmpeg-"));
+    EXPECT_TRUE(embedded_licenses_contain("The Inter Project Authors"));
+    EXPECT_TRUE(embedded_licenses_contain("The JetBrains Mono Project Authors"));
     EXPECT_TRUE(!embedded_licenses_contain("#ifndef"));
     EXPECT_TRUE(!embedded_licenses_contain("#define"));
     for (int index = 0; index < embedded_license_count; ++index)
@@ -2398,6 +2417,7 @@ int main(int argc, char* argv[])
     test_settings_profiles();
     test_device_quirks();
     test_embedded_licenses();
+    test_embedded_fonts();
     test_replay_still();
     test_jpeg_quantization();
     test_replay_timing_helpers();

@@ -4,6 +4,7 @@
 #include "embedded_files.h"
 #include "log.h"
 #include "render.h"
+#include "ui.h"
 
 #include <SDL3/SDL.h>
 
@@ -12,9 +13,6 @@
 #endif
 
 #include <cjson/cJSON.h>
-
-#define CIMGUI_DEFINE_ENUMS_AND_STRUCTS
-#include "cimgui.h"
 
 void settings_set_defaults(Settings* settings)
 {
@@ -31,6 +29,7 @@ void settings_set_defaults(Settings* settings)
         settings->panels[panel_index].opacity_percent = 70;
     }
     settings->ui_scale = 1.0f;
+    settings->hide_button_ignores_mouse_seconds = 3.5f;
     settings->check_for_updates = true;
     picture_adjustments_set_defaults(&settings->picture);
     settings->active_profile_index = -1;
@@ -51,16 +50,9 @@ bool settings_is_panel_open(const Settings* settings, PanelId panel)
     }
 }
 
-bool settings_has_unkept_panel_open(const Settings* settings)
+bool settings_is_panel_shown(const Settings* settings, PanelId panel, bool controls_are_shown)
 {
-    for (int panel_index = 0; panel_index < PANEL_COUNT; ++panel_index)
-    {
-        if (settings_is_panel_open(settings, (PanelId)panel_index) && !settings->panels[panel_index].is_kept_on_screen)
-        {
-            return true;
-        }
-    }
-    return false;
+    return settings_is_panel_open(settings, panel) && (settings->panels[panel].is_kept_on_screen || controls_are_shown);
 }
 
 static bool settings_panels_equal(const Settings* first, const Settings* second)
@@ -1653,6 +1645,8 @@ static cJSON* settings_store_to_tree(const SettingsStore* store, const Settings*
         cJSON_AddBoolToObject(root, "fullscreen", settings->fullscreen) != NULL &&
         cJSON_AddBoolToObject(root, "exclusive_fullscreen", settings->exclusive_fullscreen) != NULL &&
         cJSON_AddNumberToObject(root, "ui_scale", (double)settings->ui_scale) != NULL &&
+        cJSON_AddNumberToObject(root, "hide_button_ignores_mouse_seconds", (double)settings->hide_button_ignores_mouse_seconds) !=
+            NULL &&
         cJSON_AddStringToObject(root, "screenshot_folder", settings->screenshot_folder) != NULL &&
         cJSON_AddBoolToObject(root, "include_panels_in_screenshots", settings->include_panels_in_screenshots) != NULL &&
         cJSON_AddStringToObject(root, "fit_mode", settings_fit_mode_token(settings->scaling.fit_mode)) != NULL &&
@@ -1982,6 +1976,12 @@ static bool settings_store_from_json(SettingsStore* store, Settings* settings, c
     if (settings_json_read_number(root, "ui_scale", (double)UI_SCALE_MIN, (double)UI_SCALE_MAX, &ui_scale))
     {
         settings->ui_scale = (float)ui_scale;
+    }
+    double ignored_seconds = 0.0;
+    if (settings_json_read_number(root, "hide_button_ignores_mouse_seconds", 0.0, (double)HIDE_BUTTON_IGNORES_MOUSE_MAX_SECONDS,
+                                  &ignored_seconds))
+    {
+        settings->hide_button_ignores_mouse_seconds = (float)ignored_seconds;
     }
     settings_json_read_string(root, "screenshot_folder", settings->screenshot_folder, sizeof(settings->screenshot_folder));
     settings_json_read_bool(root, "include_panels_in_screenshots", &settings->include_panels_in_screenshots);
@@ -2554,12 +2554,8 @@ static const ImVec2_c overlay_zero_size = {0.0f, 0.0f};
 
 // Gap between corner windows and the window edge, in unscaled pixels.
 #define OVERLAY_EDGE_MARGIN 12.0f
-
-// The UI scale main.c applied, for sizes the style does not cover.
-static float overlay_scale(void)
-{
-    return igGetStyle()->FontScaleDpi;
-}
+// Where the hover controls at the top right end, with a gap: the margin, the padding and one row of buttons.
+#define HOVER_CONTROLS_BOTTOM 72.0f
 
 static const char* overlay_range_name(ColorRange range)
 {
@@ -2674,7 +2670,7 @@ static void overlay_draw_mode_controls(Settings* settings, const CameraEntry* ca
     {
         SDL_snprintf(preview, sizeof(preview), "%dx%d", shown_mode->width, shown_mode->height);
     }
-    if (igBeginCombo("Resolution", preview, 0))
+    if (ui_row_combo_begin("Resolution", preview))
     {
         if (igSelectable_Bool("Auto", is_automatic, 0, overlay_zero_size))
         {
@@ -2700,11 +2696,12 @@ static void overlay_draw_mode_controls(Settings* settings, const CameraEntry* ca
         }
         igEndCombo();
     }
+    ui_row_end();
 
     // Frame rate and format follow Auto until a resolution is picked.
     igBeginDisabled(is_automatic);
     overlay_describe_frame_rate(shown_mode, preview, sizeof(preview));
-    if (igBeginCombo("Frame rate", preview, 0))
+    if (ui_row_combo_begin("Frame rate", preview))
     {
         for (int mode_index = 0; mode_index < camera->mode_count; ++mode_index)
         {
@@ -2726,10 +2723,11 @@ static void overlay_draw_mode_controls(Settings* settings, const CameraEntry* ca
         }
         igEndCombo();
     }
+    ui_row_end();
     const int shown_index =
         settings_find_exact_mode(camera, shown_mode->width, shown_mode->height, shown_mode, shown_mode->format);
     const bool shown_decoded = shown_index >= 0 && camera_mode_is_likely_decoded(camera, shown_index);
-    if (igBeginCombo("Format", overlay_format_name(shown_mode->format, shown_decoded), 0))
+    if (ui_row_combo_begin("Format", overlay_format_name(shown_mode->format, shown_decoded)))
     {
         for (int mode_index = 0; mode_index < camera->mode_count; ++mode_index)
         {
@@ -2749,6 +2747,7 @@ static void overlay_draw_mode_controls(Settings* settings, const CameraEntry* ca
         }
         igEndCombo();
     }
+    ui_row_end();
     igEndDisabled();
 
     if (slow_mode_count > 0)
@@ -2775,10 +2774,8 @@ static void overlay_draw_profile_controls(Settings* settings, const CameraEntry*
     const char* preview = !has_profile                         ? "None yet, the first change creates one"
                           : settings->profile_name[0] != '\0' ? settings->profile_name
                                                               : "(unnamed)";
-    if (igBeginCombo("Profile", preview, 0))
+    if (ui_row_combo_begin("Profile", preview))
     {
-        const ImVec4_c bound_color = {0.45f, 0.9f, 0.45f, 1.0f};
-        const ImVec4_c similar_color = {1.0f, 0.8f, 0.3f, 1.0f};
         for (int profile_index = 0; profile_index < store->profile_count; ++profile_index)
         {
             const DeviceProfile* profile = &store->profiles[profile_index];
@@ -2790,7 +2787,7 @@ static void overlay_draw_profile_controls(Settings* settings, const CameraEntry*
                          is_bound ? "this device" : profile->device_name[0] != '\0' ? profile->device_name : "no device");
             if (is_bound || is_similar)
             {
-                igPushStyleColor_Vec4(ImGuiCol_Text, is_bound ? bound_color : similar_color);
+                igPushStyleColor_Vec4(ImGuiCol_Text, ui_color(is_bound ? UI_COLOR_GOOD : UI_COLOR_WARNING));
             }
             igPushID_Int(profile_index);
             if (igSelectable_Bool(label, profile_index == settings->active_profile_index, 0, overlay_zero_size))
@@ -2805,11 +2802,12 @@ static void overlay_draw_profile_controls(Settings* settings, const CameraEntry*
         }
         igEndCombo();
     }
-    igSetItemTooltip("Mode, color and audio delay. Switching to a device applies the profile last used with it.");
+    ui_row_end();
 
     igBeginDisabled(!has_profile);
-    igInputText("Profile name", settings->profile_name, sizeof(settings->profile_name), 0, NULL, NULL);
+    ui_row_input_text("Profile name", "", settings->profile_name, sizeof(settings->profile_name));
     igEndDisabled();
+    ui_hint("Mode, color and audio delay. Switching to a device applies the profile last used with it.");
     if (igButton("Save as new profile", overlay_zero_size))
     {
         settings->profile_request = PROFILE_REQUEST_SAVE_AS_NEW;
@@ -2826,7 +2824,8 @@ static void overlay_draw_profile_controls(Settings* settings, const CameraEntry*
 // "Help choosing settings" (ADR 0007): the trade-offs behind the mode list and the scaling options.
 static void overlay_draw_settings_help(void)
 {
-    if (igSmallButton("Help choosing settings"))
+    ui_space(2.0f);
+    if (igButton("Help choosing settings", overlay_zero_size))
     {
         igOpenPopup_Str("Help choosing settings", 0);
     }
@@ -2834,20 +2833,20 @@ static void overlay_draw_settings_help(void)
     {
         return;
     }
-    igPushTextWrapPos(560.0f * overlay_scale());
-    igSeparatorText("Uncompressed or compressed");
+    igPushTextWrapPos(560.0f * ui_scale());
+    ui_section_title("Uncompressed or compressed");
     igTextWrapped("Uncompressed modes (NV12, YUY2) show exactly what the device sends and add no decode time. "
                   "Compressed modes (MJPEG) fit more pixels or frames through USB, but add a few milliseconds of "
                   "decoding and can show blocks in fine detail. NV12 that Windows decodes from MJPEG counts as "
                   "compressed. Auto prefers uncompressed when it reaches the same frame rate.");
-    igSeparatorText("Frame rate or resolution");
+    ui_section_title("Frame rate or resolution");
     igTextWrapped("For games, frame rate usually matters more: 1080p at 60 fps feels smoother and responds faster than "
                   "4K at 30 fps. Auto picks the highest frame rate your display can show, then the highest resolution.");
-    igSeparatorText("Detail-heavy sources");
+    ui_section_title("Detail-heavy sources");
     igTextWrapped("A desktop, a strategy game or small UI text can look better in a higher-resolution compressed mode "
                   "than in a lower-resolution uncompressed one, because scaling up blurs text more than light "
                   "compression does. Try both and keep the one that reads better.");
-    igSeparatorText("Fit and filter");
+    ui_section_title("Fit and filter");
     igTextWrapped("Fit keeps the whole picture, Fill crops it to cover the window, Stretch ignores the aspect ratio, "
                   "Integer scales by whole numbers only, and 1:1 shows source pixels unscaled. Bilinear is smooth, "
                   "Nearest keeps hard pixel edges for pixel-art and retro sources (exact with Integer), Lanczos is "
@@ -2865,7 +2864,7 @@ static void overlay_draw_video_controls(Settings* settings, const DeviceCatalog*
                                         int slow_mode_count)
 {
     const CameraEntry* selected_camera = device_catalog_find_camera(catalog, settings->camera_id);
-    if (igBeginCombo("Video device", selected_camera != NULL ? selected_camera->name : "None", 0))
+    if (ui_row_combo_begin("Video device", selected_camera != NULL ? selected_camera->name : "None"))
     {
         if (igSelectable_Bool("None", selected_camera == NULL, 0, overlay_zero_size))
         {
@@ -2892,6 +2891,7 @@ static void overlay_draw_video_controls(Settings* settings, const DeviceCatalog*
         }
         igEndCombo();
     }
+    ui_row_end();
 
     if (selected_camera == NULL)
     {
@@ -2915,7 +2915,7 @@ static void overlay_draw_audio_controls(Settings* settings, const DeviceCatalog*
     {
         SDL_strlcpy(input_preview, input_name != NULL ? input_name : "None", sizeof(input_preview));
     }
-    if (igBeginCombo("Audio input", input_preview, 0))
+    if (ui_row_combo_begin("Audio input", input_preview))
     {
         if (igSelectable_Bool("Match video device", settings->audio_input_follows_camera, 0, overlay_zero_size))
         {
@@ -2941,10 +2941,11 @@ static void overlay_draw_audio_controls(Settings* settings, const DeviceCatalog*
         }
         igEndCombo();
     }
+    ui_row_end();
 
     const char* output_name = device_catalog_find_audio_name(catalog->playback_devices, catalog->playback_device_count,
                                                       settings->audio_output_id);
-    if (igBeginCombo("Audio output", output_name != NULL ? output_name : "System default", 0))
+    if (ui_row_combo_begin("Audio output", output_name != NULL ? output_name : "System default"))
     {
         if (igSelectable_Bool("System default", settings->audio_output_id == 0, 0, overlay_zero_size))
         {
@@ -2962,14 +2963,15 @@ static void overlay_draw_audio_controls(Settings* settings, const DeviceCatalog*
         }
         igEndCombo();
     }
+    ui_row_end();
 
-    igSliderInt("Audio delay", &settings->audio_delay_ms, 0, AUDIO_MAX_DELAY_MS, "%d ms", ImGuiSliderFlags_AlwaysClamp);
-    igTextDisabled("Raise the delay until sound lines up with the picture. Ctrl+click to type a value.");
+    ui_row_slider_int("Audio delay", &settings->audio_delay_ms, 0, AUDIO_MAX_DELAY_MS, "%d ms");
+    ui_hint("Raise the delay until sound lines up with the picture. Ctrl+click to type a value.");
 }
 
 static void overlay_draw_color_controls(Settings* settings)
 {
-    if (igBeginCombo("Range", overlay_range_name(settings->range_override), 0))
+    if (ui_row_combo_begin("Range", overlay_range_name(settings->range_override)))
     {
         const ColorRange ranges[] = {COLOR_RANGE_UNKNOWN, COLOR_RANGE_LIMITED, COLOR_RANGE_FULL};
         for (size_t range_index = 0; range_index < SDL_arraysize(ranges); ++range_index)
@@ -2982,7 +2984,8 @@ static void overlay_draw_color_controls(Settings* settings)
         }
         igEndCombo();
     }
-    if (igBeginCombo("Matrix", overlay_matrix_name(settings->matrix_override), 0))
+    ui_row_end();
+    if (ui_row_combo_begin("Matrix", overlay_matrix_name(settings->matrix_override)))
     {
         const ColorMatrix matrices[] = {COLOR_MATRIX_UNKNOWN, COLOR_MATRIX_BT601, COLOR_MATRIX_BT709, COLOR_MATRIX_BT2020};
         for (size_t matrix_index = 0; matrix_index < SDL_arraysize(matrices); ++matrix_index)
@@ -2995,38 +2998,24 @@ static void overlay_draw_color_controls(Settings* settings)
         }
         igEndCombo();
     }
+    ui_row_end();
 }
 
-// One picture control: a slider (Ctrl+click types a value) and a reset button.
-static void overlay_draw_picture_slider(const char* label, float* value, float minimum, float maximum, float default_value,
-                                        const char* format)
+static void overlay_draw_white_balance_controls(Settings* settings, const OverlayStatus* status)
 {
-    igPushID_Str(label);
-    igSliderFloat(label, value, minimum, maximum, format, ImGuiSliderFlags_AlwaysClamp);
-    igSameLine(0.0f, -1.0f);
-    igBeginDisabled(*value == default_value);
-    if (igSmallButton("Reset"))
-    {
-        *value = default_value;
-    }
-    igEndDisabled();
-    igPopID();
-}
-
-static void overlay_draw_picture_controls(Settings* settings, const OverlayStatus* status)
-{
+    const float neutral = 1.0f;
     PictureAdjustments* picture = &settings->picture;
-    overlay_draw_picture_slider("Red gain", &picture->red_gain, PICTURE_GAIN_MIN, PICTURE_GAIN_MAX, 1.0f, "%.3f");
-    overlay_draw_picture_slider("Green gain", &picture->green_gain, PICTURE_GAIN_MIN, PICTURE_GAIN_MAX, 1.0f, "%.3f");
-    overlay_draw_picture_slider("Blue gain", &picture->blue_gain, PICTURE_GAIN_MIN, PICTURE_GAIN_MAX, 1.0f, "%.3f");
+    ui_row_slider_float("Red gain", &picture->red_gain, PICTURE_GAIN_MIN, PICTURE_GAIN_MAX, "%.3f", &neutral);
+    ui_row_slider_float("Green gain", &picture->green_gain, PICTURE_GAIN_MIN, PICTURE_GAIN_MAX, "%.3f", &neutral);
+    ui_row_slider_float("Blue gain", &picture->blue_gain, PICTURE_GAIN_MIN, PICTURE_GAIN_MAX, "%.3f", &neutral);
+    ui_space(2.0f);
     if (settings->eyedropper_active)
     {
         if (igButton("Cancel eyedropper (Esc)", overlay_zero_size))
         {
             settings->eyedropper_active = false;
         }
-        igSameLine(0.0f, -1.0f);
-        igTextDisabled("Click something white or light gray in the picture.");
+        ui_hint("Click something white or light gray in the picture.");
     }
     else if (igButton("White balance eyedropper", overlay_zero_size))
     {
@@ -3034,26 +3023,60 @@ static void overlay_draw_picture_controls(Settings* settings, const OverlayStatu
     }
     if (status->eyedropper_message != NULL && status->eyedropper_message[0] != '\0')
     {
-        igTextDisabled("%s", status->eyedropper_message);
+        ui_hint(status->eyedropper_message);
     }
-    overlay_draw_picture_slider("Brightness", &picture->brightness, -PICTURE_BRIGHTNESS_LIMIT, PICTURE_BRIGHTNESS_LIMIT, 0.0f,
-                                "%+.3f");
-    overlay_draw_picture_slider("Contrast", &picture->contrast, 0.0f, PICTURE_CONTRAST_MAX, 1.0f, "%.3f");
-    overlay_draw_picture_slider("Saturation", &picture->saturation, 0.0f, PICTURE_SATURATION_MAX, 1.0f, "%.3f");
-    overlay_draw_picture_slider("Gamma", &picture->gamma, PICTURE_GAMMA_MIN, PICTURE_GAMMA_MAX, 1.0f, "%.3f");
-    igBeginDisabled(picture_adjustments_are_default(picture));
-    if (igButton("Reset all", overlay_zero_size))
+}
+
+static void overlay_draw_adjust_controls(Settings* settings)
+{
+    const float neutral = 1.0f;
+    const float no_brightness = 0.0f;
+    PictureAdjustments* picture = &settings->picture;
+    ui_row_slider_float("Brightness", &picture->brightness, -PICTURE_BRIGHTNESS_LIMIT, PICTURE_BRIGHTNESS_LIMIT, "%+.3f",
+                        &no_brightness);
+    ui_row_slider_float("Contrast", &picture->contrast, 0.0f, PICTURE_CONTRAST_MAX, "%.3f", &neutral);
+    ui_row_slider_float("Saturation", &picture->saturation, 0.0f, PICTURE_SATURATION_MAX, "%.3f", &neutral);
+    ui_row_slider_float("Gamma", &picture->gamma, PICTURE_GAMMA_MIN, PICTURE_GAMMA_MAX, "%.3f", &neutral);
+}
+
+// What "Reset picture and white balance" replaced, and on which camera. 0 = nothing to undo. UI thread only.
+static PictureAdjustments overlay_reset_picture;
+static SDL_CameraID overlay_reset_camera_id;
+
+// Resets the Color section's white balance too, like picture_adjustments_set_defaults.
+static void overlay_draw_picture_reset(Settings* settings)
+{
+    ui_space(2.0f);
+    // Gone after another device or change. Undo would then overwrite more than the reset.
+    const bool can_undo = overlay_reset_camera_id != 0 && overlay_reset_camera_id == settings->camera_id &&
+                          picture_adjustments_are_default(&settings->picture);
+    if (!can_undo)
     {
-        picture_adjustments_set_defaults(picture);
+        overlay_reset_camera_id = 0;
+    }
+    igBeginDisabled(picture_adjustments_are_default(&settings->picture));
+    if (igButton("Reset picture and white balance", overlay_zero_size))
+    {
+        overlay_reset_picture = settings->picture;
+        overlay_reset_camera_id = settings->camera_id;
+        picture_adjustments_set_defaults(&settings->picture);
     }
     igEndDisabled();
-    igTextDisabled("Saved per device. Ctrl+click a slider to type a value.");
+    if (can_undo)
+    {
+        igSameLine(0.0f, -1.0f);
+        if (igButton("Undo", overlay_zero_size))
+        {
+            settings->picture = overlay_reset_picture;
+            overlay_reset_camera_id = 0;
+        }
+    }
+    ui_hint("Saved per device. Ctrl+click a slider to type a value.");
 }
 
 static void overlay_draw_range_switch_notice(Settings* settings)
 {
-    const ImVec4_c notice_color = {0.45f, 0.8f, 1.0f, 1.0f};
-    igTextColored(notice_color, "Switched to full range: this device's levels go outside 16-235.");
+    igTextColored(ui_color(UI_COLOR_NOTICE), "Switched to full range: this device's levels go outside 16-235.");
     igSameLine(0.0f, -1.0f);
     if (igSmallButton("Undo"))
     {
@@ -3063,22 +3086,21 @@ static void overlay_draw_range_switch_notice(Settings* settings)
 
 static void overlay_draw_update_notice(Settings* settings, const OverlayStatus* status)
 {
-    const ImVec4_c notice_color = {0.45f, 0.8f, 1.0f, 1.0f};
     if (status->update_state == UPDATE_STATE_INSTALLING)
     {
-        igTextColored(notice_color, "Installing version %s. You can keep playing.", status->available_version);
+        igTextColored(ui_color(UI_COLOR_NOTICE), "Installing version %s. You can keep playing.", status->available_version);
         return;
     }
     if (status->update_state == UPDATE_STATE_INSTALLED)
     {
-        igTextColored(notice_color, "Version %s is installed and runs from the next start.", status->available_version);
+        igTextColored(ui_color(UI_COLOR_NOTICE), "Version %s is installed and runs from the next start.", status->available_version);
         if (igButton("Restart now", overlay_zero_size))
         {
             settings->restart_to_update = true;
         }
         return;
     }
-    igTextColored(notice_color, "Version %s is available. This is version %s.", status->available_version, status->app_version);
+    igTextColored(ui_color(UI_COLOR_NOTICE), "Version %s is available. This is version %s.", status->available_version, status->app_version);
     if (status->update_state == UPDATE_STATE_INSTALLABLE)
     {
         if (igButton(status->update_error[0] != '\0' ? "Try again" : "Update", overlay_zero_size))
@@ -3093,18 +3115,18 @@ static void overlay_draw_update_notice(Settings* settings, const OverlayStatus* 
     }
     if (status->update_error[0] != '\0')
     {
-        const ImVec4_c warning_color = {1.0f, 0.75f, 0.2f, 1.0f};
-        igTextColored(warning_color, "%s", status->update_error);
+        igTextColored(ui_color(UI_COLOR_WARNING), "%s", status->update_error);
     }
 }
 
 static void overlay_draw_update_controls(Settings* settings, const OverlayStatus* status)
 {
-    igCheckbox("Check for updates on launch", &settings->check_for_updates);
+    ui_row_checkbox("Check for updates on launch", &settings->check_for_updates);
     igBeginDisabled(status->is_checking_for_updates || status->update_state == UPDATE_STATE_INSTALLING ||
                     status->update_state == UPDATE_STATE_INSTALLED);
     // Disabled with the button, so the setting never changes under a running check or install.
-    igCheckbox("Include pre-releases", &settings->include_prereleases);
+    ui_row_checkbox("Include pre-releases", &settings->include_prereleases);
+    ui_space(2.0f);
     if (igButton("Check now", overlay_zero_size))
     {
         settings->check_for_updates_now = true;
@@ -3114,26 +3136,155 @@ static void overlay_draw_update_controls(Settings* settings, const OverlayStatus
     igAlignTextToFramePadding();
     igText("This is version %s. %s", status->app_version,
            status->is_checking_for_updates ? "Checking..." : status->update_check_message);
-    igTextDisabled("The check asks GitHub for the newest release. Installing needs a click.");
+    ui_hint("The check asks GitHub for the newest release. Installing needs a click.");
 }
 
-void settings_draw_update_popup(Settings* settings, const OverlayStatus* status)
+#define WINDOW_HEADER_HEIGHT 44.0f
+
+// The windows with a header, from back to front. UI thread only.
+typedef struct WindowOrder
+{
+    ImGuiID front_id;      // The front one in the last draw. 0 = none.
+    ImGuiID top_id;        // The front one so far in this draw, and its place in ImGui's order.
+    int top_index;
+    bool* closable_is_open; // The same without the ones kept on screen, for Escape. NULL = none.
+    int closable_index;
+    bool is_escape_taken; // Something else had a use for Escape in the last draw.
+} WindowOrder;
+
+static WindowOrder window_order = {0, 0, -1, NULL, -1, false};
+
+// Open in the last draw, or hidden since. They come back without taking the front. UI thread only.
+static bool update_popup_was_open;
+static bool licenses_were_open;
+
+// Records the current window for settings_end_windows. Returns whether another one is in front of it.
+static bool window_note_order(bool* is_open, bool is_kept_on_screen)
+{
+    ImGuiWindow* window = igGetCurrentWindow();
+    const int index = igFindWindowDisplayIndex(window);
+    if (index > window_order.top_index)
+    {
+        window_order.top_index = index;
+        window_order.top_id = window->ID;
+    }
+    if (!is_kept_on_screen && index > window_order.closable_index)
+    {
+        window_order.closable_index = index;
+        window_order.closable_is_open = is_open;
+    }
+    return window_order.front_id != 0 && window_order.front_id != window->ID;
+}
+
+// The top of every window: pin, title, opacity while pinned, close button, and a line below. The window has no title bar
+// of ImGui's own, and does not scroll itself. layout is NULL for a window that cannot be kept on screen, which has no pin.
+static void window_draw_header(const char* title, bool* is_open, PanelLayout* layout)
+{
+    const float scale = ui_scale();
+    const float margin = 10.0f * scale;
+    const float spacing = 8.0f * scale;
+    const float height = WINDOW_HEADER_HEIGHT * scale;
+    const float width = igGetWindowWidth();
+    const float button_size = igGetFrameHeight();
+    const float button_y = (height - button_size) * 0.5f;
+    const float text_y = (height - igGetTextLineHeight()) * 0.5f;
+    const ImVec2_c padding = igGetStyle()->WindowPadding;
+
+    const bool is_kept_on_screen = layout != NULL && layout->is_kept_on_screen;
+    const bool is_behind = window_note_order(is_open, is_kept_on_screen);
+    // Not on a see-through panel, where it would be hard to read.
+    igPushStyleVar_Float(ImGuiStyleVar_Alpha, igGetStyle()->Alpha * (is_behind && !is_kept_on_screen ? 0.5f : 1.0f));
+    igPushID_Str("Header");
+    float title_x = padding.x;
+    if (layout != NULL)
+    {
+        title_x = margin + button_size + spacing;
+        igSetCursorPosX(margin);
+        igSetCursorPosY(button_y);
+        if (ui_glyph_button("##Pin", UI_GLYPH_PIN, layout->is_kept_on_screen))
+        {
+            layout->is_kept_on_screen = !layout->is_kept_on_screen;
+        }
+        if (igIsItemHovered(0))
+        {
+            igSetTooltip("Keep on screen: stays over the video while you play and ignores the mouse and keyboard.\n"
+                         "Move the mouse to use it.");
+        }
+    }
+    igSetCursorPosX(title_x);
+    igSetCursorPosY(text_y);
+    ui_push_title_font(15.0f);
+    igTextUnformatted(title, NULL);
+    const float title_end = title_x + igCalcTextSize(title, NULL, false, -1.0f).x;
+    igPopFont();
+
+    const float close_x = width - margin - button_size;
+    if (layout != NULL)
+    {
+        if (layout->is_kept_on_screen)
+        {
+            char opacity_text[8];
+            SDL_snprintf(opacity_text, sizeof(opacity_text), "%d%%", layout->opacity_percent);
+            const float text_width = igCalcTextSize(opacity_text, NULL, false, -1.0f).x;
+            const float text_end = close_x - spacing;
+            const float slider_end = text_end - igCalcTextSize("100%", NULL, false, -1.0f).x - spacing;
+            const float slider_width = SDL_min(110.0f * scale, slider_end - title_end - spacing);
+            igSetCursorPosX(slider_end - slider_width);
+            igSetCursorPosY(button_y);
+            ui_slider_int("##Opacity", &layout->opacity_percent, PANEL_OPACITY_MIN_PERCENT, 100, "%d%%", slider_width);
+            if (igIsItemHovered(0))
+            {
+                igSetTooltip("Opacity");
+            }
+            igSetCursorPosX(text_end - text_width);
+            igSetCursorPosY(text_y);
+            igTextDisabled("%s", opacity_text);
+        }
+    }
+    // The button must not count as content. A window that fits its content would grow by the padding on every frame.
+    const float content_end = igGetCurrentWindow()->DC.CursorMaxPos.x;
+    igSetCursorPosX(close_x);
+    igSetCursorPosY(button_y);
+    if (ui_glyph_button("##Close", UI_GLYPH_CLOSE, false))
+    {
+        *is_open = false;
+    }
+    igGetCurrentWindow()->DC.CursorMaxPos.x = content_end;
+    igPopID();
+    igPopStyleVar(1);
+
+    const ImVec2_c corner = igGetWindowPos();
+    const ImVec2_c line_start = {corner.x, corner.y + height - 1.0f};
+    const ImVec2_c line_end = {corner.x + width, corner.y + height};
+    // Over the window's own padding, which clips what is drawn in it.
+    ImDrawList_PushClipRect(igGetWindowDrawList(), corner, line_end, false);
+    ImDrawList_AddRectFilled(igGetWindowDrawList(), line_start, line_end, igGetColorU32_Col(ImGuiCol_Border, 1.0f), 0.0f, 0);
+    ImDrawList_PopClipRect(igGetWindowDrawList());
+    igSetCursorPosX(padding.x);
+    igSetCursorPosY(height + padding.y * 0.75f);
+}
+
+void settings_draw_update_popup(Settings* settings, const OverlayStatus* status, float bottom_inset)
 {
     const ImGuiViewport* viewport = igGetMainViewport();
-    const float margin = OVERLAY_EDGE_MARGIN * overlay_scale();
-    // Bottom right, away from the settings overlay at the top left.
+    const float margin = OVERLAY_EDGE_MARGIN * ui_scale();
+    // Bottom right, away from the settings overlay at the top left. Above "Hide", which is as high as the bar at the top.
     const ImVec2_c position = {viewport->WorkPos.x + viewport->WorkSize.x - margin,
-                               viewport->WorkPos.y + viewport->WorkSize.y - margin};
+                               viewport->WorkPos.y + viewport->WorkSize.y - bottom_inset - HOVER_CONTROLS_BOTTOM * ui_scale()};
     const ImVec2_c pivot = {1.0f, 1.0f};
-    igSetNextWindowPos(position, ImGuiCond_Appearing, pivot);
+    if (!update_popup_was_open)
+    {
+        igSetNextWindowPos(position, ImGuiCond_Always, pivot);
+    }
     igSetNextWindowBgAlpha(0.88f);
     // No focus on appearing, so keys and an open text field stay where they were.
-    const ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse |
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar |
                                    ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings;
-    if (igBegin("Update", &settings->update_popup_visible, flags))
+    if (igBegin("Update", NULL, flags))
     {
+        window_draw_header("Update", &settings->update_popup_visible, NULL);
         overlay_draw_update_notice(settings, status);
-        igCheckbox("Check for updates on launch", &settings->check_for_updates);
+        ui_checkbox("Check for updates on launch", &settings->check_for_updates);
         if (igButton(status->update_state == UPDATE_STATE_INSTALLING || status->update_state == UPDATE_STATE_INSTALLED ? "Close" : "Not now",
                      overlay_zero_size))
         {
@@ -3145,31 +3296,42 @@ void settings_draw_update_popup(Settings* settings, const OverlayStatus* status)
 
 static void overlay_draw_status(const OverlayStatus* status)
 {
-    igText("Capture: %s", status->capture_state);
+    char text[128];
+    ui_row_text("Capture", status->capture_state);
     if (status->active_mode[0] != '\0')
     {
-        igText("Mode: %s", status->active_mode);
+        ui_row_text("Mode", status->active_mode);
     }
-    igText("Frame rate: %.1f fps delivered of %.2f requested, %.1f presented   Skipped: %llu",
-           (double)status->delivered_frame_rate, (double)status->requested_frame_rate,
-           (double)status->measured_frame_rate, (unsigned long long)status->skipped_frame_count);
+    SDL_snprintf(text, sizeof(text), "%.1f fps delivered of %.2f", (double)status->delivered_frame_rate,
+                 (double)status->requested_frame_rate);
+    ui_row_text("Frame rate", text);
+    SDL_snprintf(text, sizeof(text), "%.1f fps, %llu skipped", (double)status->measured_frame_rate,
+                 (unsigned long long)status->skipped_frame_count);
+    ui_row_text("Presented", text);
     if (status->is_under_delivering)
     {
-        const ImVec4_c warning_color = {1.0f, 0.75f, 0.2f, 1.0f};
-        igTextColored(warning_color, "The device delivers fewer frames than this mode advertises.");
-        igTextColored(warning_color, status->is_automatic ? "Auto tries other modes and keeps the fastest."
-                                                          : "Try a lower resolution at the same frame rate in Mode.");
+        igPushStyleColor_Vec4(ImGuiCol_Text, ui_color(UI_COLOR_WARNING));
+        igTextWrapped("The device delivers fewer frames than this mode advertises. %s",
+                      status->is_automatic ? "Auto tries other modes and keeps the fastest."
+                                           : "Try a lower resolution at the same frame rate under Video.");
+        igPopStyleColor(1);
     }
-    igText("App latency: %.2f ms avg, %.2f ms max", (double)status->average_latency_ms, (double)status->maximum_latency_ms);
-    igTextDisabled("Measured from frame acquired to GPU submit. Excludes the device, the OS compositor and the display.");
-    igText("Present: %s on %s", render_present_mode_name(status->present_mode), status->gpu_driver);
-    igText("Color: %s, %s", overlay_range_name(status->effective_range), overlay_matrix_name(status->effective_matrix));
-    igText("Audio: %s", status->audio_state);
+    SDL_snprintf(text, sizeof(text), "%.2f ms average, %.2f ms maximum", (double)status->average_latency_ms,
+                 (double)status->maximum_latency_ms);
+    ui_row_text("App latency", text);
+    SDL_snprintf(text, sizeof(text), "%s on %s", render_present_mode_name(status->present_mode), status->gpu_driver);
+    ui_row_text("Present", text);
+    SDL_snprintf(text, sizeof(text), "%s, %s", overlay_range_name(status->effective_range),
+                 overlay_matrix_name(status->effective_matrix));
+    ui_row_text("Color", text);
+    ui_row_text("Audio", status->audio_state);
+    ui_hint("App latency is measured from frame acquired to GPU submit. It excludes the device, the OS compositor and the "
+            "display.");
 }
 
 static void overlay_draw_scaling_controls(Settings* settings)
 {
-    if (igBeginCombo("Fit", render_fit_mode_name(settings->scaling.fit_mode), 0))
+    if (ui_row_combo_begin("Fit", render_fit_mode_name(settings->scaling.fit_mode)))
     {
         for (int fit_index = 0; fit_index < RENDER_FIT_MODE_COUNT; ++fit_index)
         {
@@ -3181,11 +3343,12 @@ static void overlay_draw_scaling_controls(Settings* settings)
         }
         igEndCombo();
     }
+    ui_row_end();
     if (settings->scaling.fit_mode == RENDER_FIT_MODE_INTEGER && settings->scaling.filter == RENDER_FILTER_NEAREST)
     {
-        igTextDisabled("Integer with Nearest: every source pixel becomes an exact square block.");
+        ui_hint("Integer with Nearest: every source pixel becomes an exact square block.");
     }
-    if (igBeginCombo("Filter", render_filter_name(settings->scaling.filter), 0))
+    if (ui_row_combo_begin("Upscale filter", render_filter_name(settings->scaling.filter)))
     {
         for (int filter_index = 0; filter_index < RENDER_FILTER_COUNT; ++filter_index)
         {
@@ -3197,24 +3360,27 @@ static void overlay_draw_scaling_controls(Settings* settings)
         }
         igEndCombo();
     }
-    igCheckbox("Sharpen", &settings->scaling.sharpen);
+    ui_row_end();
+    ui_row_checkbox("Sharpen", &settings->scaling.sharpen);
     if (settings->scaling.filter == RENDER_FILTER_FSR1 || settings->scaling.sharpen)
     {
         // Stops run the other way from what a slider suggests, so the slider shows strength instead.
         float strength = RENDER_FSR_SHARPNESS_MAX_STOPS - settings->scaling.sharpness_stops;
-        if (igSliderFloat("Sharpening", &strength, 0.0f, RENDER_FSR_SHARPNESS_MAX_STOPS, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+        if (ui_row_slider_float("Sharpening", &strength, 0.0f, RENDER_FSR_SHARPNESS_MAX_STOPS, "%.2f", NULL))
         {
             settings->scaling.sharpness_stops = RENDER_FSR_SHARPNESS_MAX_STOPS - strength;
         }
     }
     if (settings->scaling.filter == RENDER_FILTER_FSR1)
     {
-        igTextDisabled("AMD FSR 1 sharpens edges when the window is larger than the video. At or below the video's");
-        igTextDisabled("size it draws bilinear, sharpened only when Sharpen is on.");
+        ui_hint("AMD FSR 1 sharpens edges when the window is larger than the video. At or below the video's size it draws "
+                "bilinear, sharpened only when Sharpen is on.");
     }
+}
 
-    igSeparatorText("Cleanup");
-    if (igBeginCombo("Deblock", render_deblock_name(settings->scaling.deblock), 0))
+static void overlay_draw_cleanup_controls(Settings* settings)
+{
+    if (ui_row_combo_begin("Deblock", render_deblock_name(settings->scaling.deblock)))
     {
         for (int deblock_index = 0; deblock_index < RENDER_DEBLOCK_COUNT; ++deblock_index)
         {
@@ -3226,18 +3392,18 @@ static void overlay_draw_scaling_controls(Settings* settings)
         }
         igEndCombo();
     }
+    ui_row_end();
     if (settings->scaling.deblock != RENDER_DEBLOCK_OFF)
     {
-        igSliderFloat("Deblock strength", &settings->scaling.deblock_strength, RENDER_DEBLOCK_STRENGTH_MIN,
-                      RENDER_DEBLOCK_STRENGTH_MAX, "%.2f", ImGuiSliderFlags_AlwaysClamp);
-        igTextDisabled("Removes JPEG blocks from MJPEG modes and NV12 that Windows decodes from MJPEG.");
+        ui_row_slider_float("Deblock strength", &settings->scaling.deblock_strength, RENDER_DEBLOCK_STRENGTH_MIN,
+                            RENDER_DEBLOCK_STRENGTH_MAX, "%.2f", NULL);
+        ui_hint("Removes JPEG blocks from MJPEG modes and NV12 that Windows decodes from MJPEG.");
     }
-    igCheckbox("Temporal denoise", &settings->scaling.temporal_denoise);
+    ui_row_checkbox("Temporal denoise", &settings->scaling.temporal_denoise);
     if (settings->scaling.temporal_denoise)
     {
-        igSliderFloat("Temporal strength", &settings->scaling.temporal_strength, 0.01f, 1.0f, "%.2f",
-                      ImGuiSliderFlags_AlwaysClamp);
-        igTextDisabled("Blends still areas with earlier frames. Adds no latency, may smear fast motion.");
+        ui_row_slider_float("Temporal strength", &settings->scaling.temporal_strength, 0.01f, 1.0f, "%.2f", NULL);
+        ui_hint("Blends still areas with earlier frames. Adds no latency, may smear fast motion.");
     }
 }
 
@@ -3248,10 +3414,9 @@ static void overlay_draw_screenshot_controls(Settings* settings)
     {
         default_folder[0] = '\0';
     }
-    igInputTextWithHint("Folder", default_folder, settings->screenshot_folder, sizeof(settings->screenshot_folder), 0, NULL,
-                        NULL);
-    igCheckbox("Include panels in screenshots", &settings->include_panels_in_screenshots);
-    igTextDisabled("F12 saves the picture at window size. An empty folder uses the default one.");
+    ui_row_input_text("Folder", default_folder, settings->screenshot_folder, sizeof(settings->screenshot_folder));
+    ui_row_checkbox("Include panels in screenshots", &settings->include_panels_in_screenshots);
+    ui_hint("F12 saves the picture at window size. An empty folder uses the default one.");
 }
 
 void settings_draw_no_signal(const char* detail)
@@ -3267,8 +3432,7 @@ void settings_draw_no_signal(const char* detail)
                                    ImGuiWindowFlags_NoBringToFrontOnFocus;
     if (igBegin("No signal", NULL, flags))
     {
-        // Ceiling: the default font scaled up looks soft. Upgrade: a larger font if the overlay gets a font setup.
-        igPushFont(NULL, igGetFontSize() * 2.5f);
+        ui_push_title_font(32.0f);
         const char* title = "No signal";
         const float window_width = igGetWindowWidth();
         igSetCursorPosX((window_width - igCalcTextSize(title, NULL, false, -1.0f).x) * 0.5f);
@@ -3287,7 +3451,7 @@ static void overlay_draw_window_controls(Settings* settings)
 {
     static const char* const mode_names[] = {"Windowed", "Borderless fullscreen", "Exclusive fullscreen"};
     const int selected = !settings->fullscreen ? 0 : settings->exclusive_fullscreen ? 2 : 1;
-    if (igBeginCombo("Window", mode_names[selected], 0))
+    if (ui_row_combo_begin("Window mode", mode_names[selected]))
     {
         for (int mode_index = 0; mode_index < (int)SDL_arraysize(mode_names); ++mode_index)
         {
@@ -3303,16 +3467,17 @@ static void overlay_draw_window_controls(Settings* settings)
         }
         igEndCombo();
     }
+    ui_row_end();
     if (selected == 2)
     {
-        igTextDisabled("Exclusive minimizes when another app takes focus.");
+        ui_hint("Exclusive minimizes when another app takes focus.");
     }
 
     // Presets, not a slider: the UI rescales on change, which would move a slider under the mouse.
     static const float ui_scale_presets[] = {0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f};
     char preview[16];
     SDL_snprintf(preview, sizeof(preview), "%d%%", (int)SDL_lroundf(settings->ui_scale * 100.0f));
-    if (igBeginCombo("UI scale", preview, 0))
+    if (ui_row_combo_begin("UI scale", preview))
     {
         for (int preset_index = 0; preset_index < (int)SDL_arraysize(ui_scale_presets); ++preset_index)
         {
@@ -3325,15 +3490,16 @@ static void overlay_draw_window_controls(Settings* settings)
         }
         igEndCombo();
     }
-    igTextDisabled("On top of the display's scaling setting.");
+    ui_row_end();
+    ui_hint("On top of the display's scaling setting.");
 }
 
-void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom, float top_offset)
+void settings_draw_corner_notice(const char* window_id, const char* text, bool at_bottom, float edge_offset)
 {
     // Right side, so a notice never covers the settings overlay or the range hint at the top left.
     const ImGuiIO* io = igGetIO_Nil();
-    const float margin = OVERLAY_EDGE_MARGIN * overlay_scale();
-    const ImVec2_c position = {io->DisplaySize.x - margin, at_bottom ? io->DisplaySize.y - margin : margin + top_offset};
+    const float margin = OVERLAY_EDGE_MARGIN * ui_scale();
+    const ImVec2_c position = {io->DisplaySize.x - margin, at_bottom ? io->DisplaySize.y - margin - edge_offset : margin + edge_offset};
     const ImVec2_c pivot = {1.0f, at_bottom ? 1.0f : 0.0f};
     igSetNextWindowPos(position, ImGuiCond_Always, pivot);
     igSetNextWindowBgAlpha(0.75f);
@@ -3359,125 +3525,69 @@ static bool hover_controls_button(const char* label, const char* tooltip)
     return clicked;
 }
 
-// Icon button size and the space between and around them, in unscaled pixels.
-#define PANEL_ICON_BUTTON_SIZE 40.0f
-#define PANEL_ICON_SPACING 6.0f
+// Icon size and the space between the icons, in unscaled pixels.
+#define PANEL_ICON_SIZE 58.0f
+#define PANEL_ICON_SPACING 14.0f
+// Room on both sides of the icons, for the shadow on the left and the dot of an open panel on the right.
+#define PANEL_ICON_MARGIN 14.0f
 
-// Shapes rather than an icon font, so they stay sharp at any UI scale and need no extra file.
-// Ceiling: tedious past about six icons. Upgrade: a subset icon font embedded in the executable.
-static void panel_icon_draw(ImDrawList* draw_list, PanelId icon, ImVec2_c center, float radius, ImU32 color)
+// Toggles *is_open on a click.
+static void panel_icon_button(const char* id, UiAppIcon icon, float size, const char* tooltip, bool* is_open)
 {
-    const float thickness = radius * 0.2f;
-    switch (icon)
+    const ImVec2_c corner = igGetCursorScreenPos();
+    if (ui_app_icon_button(id, icon, size, *is_open))
     {
-    case PANEL_SETTINGS: // A gear: a ring with eight teeth.
-        ImDrawList_AddCircle(draw_list, center, radius * 0.55f, color, 0, radius * 0.35f, 0);
-        for (int tooth_index = 0; tooth_index < 8; ++tooth_index)
-        {
-            const float angle = (float)tooth_index * SDL_PI_F / 4.0f;
-            const ImVec2_c direction = {SDL_cosf(angle), SDL_sinf(angle)};
-            const ImVec2_c inner = {center.x + direction.x * radius * 0.65f, center.y + direction.y * radius * 0.65f};
-            const ImVec2_c outer = {center.x + direction.x * radius, center.y + direction.y * radius};
-            ImDrawList_AddLine(draw_list, inner, outer, color, radius * 0.32f, 0);
-        }
-        break;
-    case PANEL_LOG: // A list: four lines, each after a dot.
-        for (int line_index = 0; line_index < 4; ++line_index)
-        {
-            const float y = center.y + ((float)line_index - 1.5f) * radius * 0.5f;
-            const ImVec2_c dot = {center.x - radius * 0.8f, y};
-            const ImVec2_c start = {center.x - radius * 0.4f, y};
-            const ImVec2_c end = {center.x + radius * (line_index % 2 == 0 ? 0.9f : 0.5f), y};
-            ImDrawList_AddCircleFilled(draw_list, dot, thickness * 0.6f, color, 0);
-            ImDrawList_AddLine(draw_list, start, end, color, thickness, 0);
-        }
-        break;
-    case PANEL_NOTES: // A page with a folded corner and two lines of text.
-    {
-        const float left = center.x - radius * 0.7f;
-        const float right = center.x + radius * 0.7f;
-        const float fold = radius * 0.55f;
-        const ImVec2_c outline[] = {{left, center.y - radius},         {right - fold, center.y - radius},
-                                    {right, center.y - radius + fold}, {right, center.y + radius},
-                                    {left, center.y + radius}};
-        ImDrawList_AddPolyline(draw_list, outline, (int)SDL_arraysize(outline), color, thickness, ImDrawFlags_Closed);
-        for (int line_index = 0; line_index < 2; ++line_index)
-        {
-            const float y = center.y + ((float)line_index * 0.5f + 0.05f) * radius;
-            const ImVec2_c start = {center.x - radius * 0.35f, y};
-            const ImVec2_c end = {center.x + radius * 0.35f, y};
-            ImDrawList_AddLine(draw_list, start, end, color, thickness, 0);
-        }
-        break;
+        *is_open = !*is_open;
     }
-    default:
-        break;
-    }
-}
-
-// Toggles *is_open on a click and stays highlighted while it is set.
-static void panel_icon_button(const char* id, PanelId icon, const char* tooltip, bool* is_open)
-{
-    const float size = PANEL_ICON_BUTTON_SIZE * overlay_scale();
-    const ImVec2_c button_size = {size, size};
-    const ImVec4_c clear_color = {0.0f, 0.0f, 0.0f, 0.0f};
-    igPushStyleColor_Vec4(ImGuiCol_Button, *is_open ? igGetStyle()->Colors[ImGuiCol_ButtonActive] : clear_color);
-    const bool clicked = igButton(id, button_size);
-    igPopStyleColor(1);
-    const ImVec2_c corner = igGetItemRectMin();
-    const ImVec2_c center = {corner.x + size * 0.5f, corner.y + size * 0.5f};
-    panel_icon_draw(igGetWindowDrawList(), icon, center, size * 0.28f, igGetColorU32_Col(ImGuiCol_Text, 1.0f));
     if (igIsItemHovered(0))
     {
         // Left of the column. At the mouse it would cover the icon below.
-        const ImVec2_c tooltip_position = {corner.x - 2.0f * PANEL_ICON_SPACING * overlay_scale(), center.y};
+        const ImVec2_c tooltip_position = {corner.x - 12.0f * ui_scale(), corner.y + size * 0.5f};
         const ImVec2_c tooltip_pivot = {1.0f, 0.5f};
         igSetNextWindowPos(tooltip_position, ImGuiCond_Always, tooltip_pivot);
         igSetTooltip("%s", tooltip);
     }
-    if (clicked)
-    {
-        *is_open = !*is_open;
-    }
 }
 
-// Centered on the right edge, but never above minimum_top, so a small window does not push it into the bar.
-// Returns whether the mouse is over it.
-static bool settings_draw_panel_icons(Settings* settings, float minimum_top)
+// Centered on the right edge, but clear of the buttons above and below, and smaller in a window too low for all of them.
+static void settings_draw_panel_icons(Settings* settings, float minimum_top, float maximum_bottom)
 {
     const ImGuiIO* io = igGetIO_Nil();
-    const float scale = overlay_scale();
+    const float scale = ui_scale();
     const float spacing = PANEL_ICON_SPACING * scale;
-    const float height = (float)PANEL_COUNT * (PANEL_ICON_BUTTON_SIZE * scale + spacing) + spacing;
-    const ImVec2_c position = {io->DisplaySize.x - OVERLAY_EDGE_MARGIN * scale,
-                               SDL_max((io->DisplaySize.y - height) * 0.5f, minimum_top)};
+    const float margin = PANEL_ICON_MARGIN * scale;
+    const float free_height = maximum_bottom - minimum_top - 2.0f * margin - (float)(PANEL_COUNT - 1) * spacing;
+    const float size = SDL_clamp(free_height / (float)PANEL_COUNT, 28.0f, PANEL_ICON_SIZE * scale);
+    const float height = (float)PANEL_COUNT * size + (float)(PANEL_COUNT - 1) * spacing + 2.0f * margin;
+    const float top = SDL_max(SDL_min((io->DisplaySize.y - height) * 0.5f, maximum_bottom - height), minimum_top);
+    const ImVec2_c position = {io->DisplaySize.x - 4.0f * scale, top};
     const ImVec2_c pivot = {1.0f, 0.0f};
+    const ImVec2_c padding = {margin, margin};
     const ImVec2_c spacing_vector = {spacing, spacing};
     igSetNextWindowPos(position, ImGuiCond_Always, pivot);
-    igSetNextWindowBgAlpha(0.75f);
-    igPushStyleVar_Vec2(ImGuiStyleVar_WindowPadding, spacing_vector);
+    igPushStyleVar_Vec2(ImGuiStyleVar_WindowPadding, padding);
     igPushStyleVar_Vec2(ImGuiStyleVar_ItemSpacing, spacing_vector);
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                                    ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings |
-                                   ImGuiWindowFlags_NoNav;
-    bool is_hovered = false;
-    if (igBegin("Panel icons", NULL, flags))
+                                   ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoBackground;
+    const bool is_shown = igBegin("Panel icons", NULL, flags);
+    igPopStyleVar(2); // Only for the column, not for the tooltips.
+    igPushStyleVar_Vec2(ImGuiStyleVar_ItemSpacing, spacing_vector);
+    if (is_shown)
     {
-        panel_icon_button("##Settings", PANEL_SETTINGS, "Settings (F1)", &settings->overlay_visible);
-        panel_icon_button("##Log", PANEL_LOG, "Log (the key left of 1)", &settings->log_panel_visible);
-        panel_icon_button("##Notes", PANEL_NOTES, "Notes", &settings->notes_panel_visible);
-        is_hovered = igIsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows);
+        panel_icon_button("##Settings", UI_APP_ICON_SETTINGS, size, "Settings (F1)", &settings->overlay_visible);
+        panel_icon_button("##Log", UI_APP_ICON_LOG, size, "Log (the key left of 1)", &settings->log_panel_visible);
+        panel_icon_button("##Notes", UI_APP_ICON_NOTES, size, "Notes", &settings->notes_panel_visible);
     }
+    igPopStyleVar(1);
     igEnd();
-    igPopStyleVar(2);
-    return is_hovered;
 }
 
-HoverControlsResult settings_draw_hover_controls(Settings* settings)
+HoverControlsResult settings_draw_hover_controls(Settings* settings, float bottom_inset)
 {
-    HoverControlsResult result = {HOVER_CONTROLS_ACTION_NONE, false, 0.0f};
+    HoverControlsResult result = {HOVER_CONTROLS_ACTION_NONE, 0.0f, 0.0f};
     const ImGuiIO* io = igGetIO_Nil();
-    const float margin = OVERLAY_EDGE_MARGIN * overlay_scale();
+    const float margin = OVERLAY_EDGE_MARGIN * ui_scale();
     const ImVec2_c position = {io->DisplaySize.x - margin, margin};
     const ImVec2_c pivot = {1.0f, 0.0f};
     igSetNextWindowPos(position, ImGuiCond_Always, pivot);
@@ -3508,15 +3618,34 @@ HoverControlsResult settings_draw_hover_controls(Settings* settings)
         {
             result.action = HOVER_CONTROLS_ACTION_QUIT;
         }
-        result.is_hovered = igIsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows);
         const ImVec2_c size = igGetWindowSize();
-        result.height = size.y + 6.0f * overlay_scale();
+        result.top_height = size.y + 6.0f * ui_scale();
     }
     igEnd();
-    if (settings_draw_panel_icons(settings, margin + result.height))
+    // Away from the bar, so nobody hides everything when reaching for "Exit".
+    const ImVec2_c hide_position = {io->DisplaySize.x - margin, io->DisplaySize.y - margin - bottom_inset};
+    const ImVec2_c hide_pivot = {1.0f, 1.0f};
+    igSetNextWindowPos(hide_position, ImGuiCond_Always, hide_pivot);
+    igSetNextWindowBgAlpha(0.75f);
+    if (igBegin("Hide control", NULL, flags))
     {
-        result.is_hovered = true;
+        if (igButton("Hide", overlay_zero_size))
+        {
+            result.action = HOVER_CONTROLS_ACTION_HIDE;
+        }
+        const ImVec2_c size = igGetWindowSize();
+        if (igIsItemHovered(0))
+        {
+            // Left of the button. Below the mouse the taskbar would cover it.
+            const ImVec2_c tooltip_position = {hide_position.x - size.x - 6.0f * ui_scale(), hide_position.y - size.y * 0.5f};
+            const ImVec2_c tooltip_pivot = {1.0f, 0.5f};
+            igSetNextWindowPos(tooltip_position, ImGuiCond_Always, tooltip_pivot);
+            igSetTooltip("Hide the buttons and every window that is not pinned");
+        }
+        result.bottom_height = bottom_inset + size.y + 6.0f * ui_scale();
     }
+    igEnd();
+    settings_draw_panel_icons(settings, margin + result.top_height, io->DisplaySize.y - margin - result.bottom_height);
     return result;
 }
 
@@ -3531,8 +3660,11 @@ static void overlay_draw_licenses(void)
                                viewport->WorkPos.y + (viewport->WorkSize.y - size.y) * 0.5f};
     igSetNextWindowPos(position, ImGuiCond_FirstUseEver, overlay_zero_size);
     igSetNextWindowSize(size, ImGuiCond_FirstUseEver);
-    if (igBegin("Licenses", &licenses_are_visible, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_HorizontalScrollbar))
+    if (igBegin("Licenses", NULL, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse |
+                                      (licenses_were_open ? ImGuiWindowFlags_NoFocusOnAppearing : 0)))
     {
+        window_draw_header("Licenses", &licenses_are_visible, NULL);
+        igBeginChild_Str("Texts", overlay_zero_size, ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
         for (int index = 0; index < embedded_license_count; ++index)
         {
             if (igCollapsingHeader_TreeNodeFlags(embedded_licenses[index].name, ImGuiTreeNodeFlags_None))
@@ -3540,9 +3672,14 @@ static void overlay_draw_licenses(void)
                 igTextUnformatted(embedded_licenses[index].text, NULL);
             }
         }
+        igEndChild();
     }
     igEnd();
 }
+
+// The smallest size of a panel, in unscaled pixels.
+#define PANEL_MIN_WIDTH 420.0f
+#define PANEL_MIN_HEIGHT 200.0f
 
 // Session state of a panel. UI thread only.
 typedef struct PanelSession
@@ -3551,20 +3688,38 @@ typedef struct PanelSession
     float scale;
     ImVec2_c position;
     ImVec2_c size;
-    bool is_opacity_previewed; // The slider was held in the last draw.
+    bool is_see_through; // In this draw.
+    bool was_open;       // In the last draw, or hidden since.
 } PanelSession;
 
 static PanelSession panel_sessions[PANEL_COUNT];
 
-// Begins a panel's window, faded and without input while it is idle. default_position and default_size place it
-// until the user does, and default_size is zero for a panel that fits its content. Call panel_end in any case.
-static bool panel_begin(const Settings* settings, PanelId panel, const char* title, bool* is_open, ImVec2_c default_position,
-                        ImVec2_c default_size, ImGuiWindowFlags flags, bool controls_are_shown)
+static float panel_minimum_width(void)
+{
+    return SDL_min(PANEL_MIN_WIDTH * ui_scale(), igGetIO_Nil()->DisplaySize.x);
+}
+
+static float panel_minimum_height(void)
+{
+    return SDL_min(PANEL_MIN_HEIGHT * ui_scale(), igGetIO_Nil()->DisplaySize.y);
+}
+
+// The width between the left edge and the icon column.
+static float panel_free_width(void)
+{
+    return igGetIO_Nil()->DisplaySize.x - (PANEL_ICON_SIZE + 2.0f * PANEL_ICON_MARGIN) * ui_scale();
+}
+
+// Begins a panel's window. While it is kept on screen the video shows through it, and it takes no input while idle, that is
+// without the hover controls. default_position and default_size place it until
+// the user does. It has no title bar: panel_draw_header draws one, and any empty space moves it. Call panel_end in any case.
+static bool panel_begin(const Settings* settings, PanelId panel, const char* title, ImVec2_c default_position,
+                        ImVec2_c default_size, bool controls_are_shown)
 {
     const PanelLayout* layout = &settings->panels[panel];
     PanelSession* session = &panel_sessions[panel];
     const ImVec2_c display_size = igGetIO_Nil()->DisplaySize;
-    const float scale = overlay_scale();
+    const float scale = ui_scale();
     const bool is_placed_again =
         session->display_size.x != display_size.x || session->display_size.y != display_size.y || session->scale != scale;
     session->display_size = display_size;
@@ -3581,42 +3736,35 @@ static bool panel_begin(const Settings* settings, PanelId panel, const char* tit
     {
         igSetNextWindowPos(default_position, condition, overlay_zero_size);
     }
-    if (default_size.x > 0.0f)
-    {
-        const bool has_size = layout->has_place && layout->width > 0.0f && layout->height > 0.0f;
-        const ImVec2_c size = {SDL_min(has_size ? layout->width * scale : default_size.x, display_size.x),
-                               SDL_min(has_size ? layout->height * scale : default_size.y, display_size.y)};
-        igSetNextWindowSize(size, condition);
-    }
-    igSetNextWindowBgAlpha(0.88f);
+    const bool has_size = layout->has_place && layout->width > 0.0f && layout->height > 0.0f;
+    const ImVec2_c size = {SDL_min(has_size ? layout->width * scale : default_size.x, display_size.x),
+                           SDL_min(has_size ? layout->height * scale : default_size.y, display_size.y)};
+    igSetNextWindowSize(size, condition);
+    const ImVec2_c minimum_size = {panel_minimum_width(), panel_minimum_height()};
+    igSetNextWindowSizeConstraints(minimum_size, display_size, NULL, NULL);
     const bool is_idle = layout->is_kept_on_screen && !controls_are_shown;
-    const float opacity = is_idle || session->is_opacity_previewed ? (float)layout->opacity_percent / 100.0f : 1.0f;
-    igPushStyleVar_Float(ImGuiStyleVar_Alpha, opacity);
-    // A panel that comes back at launch must not take the focus either.
-    return igBegin(title, is_open, flags | (is_idle ? ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing : 0));
+    // Kept, because the pin and the slider in the header change the layout during the draw.
+    session->is_see_through = layout->is_kept_on_screen;
+    const float opacity = (float)layout->opacity_percent / 100.0f;
+    if (session->is_see_through)
+    {
+        igSetNextWindowBgAlpha(opacity);
+        ui_begin_see_through(opacity);
+    }
+    ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse;
+    flags |= is_idle ? ImGuiWindowFlags_NoInputs : 0;
+    // Only a panel that was just opened comes to the front, not one that was hidden or that comes back at launch.
+    flags |= is_idle || session->was_open ? ImGuiWindowFlags_NoFocusOnAppearing : 0;
+    return igBegin(title, NULL, flags);
 }
 
-// The first row of every panel.
-static void panel_draw_keep_controls(Settings* settings, PanelId panel)
+static void panel_draw_header(Settings* settings, PanelId panel, const char* title, bool* is_open)
 {
-    PanelLayout* layout = &settings->panels[panel];
-    igCheckbox("Keep on screen", &layout->is_kept_on_screen);
-    if (igIsItemHovered(0))
-    {
-        igSetTooltip("Stays over the video while you play and ignores the mouse and keyboard. Move the mouse to use it.");
-    }
-    panel_sessions[panel].is_opacity_previewed = false;
-    if (layout->is_kept_on_screen)
-    {
-        igSameLine(0.0f, -1.0f);
-        igSetNextItemWidth(140.0f * overlay_scale());
-        igSliderInt("Opacity", &layout->opacity_percent, PANEL_OPACITY_MIN_PERCENT, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp);
-        panel_sessions[panel].is_opacity_previewed = igIsItemActive();
-    }
+    window_draw_header(title, is_open, &settings->panels[panel]);
 }
 
-// Ends the panel's window and records where the user dragged it. Returns whether it is kept and in use.
-static bool panel_end(Settings* settings, PanelId panel, bool fits_content)
+// Ends the panel's window and records where the user dragged it.
+static void panel_end(Settings* settings, PanelId panel)
 {
     PanelLayout* layout = &settings->panels[panel];
     PanelSession* session = &panel_sessions[panel];
@@ -3624,7 +3772,7 @@ static bool panel_end(Settings* settings, PanelId panel, bool fits_content)
     const ImVec2_c size = igGetWindowSize();
     const bool is_focused = igIsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
     const bool has_moved = position.x != session->position.x || position.y != session->position.y ||
-                           (!fits_content && (size.x != session->size.x || size.y != session->size.y));
+                           size.x != session->size.x || size.y != session->size.y;
     session->position = position;
     session->size = size;
     if (has_moved && is_focused && igIsMouseDragging(ImGuiMouseButton_Left, -1.0f))
@@ -3634,78 +3782,254 @@ static bool panel_end(Settings* settings, PanelId panel, bool fits_content)
         layout->has_place = true;
         layout->anchor_x = free_width > 0.0f ? SDL_clamp(position.x / free_width, 0.0f, 1.0f) : 0.0f;
         layout->anchor_y = free_height > 0.0f ? SDL_clamp(position.y / free_height, 0.0f, 1.0f) : 0.0f;
-        layout->width = fits_content ? 0.0f : size.x / session->scale;
-        layout->height = fits_content ? 0.0f : size.y / session->scale;
+        layout->width = size.x / session->scale;
+        layout->height = size.y / session->scale;
     }
-    const bool is_in_use =
-        layout->is_kept_on_screen &&
-        (igIsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) ||
-         (is_focused && igIsAnyItemActive()) || igIsPopupOpen_Str(NULL, ImGuiPopupFlags_AnyPopup));
     igEnd();
-    igPopStyleVar(1);
-    return is_in_use;
+    if (session->is_see_through)
+    {
+        ui_end_see_through();
+    }
 }
 
-bool settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
-                           const OverlayStatus* status, bool controls_are_shown)
+// Sections of the settings panel, in the order of the sidebar.
+typedef enum OverlaySection
 {
-    const float margin = OVERLAY_EDGE_MARGIN * overlay_scale();
-    const ImVec2_c position = {margin, margin};
-    if (panel_begin(settings, PANEL_SETTINGS, "Capture Viewer", NULL, position, overlay_zero_size,
-                    ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse, controls_are_shown))
+    OVERLAY_SECTION_VIDEO = 0,
+    OVERLAY_SECTION_AUDIO,
+    OVERLAY_SECTION_COLOR,
+    OVERLAY_SECTION_PICTURE,
+    OVERLAY_SECTION_WINDOW,
+    OVERLAY_SECTION_SCREENSHOTS,
+    OVERLAY_SECTION_UPDATES,
+    OVERLAY_SECTION_STATUS,
+    OVERLAY_SECTION_COUNT
+} OverlaySection;
+
+static const char* const overlay_section_names[OVERLAY_SECTION_COUNT] = {"Video",  "Audio",       "Color",   "Picture",
+                                                                   "Window", "Screenshots", "Updates", "Status"};
+static const UiGlyph overlay_section_glyphs[OVERLAY_SECTION_COUNT] = {UI_GLYPH_VIDEO,  UI_GLYPH_AUDIO,       UI_GLYPH_COLOR,
+                                                                UI_GLYPH_PICTURE, UI_GLYPH_WINDOW,     UI_GLYPH_SCREENSHOTS,
+                                                                UI_GLYPH_UPDATES, UI_GLYPH_STATUS};
+
+// UI thread only, kept for the session.
+static OverlaySection overlay_section = OVERLAY_SECTION_VIDEO; // The one at the top of the page. The sidebar marks it.
+static int overlay_section_to_show = -1;                       // Clicked in the sidebar. -1 = none.
+static bool overlay_is_picture_dragged; // A slider that changes the picture was held in the last draw.
+
+static void overlay_draw_sidebar(const OverlayStatus* status)
+{
+    ui_space(10.0f);
+    for (int section_index = 0; section_index < OVERLAY_SECTION_COUNT; ++section_index)
     {
-        panel_draw_keep_controls(settings, PANEL_SETTINGS);
-        igPushItemWidth(360.0f * overlay_scale());
-        if (status->available_version[0] != '\0' && !settings->update_popup_visible)
+        const bool has_mark = (section_index == OVERLAY_SECTION_UPDATES && status->available_version[0] != '\0') ||
+                              (section_index == OVERLAY_SECTION_STATUS && status->is_under_delivering);
+        if (ui_navigation_item(overlay_section_names[section_index], overlay_section_glyphs[section_index],
+                               section_index == (int)overlay_section, has_mark))
         {
-            overlay_draw_update_notice(settings, status);
+            overlay_section_to_show = section_index;
         }
-        igSeparatorText("Video");
+    }
+    // The build at the bottom, or below the sections when they need the whole height.
+    char build[64];
+    SDL_snprintf(build, sizeof(build), "%s (%s)", status->app_version, status->app_commit);
+    const float bottom_height = 34.0f * ui_scale();
+    ui_space(8.0f);
+    igSetCursorPosX(22.0f * ui_scale()); // In line with the icons.
+    igSetCursorPosY(SDL_max(igGetCursorPosY(), igGetWindowHeight() - bottom_height));
+    ui_hint(build);
+    ui_space(8.0f);
+}
+
+static void overlay_draw_section(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
+                                 const OverlayStatus* status, OverlaySection section)
+{
+    const bool has_camera = device_catalog_find_camera(catalog, settings->camera_id) != NULL;
+    switch (section)
+    {
+    case OVERLAY_SECTION_VIDEO:
         overlay_draw_video_controls(settings, catalog, store, status->slow_mode_count);
-        igSeparatorText("Audio");
+        break;
+    case OVERLAY_SECTION_AUDIO:
         overlay_draw_audio_controls(settings, catalog);
-        igSeparatorText("Color");
-        if (status->range_switched_by_detection)
-        {
-            overlay_draw_range_switch_notice(settings);
-        }
+        break;
+    case OVERLAY_SECTION_COLOR:
+        ui_section_title("Signal");
         overlay_draw_color_controls(settings);
-        if (device_catalog_find_camera(catalog, settings->camera_id) != NULL)
+        if (has_camera)
         {
-            igSeparatorText("Picture");
-            overlay_draw_picture_controls(settings, status);
+            ui_section_title("White balance");
+            overlay_draw_white_balance_controls(settings, status);
         }
-        igSeparatorText("Scaling");
+        break;
+    case OVERLAY_SECTION_PICTURE:
+        if (has_camera)
+        {
+            ui_section_title("Adjust");
+            overlay_draw_adjust_controls(settings);
+            overlay_draw_picture_reset(settings);
+        }
+        ui_section_title("Scaling");
         overlay_draw_scaling_controls(settings);
-        igSeparatorText("Window");
+        ui_section_title("Cleanup");
+        overlay_draw_cleanup_controls(settings);
+        break;
+    case OVERLAY_SECTION_WINDOW:
         overlay_draw_window_controls(settings);
-        igSeparatorText("Screenshots");
+        ui_section_title("Shortcuts");
+        ui_row_text("Settings", "F1");
+        ui_row_text("Log", "The key left of 1");
+        ui_row_text("Fullscreen", "F11 or Alt+Enter");
+        ui_row_text("Screenshot", "F12");
+        ui_row_text("Close the front window", "Esc");
+        ui_hint("Move the mouse over the video for the buttons, icons and open windows. Pinned windows stay.");
+        break;
+    case OVERLAY_SECTION_SCREENSHOTS:
         overlay_draw_screenshot_controls(settings);
-        igSeparatorText("Updates");
+        break;
+    case OVERLAY_SECTION_UPDATES:
         overlay_draw_update_controls(settings, status);
-        igSeparatorText("Status");
+        ui_section_title("About");
+        if (igButton("Licenses", overlay_zero_size))
+        {
+            licenses_are_visible = !licenses_are_visible;
+        }
+        break;
+    case OVERLAY_SECTION_STATUS:
         overlay_draw_status(status);
         if (igButton(settings->log_panel_visible ? "Hide log" : "Show log", overlay_zero_size))
         {
             settings->log_panel_visible = !settings->log_panel_visible;
         }
-        igSameLine(0.0f, -1.0f);
-        if (igButton("Licenses", overlay_zero_size))
-        {
-            licenses_are_visible = !licenses_are_visible;
-        }
-        igSeparator();
-        igTextDisabled("F1 hide this overlay   ` log   F11 or Alt+Enter fullscreen   F12 screenshot   Move the mouse for quick controls");
-        igPopItemWidth();
+        break;
+    default:
+        break;
     }
-    bool is_in_use = panel_end(settings, PANEL_SETTINGS, true);
-    if (licenses_are_visible)
+}
+
+// All sections below each other. Scrolls to the one clicked in the sidebar and records which one is at the top.
+static void overlay_draw_page(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
+                              const OverlayStatus* status)
+{
+    const float scale = ui_scale();
+    const float first_y = igGetCursorPosY(); // The page's top padding.
+    const float scroll_y = igGetScrollY();
+    float section_y = first_y;
+    for (int section_index = 0; section_index < OVERLAY_SECTION_COUNT; ++section_index)
+    {
+        if (section_index > 0)
+        {
+            ui_space(24.0f);
+        }
+        section_y = igGetCursorPosY();
+        // A little early, so rounding does not leave the section before marked after a click.
+        if (section_index == 0 || scroll_y + 8.0f * scale >= section_y - first_y)
+        {
+            overlay_section = (OverlaySection)section_index;
+        }
+        if (section_index == overlay_section_to_show)
+        {
+            igSetScrollY_Float(section_y - first_y);
+        }
+        igPushID_Int(section_index); // Sections may use the same labels.
+        ui_page_title(overlay_section_names[section_index]);
+        overlay_draw_section(settings, catalog, store, status, (OverlaySection)section_index);
+        igPopID();
+        const bool is_slider_dragged = ui_take_slider_drag();
+        if (section_index == OVERLAY_SECTION_COLOR || section_index == OVERLAY_SECTION_PICTURE)
+        {
+            overlay_is_picture_dragged = is_slider_dragged || overlay_is_picture_dragged;
+        }
+    }
+    overlay_section_to_show = -1;
+    // Space below, so that the last section reaches the top as well.
+    const ImVec2_c rest = {0.0f, igGetWindowHeight() - (igGetCursorPosY() - section_y) - 2.0f * first_y};
+    if (rest.y > 0.0f)
+    {
+        igDummy(rest);
+    }
+}
+
+void settings_draw_overlay(Settings* settings, const DeviceCatalog* catalog, const SettingsStore* store,
+                           const OverlayStatus* status, bool controls_are_shown)
+{
+    const float scale = ui_scale();
+    const float margin = OVERLAY_EDGE_MARGIN * scale;
+    const ImVec2_c display_size = igGetIO_Nil()->DisplaySize;
+    // Centered beside the icon column, and below the buttons at the top right, which would cover its close button.
+    const float top = HOVER_CONTROLS_BOTTOM * scale;
+    const float free_width = panel_free_width();
+    const ImVec2_c size = {SDL_max(SDL_min(880.0f * scale, free_width - 2.0f * margin), panel_minimum_width()),
+                           SDL_max(SDL_min(580.0f * scale, display_size.y - top - margin), panel_minimum_height())};
+    const ImVec2_c position = {SDL_max((free_width - size.x) * 0.5f, margin), SDL_max((display_size.y - size.y) * 0.5f, SDL_min(top, display_size.y - size.y))};
+    const ImVec2_c page_padding = {28.0f * scale, 22.0f * scale};
+    const ImVec2_c popup_padding = igGetStyle()->WindowPadding;
+    // Out of the way of the picture while a slider changes it. The slider's own row stays.
+    igPushStyleVar_Float(ImGuiStyleVar_Alpha, overlay_is_picture_dragged ? 0.12f : 1.0f);
+    overlay_is_picture_dragged = false;
+    igPushStyleVar_Vec2(ImGuiStyleVar_WindowPadding, overlay_zero_size);
+    const bool is_shown = panel_begin(settings, PANEL_SETTINGS, "Capture Viewer", position, size, controls_are_shown);
+    if (is_shown)
+    {
+        igPushStyleVar_Vec2(ImGuiStyleVar_WindowPadding, popup_padding);
+        panel_draw_header(settings, PANEL_SETTINGS, "Settings", &settings->overlay_visible);
+        igPopStyleVar(1);
+        igSetCursorPosX(0.0f);
+        igSetCursorPosY(WINDOW_HEADER_HEIGHT * scale);
+        // The two parts scroll on their own. The sidebar gives way in a narrow window.
+        const ImVec2_c sidebar_size = {SDL_min(210.0f * scale, igGetWindowWidth() * 0.4f), 0.0f};
+        const ImVec2_c no_spacing = {0.0f, 0.0f};
+        const ImVec2_c spacing = igGetStyle()->ItemSpacing;
+        igPushStyleVar_Vec2(ImGuiStyleVar_ItemSpacing, no_spacing);
+        if (igBeginChild_Str("Sidebar", sidebar_size, ImGuiChildFlags_None, 0))
+        {
+            overlay_draw_sidebar(status);
+        }
+        igEndChild();
+        const ImVec2_c line_start = {igGetItemRectMax().x, igGetItemRectMin().y};
+        const ImVec2_c line_end = {line_start.x + 1.0f, igGetItemRectMax().y};
+        ImDrawList_AddRectFilled(igGetWindowDrawList(), line_start, line_end, igGetColorU32_Col(ImGuiCol_Border, 1.0f), 0.0f, 0);
+        igSameLine(0.0f, 1.0f);
+        igBeginGroup();
+        igPushStyleVar_Vec2(ImGuiStyleVar_WindowPadding, page_padding);
+        const bool has_range_notice = status->range_switched_by_detection;
+        const bool has_update_notice = status->available_version[0] != '\0' && !settings->update_popup_visible;
+        // Above the page, so they show wherever it is scrolled to.
+        if (has_range_notice || has_update_notice)
+        {
+            if (igBeginChild_Str("Notices", overlay_zero_size, ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_AutoResizeY, 0))
+            {
+                igPushStyleVar_Vec2(ImGuiStyleVar_ItemSpacing, spacing);
+                if (has_range_notice)
+                {
+                    overlay_draw_range_switch_notice(settings);
+                }
+                if (has_update_notice)
+                {
+                    overlay_draw_update_notice(settings, status);
+                }
+                igPopStyleVar(1);
+            }
+            igEndChild();
+            igSeparator();
+        }
+        const bool is_page_shown = igBeginChild_Str("Page", overlay_zero_size, ImGuiChildFlags_AlwaysUseWindowPadding, 0);
+        igPopStyleVar(2);
+        igPushStyleVar_Vec2(ImGuiStyleVar_WindowPadding, popup_padding); // For open lists and tooltips.
+        if (is_page_shown)
+        {
+            overlay_draw_page(settings, catalog, store, status);
+        }
+        igPopStyleVar(1);
+        igEndChild();
+        igEndGroup();
+    }
+    panel_end(settings, PANEL_SETTINGS);
+    igPopStyleVar(2);
+    if (licenses_are_visible && controls_are_shown) // It has no pin of its own.
     {
         overlay_draw_licenses();
-        // It takes input like an open menu of the panel, so the controls stay up until it is closed.
-        is_in_use = is_in_use || settings->panels[PANEL_SETTINGS].is_kept_on_screen;
     }
-    return is_in_use;
 }
 
 // Log panel filters. UI thread only, kept for the session.
@@ -3729,18 +4053,18 @@ static bool log_panel_shows(const LogEntry* entry)
 
 static void log_panel_draw_line(const LogEntry* entry)
 {
-    char line[LOG_ENTRY_TEXT_CAPACITY + 32];
-    SDL_snprintf(line, sizeof(line), "%9.3f  %-11s %s", (double)entry->time_ns / (double)SDL_NS_PER_SECOND,
-                 log_channel_name(entry->category), entry->text);
+    char line[LOG_ENTRY_TEXT_CAPACITY + 48];
+    // In words too, because not everyone can tell the colors apart.
+    const char* level = entry->priority >= SDL_LOG_PRIORITY_ERROR ? "Error: " : entry->priority == SDL_LOG_PRIORITY_WARN ? "Warning: " : "";
+    SDL_snprintf(line, sizeof(line), "%9.3f  %-11s %s%s", (double)entry->time_ns / (double)SDL_NS_PER_SECOND,
+                 log_channel_name(entry->category), level, entry->text);
     if (entry->priority >= SDL_LOG_PRIORITY_ERROR)
     {
-        const ImVec4_c error_color = {1.0f, 0.4f, 0.35f, 1.0f};
-        igPushStyleColor_Vec4(ImGuiCol_Text, error_color);
+        igPushStyleColor_Vec4(ImGuiCol_Text, ui_color(UI_COLOR_ERROR));
     }
     else if (entry->priority == SDL_LOG_PRIORITY_WARN)
     {
-        const ImVec4_c warning_color = {1.0f, 0.75f, 0.2f, 1.0f};
-        igPushStyleColor_Vec4(ImGuiCol_Text, warning_color);
+        igPushStyleColor_Vec4(ImGuiCol_Text, ui_color(UI_COLOR_WARNING));
     }
     else if (entry->priority < SDL_LOG_PRIORITY_INFO)
     {
@@ -3754,26 +4078,35 @@ static void log_panel_draw_line(const LogEntry* entry)
     igPopStyleColor(1);
 }
 
-bool settings_draw_log_panel(Settings* settings, bool controls_are_shown)
+void settings_draw_log_panel(Settings* settings, bool controls_are_shown)
 {
-    const float scale = overlay_scale();
+    const float scale = ui_scale();
     const float margin = OVERLAY_EDGE_MARGIN * scale;
     const ImGuiViewport* viewport = igGetMainViewport();
-    const ImVec2_c size = {viewport->WorkSize.x * 0.6f, viewport->WorkSize.y * 0.35f};
-    const ImVec2_c position = {viewport->WorkPos.x + viewport->WorkSize.x - size.x - margin,
-                               viewport->WorkPos.y + viewport->WorkSize.y - size.y - margin};
-    if (panel_begin(settings, PANEL_LOG, "Log", &settings->log_panel_visible, position, size, ImGuiWindowFlags_NoCollapse,
-                    controls_are_shown))
+    const float free_width = panel_free_width();
+    const ImVec2_c size = {SDL_max(SDL_min(viewport->WorkSize.x * 0.6f, free_width - margin), panel_minimum_width()),
+                           SDL_max(viewport->WorkSize.y * 0.35f, panel_minimum_height())};
+    const ImVec2_c position = {SDL_max(free_width - size.x, 0.0f), SDL_max(viewport->WorkSize.y - size.y - margin, 0.0f)};
+    if (panel_begin(settings, PANEL_LOG, "Log", position, size, controls_are_shown))
     {
-        panel_draw_keep_controls(settings, PANEL_LOG);
-        igSetNextItemWidth(170.0f * scale);
-        igCombo_Str_arr("Level", &log_panel_level_index, log_panel_level_names, (int)SDL_arraysize(log_panel_level_names), -1);
+        panel_draw_header(settings, PANEL_LOG, "Log", &settings->log_panel_visible);
+        const ImGuiStyle* style = igGetStyle();
+        const float checkbox_size = ui_checkbox_size();
+        const float buttons_width = checkbox_size + style->ItemInnerSpacing.x + igCalcTextSize("Auto-scroll", NULL, false, -1.0f).x +
+                                    igCalcTextSize("Clear", NULL, false, -1.0f).x + 2.0f * style->FramePadding.x +
+                                    2.0f * style->ItemSpacing.x;
+        igSetNextItemWidth(SDL_min(170.0f * scale, igGetContentRegionAvail().x * 0.3f));
+        igCombo_Str_arr("##Level", &log_panel_level_index, log_panel_level_names, (int)SDL_arraysize(log_panel_level_names), -1);
         igSameLine(0.0f, -1.0f);
-        igSetNextItemWidth(220.0f * scale);
+        // The filter gives way in a narrow panel.
+        igSetNextItemWidth(SDL_clamp(igGetContentRegionAvail().x - buttons_width, 40.0f * scale, 220.0f * scale));
         igInputTextWithHint("##Filter", "Filter text or channel", log_panel_filter, sizeof(log_panel_filter), 0, NULL, NULL);
         igSameLine(0.0f, -1.0f);
-        igCheckbox("Auto-scroll", &log_panel_auto_scroll);
+        const float row_y = igGetCursorPosY();
+        igSetCursorPosY(row_y + (igGetFrameHeight() - checkbox_size) * 0.5f);
+        ui_checkbox("Auto-scroll", &log_panel_auto_scroll);
         igSameLine(0.0f, -1.0f);
+        igSetCursorPosY(row_y);
         if (igButton("Clear", overlay_zero_size))
         {
             log_history_clear();
@@ -3781,11 +4114,14 @@ bool settings_draw_log_panel(Settings* settings, bool controls_are_shown)
         const char* file_path = log_file_path();
         if (file_path[0] != '\0')
         {
+            igPushFont(NULL, 13.0f);
             igTextDisabled("Also written to %s", file_path);
+            igPopFont();
         }
         igSeparator();
         if (igBeginChild_Str("Log lines", overlay_zero_size, ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar))
         {
+            ui_push_monospace_font(); // Keeps the columns.
             // No logging until the unlock below, see log_history_lock.
             log_history_lock();
             static int shown_indices[LOG_HISTORY_CAPACITY];
@@ -3809,6 +4145,7 @@ bool settings_draw_log_panel(Settings* settings, bool controls_are_shown)
             }
             ImGuiListClipper_destroy(clipper);
             log_history_unlock();
+            igPopFont();
             // Follows new lines only while scrolled to the bottom, so scrolling up to read holds still.
             if (log_panel_auto_scroll && igGetScrollY() >= igGetScrollMaxY())
             {
@@ -3817,7 +4154,7 @@ bool settings_draw_log_panel(Settings* settings, bool controls_are_shown)
         }
         igEndChild();
     }
-    return panel_end(settings, PANEL_LOG, false);
+    panel_end(settings, PANEL_LOG);
 }
 
 // Notes panel (issue #115)
@@ -3858,7 +4195,7 @@ static void notes_panel_request_dialog(NotesDialog dialog, const NotesKey* key)
 // notes_session or out_pin_change, because the lists are being walked.
 static void notes_panel_draw_row_tools(const Notes* notes, const NotesKey* key, NotesKey* out_pin_change)
 {
-    const float scale = overlay_scale();
+    const float scale = ui_scale();
     const ImVec2_c row_min = igGetItemRectMin();
     const ImVec2_c row_max = igGetItemRectMax();
     const bool is_pinned = notes_is_pinned(notes, key);
@@ -3938,7 +4275,7 @@ static void notes_panel_draw_lists(Notes* notes)
         }
         if (!has_recents)
         {
-            igSeparatorText("Recents");
+            ui_section_title("Recents");
             has_recents = true;
         }
         igPushID_Int(recent_index);
@@ -3954,7 +4291,7 @@ static void notes_panel_draw_lists(Notes* notes)
         igPopID();
     }
 
-    igSeparatorText("Sections");
+    ui_section_title("Sections");
     for (int section_index = 0; section_index < notes->section_count; ++section_index)
     {
         const NotesSection* section = &notes->sections[section_index];
@@ -4040,7 +4377,7 @@ static void notes_panel_draw_dialog(Notes* notes)
             igSetKeyboardFocusHere(0);
             notes_session.is_name_refused = false;
         }
-        igSetNextItemWidth(260.0f * overlay_scale());
+        igSetNextItemWidth(260.0f * ui_scale());
         is_confirmed = igInputTextWithHint("##Name", "Name", notes_session.dialog_name, sizeof(notes_session.dialog_name),
                                            ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll, NULL, NULL);
     }
@@ -4135,9 +4472,8 @@ static void notes_panel_draw_checklist(Notes* notes)
                 }
                 igPushID_Int((int)position);
                 bool is_done = task.is_done;
-                bool is_toggled = igCheckbox("##Done", &is_done);
-                igSameLine(0.0f, style->ItemInnerSpacing.x);
-                igAlignTextToFramePadding();
+                bool is_toggled = ui_checkbox("##Done", &is_done);
+                igSameLine(0.0f, style->ItemInnerSpacing.x); // The checkbox sets the height the text lines up with.
                 igPushStyleColor_Vec4(ImGuiCol_Text, style->Colors[task.is_done ? ImGuiCol_TextDisabled : ImGuiCol_Text]);
                 igTextWrapped("%.*s", (int)(length - task.text_offset), line + task.text_offset);
                 igPopStyleColor(1);
@@ -4178,10 +4514,9 @@ static void notes_panel_draw_checklist(Notes* notes)
 
 static void notes_panel_draw_page(Notes* notes)
 {
-    const ImVec4_c warning_color = {1.0f, 0.75f, 0.3f, 1.0f};
     if (notes->save_error[0] != '\0')
     {
-        igPushStyleColor_Vec4(ImGuiCol_Text, warning_color);
+        igPushStyleColor_Vec4(ImGuiCol_Text, ui_color(UI_COLOR_WARNING));
         igTextWrapped("%s", notes->save_error);
         igPopStyleColor(1);
     }
@@ -4218,17 +4553,17 @@ static void notes_panel_draw_page(Notes* notes)
     igPopID();
 }
 
-bool settings_draw_notes_panel(Settings* settings, Notes* notes, bool controls_are_shown)
+void settings_draw_notes_panel(Settings* settings, Notes* notes, bool controls_are_shown)
 {
-    const float scale = overlay_scale();
+    const float scale = ui_scale();
     const ImGuiViewport* viewport = igGetMainViewport();
-    const ImVec2_c size = {viewport->WorkSize.x * 0.5f, viewport->WorkSize.y * 0.55f};
+    const ImVec2_c size = {SDL_max(viewport->WorkSize.x * 0.5f, panel_minimum_width()),
+                           SDL_max(viewport->WorkSize.y * 0.55f, panel_minimum_height())};
     const ImVec2_c position = {viewport->WorkPos.x + (viewport->WorkSize.x - size.x) * 0.5f,
                                viewport->WorkPos.y + (viewport->WorkSize.y - size.y) * 0.5f};
-    if (panel_begin(settings, PANEL_NOTES, "Notes", &settings->notes_panel_visible, position, size, ImGuiWindowFlags_NoCollapse,
-                    controls_are_shown))
+    if (panel_begin(settings, PANEL_NOTES, "Notes", position, size, controls_are_shown))
     {
-        panel_draw_keep_controls(settings, PANEL_NOTES);
+        panel_draw_header(settings, PANEL_NOTES, "Notes", &settings->notes_panel_visible);
         const NotesKey no_key = notes_panel_key("", "");
         if (igButton("New section", overlay_zero_size))
         {
@@ -4255,7 +4590,9 @@ bool settings_draw_notes_panel(Settings* settings, Notes* notes, bool controls_a
         if (notes->text != NULL)
         {
             igSameLine(0.0f, -1.0f);
-            igCheckbox("Checklist", &notes->is_checklist);
+            const float checkbox_size = ui_checkbox_size();
+            igSetCursorPosY(igGetCursorPosY() + (igGetFrameHeight() - checkbox_size) * 0.5f);
+            ui_checkbox("Checklist", &notes->is_checklist);
             if (igIsItemHovered(0))
             {
                 igSetTooltip("Shows lines like \"- [ ] item\" as checkboxes. Turn it off to edit the text.");
@@ -4285,12 +4622,40 @@ bool settings_draw_notes_panel(Settings* settings, Notes* notes, bool controls_a
             notes->message[0] = '\0';
         }
     }
-    return panel_end(settings, PANEL_NOTES, false);
+    panel_end(settings, PANEL_NOTES);
+}
+
+bool settings_is_ui_busy(const Settings* settings)
+{
+    return settings->eyedropper_active || igIsAnyItemActive() || igIsPopupOpen_Str(NULL, ImGuiPopupFlags_AnyPopup);
+}
+
+bool settings_end_windows(const Settings* settings)
+{
+    if (igIsKeyPressed_Bool(ImGuiKey_Escape, false) && !window_order.is_escape_taken && window_order.closable_is_open != NULL)
+    {
+        *window_order.closable_is_open = false;
+    }
+    // Recorded for the next draw, because by then ImGui has already used the key to close a list or end the typing.
+    const bool is_busy = settings_is_ui_busy(settings);
+    window_order.is_escape_taken = is_busy;
+    window_order.front_id = window_order.top_id;
+    window_order.top_id = 0;
+    window_order.top_index = -1;
+    window_order.closable_is_open = NULL;
+    window_order.closable_index = -1;
+    for (int panel_index = 0; panel_index < PANEL_COUNT; ++panel_index)
+    {
+        panel_sessions[panel_index].was_open = settings_is_panel_open(settings, (PanelId)panel_index);
+    }
+    update_popup_was_open = settings->update_popup_visible;
+    licenses_were_open = licenses_are_visible;
+    return is_busy || igIsWindowHovered(ImGuiHoveredFlags_AnyWindow);
 }
 
 void settings_draw_range_hint(void)
 {
-    const float margin = OVERLAY_EDGE_MARGIN * overlay_scale();
+    const float margin = OVERLAY_EDGE_MARGIN * ui_scale();
     const ImVec2_c position = {margin, margin};
     igSetNextWindowPos(position, ImGuiCond_Always, overlay_zero_size);
     igSetNextWindowBgAlpha(0.75f);
